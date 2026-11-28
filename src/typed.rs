@@ -33,6 +33,8 @@ const MAX_STREAM_EXPORT_ROWS: u64 = 2_000_000;
 const MAX_STREAM_EXPORT_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_TYPED_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_TYPED_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_STREAM_GROUPS: usize = 100_000;
+const MAX_STREAM_GROUPED_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1672,7 +1674,221 @@ struct StreamTypedQueryRequest {
     #[serde(default)]
     expressions: Vec<StreamArithmeticExpression>,
     #[serde(default)]
+    group_by: Vec<String>,
+    #[serde(default)]
+    aggregations: Vec<StreamAggregation>,
+    #[serde(default)]
     schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamAggregation {
+    name: String,
+    column: String,
+    function: String,
+}
+
+#[derive(Clone, Copy)]
+enum StreamAggregateFunction {
+    Count,
+    Sum,
+    Mean,
+}
+
+struct StreamAggregatePlan {
+    batch_index: usize,
+    function: StreamAggregateFunction,
+}
+
+struct StreamAggregateState {
+    keys: Vec<Scalar>,
+    accumulators: Vec<StreamAggregateAccumulator>,
+}
+
+enum StreamAggregateAccumulator {
+    Count(u64),
+    Sum {
+        sum: f64,
+        compensation: f64,
+        count: u64,
+    },
+    Mean {
+        mean: f64,
+        count: u64,
+    },
+}
+
+impl StreamAggregateAccumulator {
+    fn new(function: StreamAggregateFunction) -> Self {
+        match function {
+            StreamAggregateFunction::Count => Self::Count(0),
+            StreamAggregateFunction::Sum => Self::Sum {
+                sum: 0.0,
+                compensation: 0.0,
+                count: 0,
+            },
+            StreamAggregateFunction::Mean => Self::Mean {
+                mean: 0.0,
+                count: 0,
+            },
+        }
+    }
+
+    fn update(&mut self, scalar: Scalar) -> Result<()> {
+        if matches!(self, Self::Count(_)) {
+            if !matches!(scalar, Scalar::Null) {
+                if let Self::Count(count) = self {
+                    *count = count.checked_add(1).ok_or_else(|| {
+                        Error::new(ErrorKind::Limit, "Grouped count exceeds UInt64")
+                    })?;
+                }
+            }
+            return Ok(());
+        }
+        let value = match scalar {
+            Scalar::Null => return Ok(()),
+            Scalar::Int64(value) if value.unsigned_abs() <= 9_007_199_254_740_992 => value as f64,
+            Scalar::UInt64(value) if value <= 9_007_199_254_740_992 => value as f64,
+            Scalar::Float64(value) if value.is_finite() => value,
+            Scalar::Int64(_) | Scalar::UInt64(_) => {
+                return Err(Error::input(
+                    "Grouped numeric inputs must be exactly representable as Float64",
+                ))
+            }
+            Scalar::Float64(_) => return Err(Error::input("Non-finite aggregate input is rejected")),
+            _ => return Err(Error::input("Sum and mean require numeric input columns")),
+        };
+        match self {
+            Self::Sum {
+                sum,
+                compensation,
+                count,
+            } => {
+                let next = *sum + value;
+                if sum.abs() >= value.abs() {
+                    *compensation += (*sum - next) + value;
+                } else {
+                    *compensation += (value - next) + *sum;
+                }
+                *sum = next;
+                *count = count.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+                })?;
+                if !sum.is_finite() || !compensation.is_finite() {
+                    return Err(Error::input("Grouped sum produced a non-finite result"));
+                }
+            }
+            Self::Mean { mean, count } => {
+                *count = count.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+                })?;
+                *mean += (value - *mean) / (*count as f64);
+                if !mean.is_finite() {
+                    return Err(Error::input("Grouped mean produced a non-finite result"));
+                }
+            }
+            Self::Count(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<Scalar> {
+        match self {
+            Self::Count(count) => Ok(Scalar::Int64(i64::try_from(*count).map_err(|_| {
+                Error::new(ErrorKind::Limit, "Grouped count exceeds Int64 output range")
+            })?)),
+            Self::Sum {
+                sum,
+                compensation,
+                count,
+            } if *count > 0 => {
+                let total = *sum + *compensation;
+                if total.is_finite() {
+                    Ok(Scalar::Float64(total))
+                } else {
+                    Err(Error::input("Grouped sum produced a non-finite result"))
+                }
+            }
+            Self::Mean { mean, count } if *count > 0 => Ok(Scalar::Float64(*mean)),
+            Self::Sum { .. } | Self::Mean { .. } => Ok(Scalar::Null),
+        }
+    }
+}
+
+fn stream_group_key(values: &[Scalar]) -> Result<String> {
+    let mut key = String::new();
+    for value in values {
+        match value {
+            Scalar::Null => key.push_str("n;"),
+            Scalar::Boolean(value) => key.push_str(if *value { "b1;" } else { "b0;" }),
+            Scalar::Int64(value) => key.push_str(&format!("i{value};")),
+            Scalar::UInt64(value) => key.push_str(&format!("u{value};")),
+            Scalar::Float64(value) => {
+                let bits = if *value == 0.0 { 0 } else { value.to_bits() };
+                key.push_str(&format!("f{bits:016x};"));
+            }
+            Scalar::String(value) => key.push_str(&format!("s{}:{value};", value.len())),
+            _ => return Err(Error::input("Unsupported typed grouped key")),
+        }
+    }
+    Ok(key)
+}
+
+fn stream_scalar_array(values: Vec<Scalar>, data_type: &DataType) -> Result<ArrayRef> {
+    Ok(match data_type {
+        DataType::Boolean => Arc::new(BooleanArray::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::Boolean(value) => Ok(Some(value)),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Grouped Boolean key type changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        DataType::Int64 => Arc::new(Int64Array::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::Int64(value) => Ok(Some(value)),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Grouped Int64 key type changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        DataType::UInt64 => Arc::new(UInt64Array::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::UInt64(value) => Ok(Some(value)),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Grouped UInt64 key type changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        DataType::Float64 => Arc::new(Float64Array::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::Float64(value) => Ok(Some(value)),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Grouped Float64 key type changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        DataType::Utf8 => Arc::new(StringArray::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::String(value) => Ok(Some(value)),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Grouped UTF-8 key type changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        _ => return Err(Error::input("Unsupported grouped output type")),
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -1863,7 +2079,8 @@ impl TypedTable {
             ));
         }
         const MAX_STREAM_EXPRESSIONS: usize = 32;
-        if request.columns.len() + request.expressions.len() == 0
+        let grouped = !request.aggregations.is_empty();
+        if (request.columns.len() + request.expressions.len() == 0 && !grouped)
             || request.columns.len() + request.expressions.len() > MAX_COLS
             || request.expressions.len() > MAX_STREAM_EXPRESSIONS
         {
@@ -1871,12 +2088,29 @@ impl TypedTable {
                 "Select at least one output and no more than {MAX_COLS} columns, including at most {MAX_STREAM_EXPRESSIONS} expressions"
             )));
         }
+        if grouped
+            && (!request.columns.is_empty()
+                || !request.expressions.is_empty()
+                || request.group_by.len() > 8
+                || request.aggregations.len() > 32)
+        {
+            return Err(Error::input(
+                "Grouped query accepts up to eight group keys and 32 aggregations, without projected columns or row expressions",
+            ));
+        }
+        if !grouped && !request.group_by.is_empty() {
+            return Err(Error::input(
+                "group_by requires at least one grouped aggregation",
+            ));
+        }
         let filter_logic = request.filter_logic;
         let mut requested_filters = request.filter.into_iter().collect::<Vec<_>>();
         requested_filters.extend(request.filters);
-        if requested_filters.is_empty() || requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS {
+        if (requested_filters.is_empty() && !grouped)
+            || requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS
+        {
             return Err(Error::input(format!(
-                "Choose between 1 and {MAX_WORKSPACE_QUERY_FILTERS} typed filters"
+                "Choose between 1 and {MAX_WORKSPACE_QUERY_FILTERS} typed filters (or omit filters for a grouped aggregation)"
             )));
         }
         let metadata = std::fs::metadata(input)
@@ -1914,8 +2148,35 @@ impl TypedTable {
         }
         let mut output_indices = Vec::with_capacity(request.columns.len());
         let mut output_names = std::collections::HashSet::new();
-        let mut output_column_names =
-            Vec::with_capacity(request.columns.len() + request.expressions.len());
+        let mut output_column_names = Vec::with_capacity(
+            request.columns.len() + request.expressions.len() + request.group_by.len() + request.aggregations.len(),
+        );
+        let mut group_source_indices = Vec::with_capacity(request.group_by.len());
+        for name in &request.group_by {
+            let index = source_schema
+                .index_of(name)
+                .map_err(|_| Error::input(format!("Unknown group column: {name:?}")))?;
+            match source_schema.field(index).data_type() {
+                DataType::Boolean
+                | DataType::Int64
+                | DataType::UInt64
+                | DataType::Float64
+                | DataType::Utf8 => {}
+                DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8 => {}
+                _ => {
+                    return Err(Error::input(
+                        "Grouped keys support Boolean, Int64, UInt64, Float64 and UTF-8",
+                    ))
+                }
+            }
+            if !output_names.insert(name.clone()) {
+                return Err(Error::input(format!(
+                    "Group column {name:?} was selected more than once"
+                )));
+            }
+            output_column_names.push(name.clone());
+            group_source_indices.push(index);
+        }
         for name in &request.columns {
             let index = source_schema
                 .index_of(name)
@@ -1929,6 +2190,11 @@ impl TypedTable {
             output_column_names.push(name.clone());
         }
         let mut needed = output_indices.clone();
+        for index in &group_source_indices {
+            if !needed.contains(index) {
+                needed.push(*index);
+            }
+        }
         let mut expression_sources = Vec::with_capacity(request.expressions.len());
         for expression in &request.expressions {
             validate_column_name(&expression.name)?;
@@ -2032,6 +2298,55 @@ impl TypedTable {
             }
             predicate_sources.push((predicate_index, column, filter.comparison, expected));
         }
+        let mut aggregate_sources = Vec::with_capacity(request.aggregations.len());
+        for aggregation in &request.aggregations {
+            validate_column_name(&aggregation.name)?;
+            if !output_names.insert(aggregation.name.clone()) {
+                return Err(Error::input(format!(
+                    "Aggregation output {:?} conflicts with another output column",
+                    aggregation.name
+                )));
+            }
+            let source_index = source_schema
+                .index_of(&aggregation.column)
+                .map_err(|_| Error::input(format!("Unknown aggregation column: {:?}", aggregation.column)))?;
+            let source_type = source_schema.field(source_index).data_type();
+            let function = match aggregation.function.as_str() {
+                "count"
+                    if matches!(
+                        source_type,
+                        DataType::Boolean
+                            | DataType::Int64
+                            | DataType::UInt64
+                            | DataType::Float64
+                            | DataType::Utf8
+                    ) || matches!(source_type, DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8) =>
+                {
+                    StreamAggregateFunction::Count
+                }
+                "count" => {
+                    return Err(Error::input(
+                        "Count supports Boolean, Int64, UInt64, Float64 and UTF-8 columns",
+                    ))
+                }
+                "sum" | "mean" => {
+                    if !matches!(source_type, DataType::Int64 | DataType::UInt64 | DataType::Float64) {
+                        return Err(Error::input("Sum and mean require Int64, UInt64 or Float64 columns"));
+                    }
+                    if aggregation.function == "sum" {
+                        StreamAggregateFunction::Sum
+                    } else {
+                        StreamAggregateFunction::Mean
+                    }
+                }
+                _ => return Err(Error::input("Aggregation function must be count, sum or mean")),
+            };
+            if !needed.contains(&source_index) {
+                needed.push(source_index);
+            }
+            output_column_names.push(aggregation.name.clone());
+            aggregate_sources.push((aggregation.name.clone(), source_index, function));
+        }
         needed.sort_unstable();
         let expressions = expression_sources
             .into_iter()
@@ -2058,6 +2373,25 @@ impl TypedTable {
                     expected,
                 },
             )
+            .collect::<Vec<_>>();
+        let group_batch_indices = group_source_indices
+            .iter()
+            .map(|index| {
+                needed
+                    .iter()
+                    .position(|needed_index| needed_index == index)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let aggregate_plans = aggregate_sources
+            .into_iter()
+            .map(|(_name, source_index, function)| StreamAggregatePlan {
+                batch_index: needed
+                    .iter()
+                    .position(|needed_index| *needed_index == source_index)
+                    .unwrap(),
+                function,
+            })
             .collect::<Vec<_>>();
         let output_batch_indices = output_indices
             .iter()
@@ -2092,10 +2426,28 @@ impl TypedTable {
                     })?;
             }
         }
-        let mut output_fields = output_indices
-            .iter()
-            .map(|index| source_schema.field(*index).clone())
-            .collect::<Vec<_>>();
+        let mut output_fields = if grouped {
+            group_source_indices
+                .iter()
+                .map(|index| {
+                    let field = source_schema.field(*index);
+                    if matches!(field.data_type(), DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8)
+                    {
+                        let mut metadata = field.metadata().clone();
+                        metadata.insert("localwright.logical_type".into(), "categorical".into());
+                        Field::new(field.name(), DataType::Utf8, field.is_nullable())
+                            .with_metadata(metadata)
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            output_indices
+                .iter()
+                .map(|index| source_schema.field(*index).clone())
+                .collect::<Vec<_>>()
+        };
         for expression in &expressions {
             let mut metadata = std::collections::HashMap::new();
             metadata.insert("localwright.logical_type".into(), "float64".into());
@@ -2103,6 +2455,26 @@ impl TypedTable {
             output_fields.push(
                 Field::new(&expression.name, DataType::Float64, true).with_metadata(metadata),
             );
+        }
+        if grouped {
+            for aggregation in &request.aggregations {
+                let data_type = if aggregation.function == "count" {
+                    DataType::Int64
+                } else {
+                    DataType::Float64
+                };
+                let mut metadata = std::collections::HashMap::new();
+                metadata.insert("localwright.aggregation".into(), aggregation.function.clone());
+                metadata.insert("localwright.source_column".into(), aggregation.column.clone());
+                output_fields.push(
+                    Field::new(
+                        &aggregation.name,
+                        data_type,
+                        aggregation.function != "count",
+                    )
+                    .with_metadata(metadata),
+                );
+            }
         }
         let output_schema = Arc::new(Schema::new_with_metadata(
             output_fields,
@@ -2116,6 +2488,8 @@ impl TypedTable {
         let mut input_rows = 0u64;
         let mut output_rows = 0u64;
         let mut output_bytes = 0u64;
+        let mut grouped_state = HashMap::<String, StreamAggregateState>::new();
+        let mut grouped_state_bytes = 0usize;
         let output_kind = output
             .extension()
             .and_then(|extension| extension.to_str())
@@ -2157,15 +2531,70 @@ impl TypedTable {
                     Error::input(format!("Could not write delimited header: {error}"))
                 })?;
             }
+            if grouped && group_batch_indices.is_empty() {
+                grouped_state.insert(
+                    String::new(),
+                    StreamAggregateState {
+                        keys: Vec::new(),
+                        accumulators: aggregate_plans
+                            .iter()
+                            .map(|plan| StreamAggregateAccumulator::new(plan.function))
+                            .collect(),
+                    },
+                );
+                grouped_state_bytes = 256 + aggregate_plans.len() * 64;
+            }
             for batch in reader.by_ref() {
                 job.check()?;
-                let batch = batch.map_err(|error| Error::input(error.to_string()))?;
+                let mut batch = batch.map_err(|error| Error::input(error.to_string()))?;
+                if grouped
+                    && batch.schema().fields().iter().any(|field| {
+                        matches!(field.data_type(), DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8)
+                    })
+                {
+                    let schema = batch.schema();
+                    let fields = schema
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            if matches!(field.data_type(), DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8)
+                            {
+                                let mut metadata = field.metadata().clone();
+                                metadata.insert("localwright.logical_type".into(), "categorical".into());
+                                Field::new(field.name(), DataType::Utf8, field.is_nullable())
+                                    .with_metadata(metadata)
+                            } else {
+                                field.as_ref().clone()
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let arrays = batch
+                        .columns()
+                        .iter()
+                        .map(|array| {
+                            if matches!(array.data_type(), DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8)
+                            {
+                                arrow_cast::cast(array, &DataType::Utf8).map_err(|error| {
+                                    Error::input(format!("Could not decode categorical batch: {error}"))
+                                })
+                            } else {
+                                Ok(array.clone())
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    batch = arrow_array::RecordBatch::try_new(
+                        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+                        arrays,
+                    )
+                    .map_err(|error| Error::input(error.to_string()))?;
+                }
                 let mut keep = Vec::with_capacity(batch.num_rows());
                 for row in 0..batch.num_rows() {
                     if row % 1_024 == 0 {
                         job.check()?;
                     }
-                    let mut matches = matches!(filter_logic, StreamFilterLogic::All);
+                    let mut matches = predicates.is_empty()
+                        || matches!(filter_logic, StreamFilterLogic::All);
                     for predicate in &predicates {
                         let predicate_matches = predicate.matches(&batch, row)?;
                         match filter_logic {
@@ -2188,6 +2617,61 @@ impl TypedTable {
                 let mask = BooleanArray::from(keep);
                 let filtered = arrow_select::filter::filter_record_batch(&batch, &mask)
                     .map_err(|error| Error::input(error.to_string()))?;
+                input_rows = input_rows.saturating_add(batch.num_rows() as u64);
+                if grouped {
+                    for row in 0..filtered.num_rows() {
+                        if row % 1_024 == 0 {
+                            job.check()?;
+                        }
+                        let keys = group_batch_indices
+                            .iter()
+                            .map(|index| parquet_scalar_at(filtered.column(*index), row))
+                            .collect::<Result<Vec<_>>>()?;
+                        let key = stream_group_key(&keys)?;
+                        let current_group_count = grouped_state.len();
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            grouped_state.entry(key.clone())
+                        {
+                            // Account for the encoded HashMap key, retained typed key
+                            // scalars, transient grouped output arrays, map overhead,
+                            // and accumulator storage. This intentionally overcharges
+                            // string keys because key text exists in both encodings.
+                            let estimated = key
+                                .len()
+                                .saturating_mul(4)
+                                .saturating_add(256)
+                                .saturating_add(aggregate_plans.len().saturating_mul(64));
+                            if current_group_count >= MAX_STREAM_GROUPS
+                                || grouped_state_bytes.saturating_add(estimated)
+                                    > MAX_STREAM_GROUPED_STATE_BYTES
+                            {
+                                return Err(Error::new(
+                                    ErrorKind::Limit,
+                                    "Grouped aggregation exceeded its 100,000 group / 64 MiB state budget",
+                                ));
+                            }
+                            grouped_state_bytes = grouped_state_bytes.saturating_add(estimated);
+                            entry.insert(StreamAggregateState {
+                                keys,
+                                accumulators: aggregate_plans
+                                    .iter()
+                                    .map(|plan| StreamAggregateAccumulator::new(plan.function))
+                                    .collect(),
+                            });
+                        }
+                        let state = grouped_state
+                            .get_mut(&key)
+                            .expect("group state inserted before update");
+                        for (index, plan) in aggregate_plans.iter().enumerate() {
+                            state.accumulators[index].update(parquet_scalar_at(
+                                filtered.column(plan.batch_index),
+                                row,
+                            )?)?;
+                        }
+                    }
+                    job.progress(input_rows, expected_rows);
+                    continue;
+                }
                 let mut output_arrays = output_batch_indices
                     .iter()
                     .map(|index| filtered.column(*index).clone())
@@ -2205,7 +2689,6 @@ impl TypedTable {
                 let projected =
                     arrow_array::RecordBatch::try_new(output_schema.clone(), output_arrays)
                         .map_err(|error| Error::input(error.to_string()))?;
-                input_rows = input_rows.saturating_add(batch.num_rows() as u64);
                 output_rows = output_rows.saturating_add(projected.num_rows() as u64);
                 job.check()?;
                 writer.write_batch(&projected)?;
@@ -2225,6 +2708,33 @@ impl TypedTable {
                 ));
             }
             job.check()?;
+            if grouped {
+                let mut groups = grouped_state.drain().collect::<Vec<_>>();
+                groups.sort_by(|left, right| left.0.cmp(&right.0));
+                output_rows = groups.len() as u64;
+                let mut column_values = (0..output_schema.fields().len())
+                    .map(|_| Vec::with_capacity(groups.len()))
+                    .collect::<Vec<_>>();
+                for (_, state) in groups.drain(..) {
+                    for (index, value) in state.keys.into_iter().enumerate() {
+                        column_values[index].push(value);
+                    }
+                    for (index, accumulator) in state.accumulators.iter().enumerate() {
+                        column_values[group_source_indices.len() + index]
+                            .push(accumulator.finish()?);
+                    }
+                }
+                let arrays = column_values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, values)| {
+                        stream_scalar_array(values, output_schema.field(index).data_type())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let aggregate_batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+                    .map_err(|error| Error::input(error.to_string()))?;
+                writer.write_batch(&aggregate_batch)?;
+            }
             output_bytes = writer.finish()?;
             Ok(())
         })?;
@@ -2241,7 +2751,12 @@ impl TypedTable {
                 StreamFilterLogic::All => "all",
                 StreamFilterLogic::Any => "any",
             },
-            "memory_bound":"one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
+            "aggregations": aggregate_plans.len(),
+            "memory_bound": if grouped {
+                "one projected Parquet record batch (8,192 rows, at most 512 MiB declared decoded columns) plus bounded aggregate state and final typed result arrays within a conservative estimated 64 MiB group/output budget; no OS-level memory sandbox"
+            } else {
+                "one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
+            }
         }))
     }
 
@@ -7905,6 +8420,202 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&output).unwrap(), before);
+    }
+
+    #[test]
+    fn streaming_grouped_query_aggregates_incrementally_with_typed_nulls() {
+        use arrow_array::RecordBatchReader;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("groups.csv");
+        let source_parquet = directory.path().join("groups.parquet");
+        let output = directory.path().join("groups-result.parquet");
+        std::fs::write(
+            &source_csv,
+            "group,score\nA,1\nA,3\nB,\nB,5\n,7\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"categorical","score":"float64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let source_before = std::fs::read(&source_parquet).unwrap();
+        let report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["input_rows"], 5);
+        assert_eq!(report["output_rows"], 3);
+        assert_eq!(report["aggregations"], 3);
+        assert_eq!(std::fs::read(&source_parquet).unwrap(), source_before);
+
+        let mut reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get("localwright.logical_type")
+                .map(String::as_str),
+            Some("categorical")
+        );
+        assert_eq!(schema.field(1).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(2).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(3).data_type(), &DataType::Float64);
+        assert_eq!(
+            schema
+                .field(2)
+                .metadata()
+                .get("localwright.aggregation")
+                .map(String::as_str),
+            Some("sum")
+        );
+        let batch = reader.next().unwrap().unwrap();
+        let groups = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        let counts = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        let sums = batch.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+        let means = batch.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
+        let mut actual = std::collections::HashMap::new();
+        for row in 0..batch.num_rows() {
+            let key = if groups.is_null(row) {
+                None
+            } else {
+                Some(groups.value(row).to_string())
+            };
+            actual.insert(
+                key,
+                (
+                    counts.value(row),
+                    (!sums.is_null(row)).then(|| sums.value(row)),
+                    (!means.is_null(row)).then(|| means.value(row)),
+                ),
+            );
+        }
+        assert_eq!(actual.get(&Some("A".into())), Some(&(2, Some(4.0), Some(2.0))));
+        assert_eq!(actual.get(&Some("B".into())), Some(&(1, Some(5.0), Some(5.0))));
+        assert_eq!(actual.get(&None), Some(&(1, Some(7.0), Some(7.0))));
+        assert!(reader.next().is_none());
+
+        let global = directory.path().join("global.csv");
+        let global_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &global,
+            b',',
+            r#"{"columns":[],"aggregations":[{"name":"mean_score","column":"score","function":"mean"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(global_report["output_rows"], 1);
+        let mut global_reader = csv::Reader::from_path(global).unwrap();
+        let global_row = global_reader.records().next().unwrap().unwrap();
+        assert!((global_row[0].parse::<f64>().unwrap() - 4.0).abs() < 1e-12);
+        assert!(global_reader.records().next().is_none());
+    }
+
+    #[test]
+    fn streaming_grouped_sum_preserves_small_cancellation_residual() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("cancellation.csv");
+        let source_parquet = directory.path().join("cancellation.parquet");
+        let output = directory.path().join("cancellation-result.csv");
+        std::fs::write(&source_csv, "group,score\nk,10000000000000000\nk,1\nk,-10000000000000000\n").unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"string","score":"float64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"sum","column":"score","function":"sum"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let mut reader = csv::Reader::from_path(output).unwrap();
+        let row = reader.records().next().unwrap().unwrap();
+        // Independent reference for 1e16 + 1 - 1e16 in IEEE-754 arithmetic.
+        assert_eq!(row[0].parse::<f64>().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn streaming_grouped_query_cancels_without_publishing_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("groups.csv");
+        let source_parquet = directory.path().join("groups.parquet");
+        let output = directory.path().join("cancelled.parquet");
+        std::fs::write(&source_csv, "group,score\nA,1\n").unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"string","score":"float64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let cancelled = Job::new();
+        cancelled.cancel();
+        let result = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"total","column":"score","function":"sum"}]}"#,
+            &cancelled,
+        );
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn streaming_grouped_query_rejects_high_cardinality_before_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("many-groups.csv");
+        let source_parquet = directory.path().join("many-groups.parquet");
+        let output = directory.path().join("many-groups-result.parquet");
+        {
+            let mut writer = csv::Writer::from_path(&source_csv).unwrap();
+            writer.write_record(["group", "value"]).unwrap();
+            for value in 0..=MAX_STREAM_GROUPS {
+                writer.write_record([value.to_string(), "1".to_owned()]).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"int64","value":"int64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let error = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"n","column":"value","function":"count"}]}"#,
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Limit);
+        assert!(error.message.contains("100,000 group"));
+        assert!(!output.exists());
     }
 
     #[test]
