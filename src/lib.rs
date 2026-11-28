@@ -19,7 +19,7 @@ use std::{io::Cursor, path::Path, sync::Arc};
 pub const OPERATIONS:&[Operation]=&[
  Operation{id:"preview",label:"Preview",hint:"Preview CSV, TSV, XLSX or supported flat scalar Parquet columns as text. For XLSX, enter a worksheet name or leave blank for the first sheet."},
  Operation{id:"inspect-schema",label:"Inspect typed schema",hint:r#"Optional JSON: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates per-column types and missing values without changing source data. Optional new .json report."#},
- Operation{id:"inspect-table",label:"Inspect typed table",hint:r#"Optional JSON query: {"worksheet":"Data","filters":[{"column":"score","comparison":"gte","value":"10"}],"sort":{"column":"date","descending":true},"offset":0,"limit":100}. `worksheet` is optional for XLSX (leave blank/default for the first sheet); a plain worksheet name remains supported. Up to eight typed filters and optional stable sort apply to the complete accepted dataset before the requested page is selected. Use offsets to inspect additional pages. Table header sort applies only to the displayed page. This operation loads the bounded dataset in memory; current file/cell limits still apply. Optional output is not supported."#},
+ Operation{id:"inspect-table",label:"Inspect typed table",hint:r#"Optional JSON query: {"worksheet":"Data","filters":[{"column":"score","comparison":"gte","value":"10"}],"sort":{"column":"date","descending":true},"offset":0,"limit":100}. `worksheet` is optional for XLSX (leave blank/default for the first sheet); a plain worksheet name remains supported. Up to eight typed filters apply to the complete dataset before page selection. Unsorted CSV/TSV queries use bounded two-pass inference/filtering and retain only the selected page; input bytes remain subject to the existing size limit. Requests with global sort, XLSX or Parquet use the in-memory typed path. This is not out-of-core execution. Table header sort and search apply only to the displayed page. Optional output is not supported."#},
  Operation{id:"export-typed-parquet",label:"Export typed Parquet",hint:r#"Required JSON schema options: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates primitive types, nulls and categoricals, then writes a new typed .parquet file."#},
  Operation{id:"filter",label:"Filter",hint:"Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields."},
  Operation{id:"select-columns",label:"Select columns",hint:"Enter comma-separated column names in output order. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use typed columns for previews and supported outputs. CSV/TSV output serializes nulls as empty fields."},
@@ -1668,6 +1668,31 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
             ));
         }
         let sheet = query.worksheet.as_deref().or(legacy_worksheet);
+        let input_kind = r
+            .input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        if sheet.is_none() && query.sort.is_none() {
+            if let Some(delimiter) = match input_kind.as_deref() {
+                Some("csv") => Some(b','),
+                Some("tsv") => Some(b'\t'),
+                _ => None,
+            } {
+                let report = typed::TypedTable::workspace_delimited_query_report(
+                    &r.input,
+                    delimiter,
+                    typed::SchemaRequest::default(),
+                    query,
+                    &j,
+                )?;
+                return Ok(Outcome {
+                    preview: serde_json::to_string(&report)?,
+                    warnings: vec!["CSV/TSV table queries infer the typed schema in one pass, then apply filters over the full dataset while retaining only the requested page. The source byte snapshot remains bounded by the input limit. Queries requiring global sorting use the in-memory typed route; no out-of-core sorting is provided. Header sort and search apply only to the displayed page. The source is unchanged.".into()],
+                    ..Outcome::default()
+                });
+            }
+        }
         let mut typed =
             typed::TypedTable::from_path(&r.input, sheet, typed::SchemaRequest::default(), &j)?;
         let report = serde_json::to_string(&typed.workspace_query_report(query, &j)?)?;
