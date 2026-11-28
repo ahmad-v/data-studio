@@ -86,6 +86,15 @@
       "fixture_status": "Large-file projection fixture checks typed conjunctions, null equality, formula mitigation, source preservation and output counts; cancellation and no-clobber fixtures plus exact output-byte limit unit test added; hosted check pending"
     },
     {
+      "operation": "stream-import-parquet",
+      "description": "Two-pass typed CSV/TSV inference and conversion into bounded Arrow record batches written to a new Parquet file; supports schema overrides, metadata, nulls, temporal values and categorical dictionaries. Limits: 256 MiB input, 8 MiB/record, 2 million rows, 8 MiB text/8,192 rows per batch and 512 MiB output.",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Local Linux headless end-to-end: 68,000 rows from a 35,795,343-byte CSV produced typed Parquet; an independent streamed summary verified mean=4.0; source stayed unchanged and peak child RSS was 37,880 KiB. Unit tests cover >16 MiB typed/null/category/metadata roundtrip, timezone consistency, cancellation and no-overwrite. Hosted matrix pending."
+    },
+    {
       "operation": "stream-numeric-summary",
       "description": "Stream one numeric column: CSV/TSV two-pass type inference, or Parquet projected 8,192-row batches for Int64, UInt64 and Float64; Welford row/null counts, mean, sample variance/SD and range. Limits: 256 MiB/2 million rows for delimited input; 2 GiB file, 512 MiB selected decoded bytes and 8,192 row groups for Parquet; cancellation and progress.",
       "status": "implemented-unverified",
