@@ -435,17 +435,17 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "line-chart",
         label: "Line chart",
-        hint: r#"Enter x-column,y-column or JSON {"x":"time","y":"signal","title":"…","x_axis":"…","y_axis":"…","width_mm":210,"height_mm":148}. Multi-series JSON: {"x":"time","series":["control","treatment"],"palette":"batlowS",…}. The current Data Studio renderer accepts qualitative batlowS only; Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Multi-series figures use distinct markers and line patterns. Writes a new vector .svg or .pdf; PDF sizes are in millimeters."#,
+        hint: r#"Enter x-column,y-column or JSON {"x":"time","y":"signal","title":"…","x_axis":"Time (s)","y_axis":"Signal","x_scale":"log10","y_scale":"linear","tick_count":4,"tick_format":{"format":"scientific","significant_digits":3},"show_legend":false,"width_mm":210,"height_mm":148}. Scales are linear or log10; log axes require positive data. Multi-series JSON uses the same axis fields alongside x, series and an optional qualitative palette. The native form accepts this JSON in Parameter; keep it with the dataset to reproduce the figure settings. Writes a new vector .svg or .pdf; PDF sizes are in millimeters."#,
     },
     Operation {
         id: "error-bar-chart",
         label: "Uncertainty / error-bar chart",
-        hint: r#"Parameter JSON: {"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"ci_low","upper":"ci_high"}],"palette":"batlowS","title":"Response","x_axis":"Dose (mg)","y_axis":"Mean response","width_mm":210,"height_mm":148}. Bounds must be finite and contain each estimate; missing rows are skipped. Writes new SVG or physical-size vector PDF."#,
+        hint: r#"Parameter JSON: {"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"ci_low","upper":"ci_high"}],"palette":"batlowS","title":"Response","x_axis":"Dose (mg)","y_axis":"Mean response","x_scale":"log10","y_scale":"linear","tick_count":4,"tick_format":{"format":"scientific","significant_digits":3},"show_legend":true,"width_mm":210,"height_mm":148}. Axis controls are optional; scales are linear/log10 and log axes require positive data. Bounds must be finite and contain each estimate; missing rows are skipped. Writes new SVG or physical-size vector PDF."#,
     },
     Operation {
         id: "scatter",
         label: "Scatter plot",
-        hint: r#"Enter x-column,y-column or JSON with x, y, title, x_axis, y_axis, width_mm and height_mm. Multi-series JSON accepts x, series, palette and labels as in line-chart; palette is qualitative batlowS only. Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Uses distinct markers. Writes a new vector .svg or .pdf."#,
+        hint: r#"Enter x-column,y-column or JSON with x, y, title, x_axis, y_axis, x_scale, y_scale, tick_count, tick_format, show_legend, width_mm and height_mm. Axis scales are linear or log10; log axes require positive data. Multi-series JSON accepts the same axis fields with x, series and an optional qualitative palette. The native form accepts this JSON in Parameter; keep it with the dataset to reproduce the figure settings. Writes a new vector .svg or .pdf."#,
     },
     Operation {
         id: "export",
@@ -1134,6 +1134,20 @@ fn column_pair(table: &Table, parameter: &str) -> Result<(usize, usize)> {
     Ok((column(table, x)?, column(table, y)?))
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AxisScaleParameter {
+    Linear,
+    Log10,
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+enum TickFormatParameter {
+    Fixed { decimals: u8 },
+    Scientific { significant_digits: u8 },
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FigureParameters {
@@ -1151,6 +1165,47 @@ struct FigureParameters {
     width_mm: Option<f64>,
     /// Physical PDF height; ignored for SVG exports.
     height_mm: Option<f64>,
+    /// Reproducible axis configuration, also accepted by the native operation form's JSON parameter.
+    x_scale: Option<AxisScaleParameter>,
+    y_scale: Option<AxisScaleParameter>,
+    tick_count: Option<u8>,
+    tick_format: Option<TickFormatParameter>,
+    show_legend: Option<bool>,
+}
+
+impl FigureParameters {
+    fn configured_axes(&self) -> bool {
+        self.x_scale.is_some()
+            || self.y_scale.is_some()
+            || self.tick_count.is_some()
+            || self.tick_format.is_some()
+            || self.show_legend.is_some()
+    }
+
+    fn figure_config(&self) -> localwright_core::figure::FigureConfig {
+        use localwright_core::figure::{AxisScale, FigureConfig, TickFormat};
+
+        let defaults = FigureConfig::default();
+        FigureConfig {
+            x_scale: match self.x_scale {
+                Some(AxisScaleParameter::Log10) => AxisScale::Log10,
+                Some(AxisScaleParameter::Linear) | None => defaults.x_scale,
+            },
+            y_scale: match self.y_scale {
+                Some(AxisScaleParameter::Log10) => AxisScale::Log10,
+                Some(AxisScaleParameter::Linear) | None => defaults.y_scale,
+            },
+            tick_count: self.tick_count.unwrap_or(defaults.tick_count),
+            tick_format: match self.tick_format {
+                Some(TickFormatParameter::Fixed { decimals }) => TickFormat::Fixed { decimals },
+                Some(TickFormatParameter::Scientific { significant_digits }) => {
+                    TickFormat::Scientific { significant_digits }
+                }
+                None => defaults.tick_format,
+            },
+            show_legend: self.show_legend.unwrap_or(self.series.is_some()),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1173,6 +1228,46 @@ struct ErrorBarFigureParameters {
     y_axis: Option<String>,
     width_mm: Option<f64>,
     height_mm: Option<f64>,
+    x_scale: Option<AxisScaleParameter>,
+    y_scale: Option<AxisScaleParameter>,
+    tick_count: Option<u8>,
+    tick_format: Option<TickFormatParameter>,
+    show_legend: Option<bool>,
+}
+
+impl ErrorBarFigureParameters {
+    fn configured_axes(&self) -> bool {
+        self.x_scale.is_some()
+            || self.y_scale.is_some()
+            || self.tick_count.is_some()
+            || self.tick_format.is_some()
+            || self.show_legend.is_some()
+    }
+
+    fn figure_config(&self) -> localwright_core::figure::FigureConfig {
+        use localwright_core::figure::{AxisScale, FigureConfig, TickFormat};
+
+        let defaults = FigureConfig::default();
+        FigureConfig {
+            x_scale: match self.x_scale {
+                Some(AxisScaleParameter::Log10) => AxisScale::Log10,
+                Some(AxisScaleParameter::Linear) | None => defaults.x_scale,
+            },
+            y_scale: match self.y_scale {
+                Some(AxisScaleParameter::Log10) => AxisScale::Log10,
+                Some(AxisScaleParameter::Linear) | None => defaults.y_scale,
+            },
+            tick_count: self.tick_count.unwrap_or(defaults.tick_count),
+            tick_format: match self.tick_format {
+                Some(TickFormatParameter::Fixed { decimals }) => TickFormat::Fixed { decimals },
+                Some(TickFormatParameter::Scientific { significant_digits }) => {
+                    TickFormat::Scientific { significant_digits }
+                }
+                None => defaults.tick_format,
+            },
+            show_legend: self.show_legend.unwrap_or(defaults.show_legend),
+        }
+    }
 }
 
 fn error_bar_figure_dimensions(
@@ -1301,17 +1396,33 @@ fn export_error_bar_figure(
             .as_deref()
             .unwrap_or("Estimate and uncertainty"),
     };
+    let configured = request.configured_axes();
+    let config = request.figure_config();
     if output.extension().and_then(|extension| extension.to_str()) == Some("pdf") {
         job.check()?;
-        let pdf = localwright_core::figure::error_bar_series_pdf(
-            &figures,
-            error_bar_figure_dimensions(request),
-            labels,
-        )?;
+        let pdf = if configured {
+            localwright_core::figure::error_bar_series_pdf_configured(
+                &figures,
+                error_bar_figure_dimensions(request),
+                labels,
+                config,
+            )?
+        } else {
+            localwright_core::figure::error_bar_series_pdf(
+                &figures,
+                error_bar_figure_dimensions(request),
+                labels,
+            )?
+        };
         write_bytes(output, &pdf)?;
     } else {
-        let svg =
-            localwright_core::figure::error_bar_series_svg_labeled(&figures, 1000, 640, labels)?;
+        let svg = if configured {
+            localwright_core::figure::error_bar_series_svg_configured(
+                &figures, 1000, 640, labels, config,
+            )?
+        } else {
+            localwright_core::figure::error_bar_series_svg_labeled(&figures, 1000, 640, labels)?
+        };
         job.check()?;
         write_bytes(output, svg.as_bytes())?;
     }
@@ -1480,20 +1591,46 @@ fn export_multi_series_figure(
         x_axis,
         y_axis,
     };
+    let configured = request.configured_axes();
+    let config = request.figure_config();
     if output.extension().and_then(|extension| extension.to_str()) == Some("pdf") {
         job.check()?;
         let dimensions = figure_dimensions(Some(request));
         let pdf = if operation == "line-chart" {
-            localwright_core::figure::line_series_pdf(&figures, dimensions, labels)?
+            if configured {
+                localwright_core::figure::line_series_pdf_configured(
+                    &figures, dimensions, labels, config,
+                )?
+            } else {
+                localwright_core::figure::line_series_pdf(&figures, dimensions, labels)?
+            }
         } else {
-            localwright_core::figure::scatter_series_pdf(&figures, dimensions, labels)?
+            if configured {
+                localwright_core::figure::scatter_series_pdf_configured(
+                    &figures, dimensions, labels, config,
+                )?
+            } else {
+                localwright_core::figure::scatter_series_pdf(&figures, dimensions, labels)?
+            }
         };
         write_bytes(output, &pdf)?;
     } else {
         let svg = if operation == "line-chart" {
-            localwright_core::figure::line_series_svg_labeled(&figures, 1000, 640, labels)?
+            if configured {
+                localwright_core::figure::line_series_svg_configured(
+                    &figures, 1000, 640, labels, config,
+                )?
+            } else {
+                localwright_core::figure::line_series_svg_labeled(&figures, 1000, 640, labels)?
+            }
         } else {
-            localwright_core::figure::scatter_series_svg_labeled(&figures, 1000, 640, labels)?
+            if configured {
+                localwright_core::figure::scatter_series_svg_configured(
+                    &figures, 1000, 640, labels, config,
+                )?
+            } else {
+                localwright_core::figure::scatter_series_svg_labeled(&figures, 1000, 640, labels)?
+            }
         };
         job.check()?;
         write_bytes(output, svg.as_bytes())?;
@@ -2533,42 +2670,94 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                     x_axis: &x_axis,
                     y_axis: &y_axis,
                 };
+                let configured_axes = request
+                    .as_ref()
+                    .is_some_and(FigureParameters::configured_axes);
+                let config = request.as_ref().map_or_else(
+                    localwright_core::figure::FigureConfig::default,
+                    FigureParameters::figure_config,
+                );
+                let configured_series = [localwright_core::figure::FigureSeries::new(
+                    "Data",
+                    &points,
+                    localwright_core::figure::SeriesStyle::MONOCHROME,
+                )];
                 if output_ext == Some("pdf") {
                     let dimensions = figure_dimensions(request.as_ref());
                     let pdf = if r.operation == "line-chart" {
-                        localwright_core::figure::line_pdf(
-                            &points,
-                            dimensions,
-                            localwright_core::figure::SeriesStyle::MONOCHROME,
-                            labels,
-                        )?
+                        if configured_axes {
+                            localwright_core::figure::line_series_pdf_configured(
+                                &configured_series,
+                                dimensions,
+                                labels,
+                                config,
+                            )?
+                        } else {
+                            localwright_core::figure::line_pdf(
+                                &points,
+                                dimensions,
+                                localwright_core::figure::SeriesStyle::MONOCHROME,
+                                labels,
+                            )?
+                        }
                     } else {
-                        localwright_core::figure::scatter_pdf(
-                            &points,
-                            dimensions,
-                            localwright_core::figure::SeriesStyle::MONOCHROME,
-                            labels,
-                        )?
+                        if configured_axes {
+                            localwright_core::figure::scatter_series_pdf_configured(
+                                &configured_series,
+                                dimensions,
+                                labels,
+                                config,
+                            )?
+                        } else {
+                            localwright_core::figure::scatter_pdf(
+                                &points,
+                                dimensions,
+                                localwright_core::figure::SeriesStyle::MONOCHROME,
+                                labels,
+                            )?
+                        }
                     };
                     write_bytes(&r.output, &pdf)?;
                 } else if r.operation == "line-chart" {
-                    localwright_core::figure::export_line_svg_labeled(
-                        &r.output,
-                        &points,
-                        800,
-                        600,
-                        localwright_core::figure::SeriesStyle::MONOCHROME,
-                        labels,
-                    )?;
+                    if configured_axes {
+                        let svg = localwright_core::figure::line_series_svg_configured(
+                            &configured_series,
+                            1000,
+                            640,
+                            labels,
+                            config,
+                        )?;
+                        write_bytes(&r.output, svg.as_bytes())?;
+                    } else {
+                        localwright_core::figure::export_line_svg_labeled(
+                            &r.output,
+                            &points,
+                            800,
+                            600,
+                            localwright_core::figure::SeriesStyle::MONOCHROME,
+                            labels,
+                        )?;
+                    }
                 } else {
-                    localwright_core::figure::export_scatter_svg_labeled(
-                        &r.output,
-                        &points,
-                        800,
-                        600,
-                        localwright_core::figure::SeriesStyle::MONOCHROME,
-                        labels,
-                    )?;
+                    if configured_axes {
+                        let svg = localwright_core::figure::scatter_series_svg_configured(
+                            &configured_series,
+                            1000,
+                            640,
+                            labels,
+                            config,
+                        )?;
+                        write_bytes(&r.output, svg.as_bytes())?;
+                    } else {
+                        localwright_core::figure::export_scatter_svg_labeled(
+                            &r.output,
+                            &points,
+                            800,
+                            600,
+                            localwright_core::figure::SeriesStyle::MONOCHROME,
+                            labels,
+                        )?;
+                    }
                 }
                 written = Some(r.output);
                 format!(
@@ -5208,17 +5397,79 @@ mod tests {
     }
 
     #[test]
-    fn multi_series_figure_uses_licensed_palette_markers_and_legend() {
+    fn configured_single_series_axes_emit_log_ticks_and_preserve_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("series.csv");
-        let output = dir.path().join("series.svg");
-        std::fs::write(&input, "time,control,treatment\n0,1,2\n1,2,4\n2,,6\n").unwrap();
+        let input = dir.path().join("log-series.csv");
+        let output = dir.path().join("log-series.svg");
+        std::fs::write(&input, "x,y\n1,1\n10,100\n100,10000\n").unwrap();
         let result = handle(
             Request {
                 operation: "line-chart".into(),
                 input,
                 output: output.clone(),
-                parameter: r#"{"x":"time","series":["control","treatment"],"title":"Trial","x_axis":"Time (s)","y_axis":"Value"}"#.into(),
+                parameter: r#"{"x":"x","y":"y","title":"Growth","x_axis":"Time (s)","y_axis":"Count (items)","x_scale":"log10","y_scale":"log10","tick_count":3,"tick_format":{"format":"scientific","significant_digits":2},"show_legend":false}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert!(result.preview.contains("3 complete cases"));
+        let chart = std::fs::read_to_string(output).unwrap();
+        assert!(chart.contains("1.0e0"));
+        assert!(chart.contains("1.0e2"));
+        assert!(chart.contains("Time (s)"));
+        assert!(chart.contains("Count (items)"));
+        assert!(!chart.contains("aria-label=\"Legend\""));
+    }
+
+    #[test]
+    fn configured_figure_rejects_nonpositive_log_data_and_invalid_tick_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("invalid-log.csv");
+        std::fs::write(&input, "x,y\n0,1\n2,3\n").unwrap();
+        let output = dir.path().join("invalid-log.svg");
+        let log_error = handle(
+            Request {
+                operation: "scatter".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: r#"{"x":"x","y":"y","x_scale":"log10"}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(log_error.message.contains("strictly positive"));
+        assert!(!output.exists());
+
+        std::fs::write(&input, "x,y\n1,1\n2,3\n").unwrap();
+        let tick_error = handle(
+            Request {
+                operation: "scatter".into(),
+                input,
+                output: output.clone(),
+                parameter: r#"{"x":"x","y":"y","tick_count":1}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(tick_error.message.contains("tick count"));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn multi_series_figure_uses_licensed_palette_markers_and_legend() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("series.csv");
+        let output = dir.path().join("series.svg");
+        std::fs::write(&input, "time,control,treatment\n1,1,2\n10,2,4\n100,,6\n").unwrap();
+        let result = handle(
+            Request {
+                operation: "line-chart".into(),
+                input,
+                output: output.clone(),
+                parameter: r#"{"x":"time","series":["control","treatment"],"title":"Trial","x_axis":"Time (s)","y_axis":"Value","x_scale":"log10","y_scale":"log10","tick_count":3,"tick_format":{"format":"scientific","significant_digits":2}}"#.into(),
                 ..Request::default()
             },
             Job::new(),
@@ -5230,6 +5481,8 @@ mod tests {
         assert!(chart.contains("treatment"));
         assert!(chart.contains("Time (s)"));
         assert!(chart.contains("Value"));
+        assert!(chart.contains("1.0e0"));
+        assert!(chart.contains("1.0e2"));
         assert!(!chart.contains("<image"));
         let palette = localwright_core::palettes::palette("batlowS").unwrap();
         let expected_first = palette
@@ -5251,7 +5504,7 @@ mod tests {
                 operation: "scatter".into(),
                 input: dir.path().join("series.csv"),
                 output: scatter.clone(),
-                parameter: r#"{"x":"time","series":["control","treatment"],"palette":"batlowS"}"#
+                parameter: r#"{"x":"time","series":["control","treatment"],"palette":"batlowS","x_scale":"log10","tick_count":3,"tick_format":{"format":"scientific","significant_digits":2}}"#
                     .into(),
                 ..Request::default()
             },
@@ -5263,6 +5516,7 @@ mod tests {
         assert!(scatter_svg.contains("treatment"));
         assert!(scatter_svg.contains(expected_first));
         assert!(scatter_svg.contains(expected_second));
+        assert!(scatter_svg.contains("1.0e0"));
     }
 
     #[test]
@@ -5326,6 +5580,31 @@ mod tests {
     }
 
     #[test]
+    fn configured_uncertainty_chart_uses_log_axes_and_tick_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("log-uncertainty.csv");
+        let output = dir.path().join("log-uncertainty.svg");
+        std::fs::write(&input, "dose,mean,lower,upper\n1,2,1,3\n100,100,80,120\n").unwrap();
+        handle(
+            Request {
+                operation: "error-bar-chart".into(),
+                input,
+                output: output.clone(),
+                parameter: r#"{"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"lower","upper":"upper"}],"x_axis":"Dose (mg)","y_axis":"Mean (units)","x_scale":"log10","y_scale":"log10","tick_count":3,"tick_format":{"format":"scientific","significant_digits":2},"show_legend":true}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        let chart = std::fs::read_to_string(output).unwrap();
+        assert!(chart.contains("1.0e0"));
+        assert!(chart.contains("1.0e2"));
+        assert!(chart.contains("Dose (mg)"));
+        assert!(chart.contains("Mean (units)"));
+        assert!(chart.contains("aria-label=\"Legend\""));
+    }
+
+    #[test]
     fn scientific_figure_exports_single_and_multi_series_pdf_without_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("series.csv");
@@ -5354,7 +5633,7 @@ mod tests {
                 operation: "line-chart".into(),
                 input: input.clone(),
                 output: multi.clone(),
-                parameter: r#"{"x":"time","series":["control","treatment"],"title":"Trial","width_mm":210,"height_mm":148}"#.into(),
+                parameter: r#"{"x":"time","series":["control","treatment"],"title":"Trial","width_mm":210,"height_mm":148,"tick_count":3,"tick_format":{"format":"fixed","decimals":1}}"#.into(),
                 ..Request::default()
             },
             Job::new(),
