@@ -30,7 +30,8 @@ No capability is marked device-verified or released. The merged typed-processing
 | export | CSV formula guard; Parquet UTF-8 columns | implemented-unverified |
 | linear-regression | Ordinary least squares with intercept and complete numeric pairs | Linux fixture and CLI-tested |
 | correlation | Pearson coefficient on complete numeric pairs | Linux fixture-tested |
-| line-chart | Labeled vector SVG/PDF lines in table order; multi-series palette parameter accepts qualitative batlowS only, with samples at least 3:1 contrast against white and accessible marker/dash styles; Localwright's sequential/diverging maps are not yet exposed by this operation | Linux figure fixtures and PDF export test passed |
-| scatter | Labeled scatter SVG/PDF; multi-series palette parameter accepts qualitative batlowS only, with samples at least 3:1 contrast against white and accessible marker styles; Localwright's sequential/diverging maps are not yet exposed by this operation | Linux figure fixtures and PDF export test passed |
+| line-chart | Labeled vector SVG/PDF lines in table order; native Parameter JSON supports Localwright linear/log10 axes, 2–12 ticks, fixed/scientific labels and legend choice for single/multi-series; log axes require positive inputs | Route fixtures cover reproducible log ticks, labels, legend control and invalid scales; hosted Check/Integration pending |
+| scatter | Labeled vector SVG/PDF with the same optional axis/tick/legend JSON controls as line-chart; log axes require positive inputs | Route fixtures cover multi-series configured rendering and invalid scales/ticks; hosted Check/Integration pending |
+| error-bar-chart | Labeled uncertainty SVG/PDF; accepts the same optional axis/tick/legend controls; supplied bounds must contain estimates and log axes require positive input values | Configured log-axis/error-bar fixture added alongside existing invalid-bound and source-preservation checks; hosted Check/Integration pending |
 
 See section 04-07 and 10 of the master specification for complete targets.

@@ -234,30 +234,30 @@
     },
     {
       "operation": "error-bar-chart",
-      "description": "Native multi-series estimate and uncertainty interval chart using finite estimate/lower/upper columns; vector SVG or physical-size PDF; uncertainty bounds are supplied by the user, not computed by this renderer",
+      "description": "Native multi-series uncertainty figure with Localwright linear/log10 axes, configured ticks and legend; finite supplied estimates/bounds, bounds contain estimates, incomplete rows skipped; PDF uses physical dimensions",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Two local route fixtures passed for valid rendering, incomplete rows, no-overwrite, original preservation and invalid intervals; hosted Quick, Integration and native matrix pending"
+      "fixture_status": "Added configured-log axes/ticks route fixture plus existing interval validity, source-preservation, incomplete-row and no-overwrite checks; hosted Check/Integration pending"
     },
     {
       "operation": "line-chart",
-      "description": "Monochrome single-series or batlowS qualitative-palette multi-series SVG or physical-size vector PDF line chart with legend, contrast-filtered samples and redundant marker/dash channels; Localwright also bundles sequential batlow/viridis/cividis/plasma/inferno/magma and diverging vik, not selectable by current Data Studio chart operations",
+      "description": "Single- and multi-series vector SVG/PDF; optional Linear/Log10 axes, 2–12 tick controls, fixed/scientific tick labels and legend preference via native Parameter JSON; logarithmic axes validate strictly positive data",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Linux x86_64 single-series and batlowS multi-series vector fixtures passed"
+      "fixture_status": "Added route tests for reproducible dual-log ticks/units, legend preference, nonpositive-data rejection and invalid tick count; hosted Check/Integration pending"
     },
     {
       "operation": "scatter",
-      "description": "Monochrome single-series or batlowS qualitative-palette multi-series scatter SVG or physical-size vector PDF with legend, contrast-filtered samples and distinct markers; Localwright also bundles sequential batlow/viridis/cividis/plasma/inferno/magma and diverging vik, not selectable by current Data Studio chart operations",
+      "description": "Single- and multi-series vector SVG/PDF with the same optional Localwright axis scale, tick format/count and legend controls as line-chart",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Linux x86_64 scatter and multi-series line fixtures passed; additional scatter multi-series target fixtures pending"
+      "fixture_status": "Added route tests for nonpositive log data and invalid tick count; hosted Check/Integration pending"
     },
     {
       "operation": "quantiles",
