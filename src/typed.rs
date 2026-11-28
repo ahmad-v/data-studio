@@ -9441,21 +9441,25 @@ mod tests {
 
         // A batch-wide cap prevents many individually valid 1 MiB cells from
         // expanding one projected 8,192-row batch without bound.
-        let batch_input = directory.path().join("batch-budget.csv");
-        let mut batch_source = File::create(&batch_input).unwrap();
-        writeln!(batch_source, "text").unwrap();
-        let one_mebibyte = vec![b'y'; MAX_STRING_EXPRESSION_CELL_BYTES];
-        for _ in 0..33 {
-            batch_source.write_all(&one_mebibyte).unwrap();
-            batch_source.write_all(b"\n").unwrap();
-        }
-        drop(batch_source);
-        let batch_error = TypedTable::stream_delimited_query_to_output(
+        let batch_input = directory.path().join("batch-budget.parquet");
+        let batch_schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let batch_values = (0..33)
+            .map(|_| Some("y".repeat(MAX_STRING_EXPRESSION_CELL_BYTES)))
+            .collect::<Vec<_>>();
+        let batch = arrow_array::RecordBatch::try_new(
+            batch_schema.clone(),
+            vec![Arc::new(StringArray::from(batch_values)) as ArrayRef],
+        )
+        .unwrap();
+        let mut batch_writer =
+            ArrowWriter::try_new(File::create(&batch_input).unwrap(), batch_schema, None).unwrap();
+        batch_writer.write(&batch).unwrap();
+        batch_writer.close().unwrap();
+        let batch_error = TypedTable::stream_typed_query_to_output(
             &batch_input,
-            b',',
             &parquet,
             b',',
-            query,
+            r#"{"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}]}"#,
             &Job::new(),
         )
         .unwrap_err();
