@@ -1668,9 +1668,19 @@ struct StreamTypedQueryRequest {
     #[serde(default)]
     filters: Vec<StreamQueryFilter>,
     #[serde(default)]
+    filter_logic: StreamFilterLogic,
+    #[serde(default)]
     expressions: Vec<StreamArithmeticExpression>,
     #[serde(default)]
     schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StreamFilterLogic {
+    #[default]
+    All,
+    Any,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1861,6 +1871,7 @@ impl TypedTable {
                 "Select at least one output and no more than {MAX_COLS} columns, including at most {MAX_STREAM_EXPRESSIONS} expressions"
             )));
         }
+        let filter_logic = request.filter_logic;
         let mut requested_filters = request.filter.into_iter().collect::<Vec<_>>();
         requested_filters.extend(request.filters);
         if requested_filters.is_empty() || requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS {
@@ -2154,11 +2165,22 @@ impl TypedTable {
                     if row % 1_024 == 0 {
                         job.check()?;
                     }
-                    let mut matches = true;
+                    let mut matches = matches!(filter_logic, StreamFilterLogic::All);
                     for predicate in &predicates {
-                        if !predicate.matches(&batch, row)? {
-                            matches = false;
-                            break;
+                        let predicate_matches = predicate.matches(&batch, row)?;
+                        match filter_logic {
+                            StreamFilterLogic::All => {
+                                if !predicate_matches {
+                                    matches = false;
+                                    break;
+                                }
+                            }
+                            StreamFilterLogic::Any => {
+                                if predicate_matches {
+                                    matches = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     keep.push(matches);
@@ -2215,6 +2237,10 @@ impl TypedTable {
             "projected_columns":output_column_names,
             "expressions":expressions.iter().map(|expression| expression.source.clone()).collect::<Vec<_>>(),
             "predicate_columns":predicates.iter().map(|predicate| predicate.column.name.clone()).collect::<Vec<_>>(),
+            "filter_logic": match filter_logic {
+                StreamFilterLogic::All => "all",
+                StreamFilterLogic::Any => "any",
+            },
             "memory_bound":"one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
         }))
     }
@@ -7831,6 +7857,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(and_report["output_rows"], 3);
+
+        let any_output = directory.path().join("or-query.parquet");
+        let any_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &any_output,
+            b',',
+            r#"{"columns":["id"],"filter_logic":"any","filters":[{"column":"id","comparison":"eq","value":"1"},{"column":"id","comparison":"eq","value":"4"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(any_report["filter_logic"], "any");
+        assert_eq!(any_report["output_rows"], 2);
+        let mut any_reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&any_output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
+        let any_batch = any_reader.next().unwrap().unwrap();
+        let any_ids = any_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(any_ids.values(), &[1, 4]);
+        assert!(any_reader.next().is_none());
+
+        let invalid_logic_output = directory.path().join("invalid-logic.parquet");
+        assert!(TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &invalid_logic_output,
+            b',',
+            r#"{"columns":["id"],"filter_logic":"xor","filters":[{"column":"id","comparison":"eq","value":"1"}]}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(!invalid_logic_output.exists());
 
         let before = std::fs::read(&output).unwrap();
         assert!(TypedTable::stream_typed_query_to_output(
