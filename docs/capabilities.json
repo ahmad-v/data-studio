@@ -69,12 +69,12 @@
     },
     {
       "operation": "inspect-table",
-      "description": "Native typed table page with up to eight dataset-wide typed filters, stable ascending/descending sort before paging, schema metadata, and explicit page offset/size; input remains bounded in-memory",
+      "description": "Native typed table with dataset-wide filtering/sorting, bounded page loading, first/previous/next/last navigation and 25/50/100 row sizes; filtering and sorting apply before each page is selected",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Tests added for filtered and sorted page boundaries, null-last descending sort, bounded page requests and the native route; hosted Check and Integration pending"
+      "fixture_status": "Backend paging and UI provider tests cover filtered/sorted page boundaries, null-last descending order, bounded size and offset; shared page controls integrated, hosted Check/Integration pending"
     },
     {
       "operation": "export-typed-parquet",
