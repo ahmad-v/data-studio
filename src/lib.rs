@@ -45,6 +45,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"Stream a CSV or TSV source through typed Arrow record batches into a new Parquet file. Optional schema JSON supports type overrides and labels/units. Two passes infer/validate types then write bounded batches. Limits: 256 MiB input, 8 MiB per record, 2 million rows, 8 MiB text per batch and 512 MiB output. Preserves nulls and Arrow types, refuses existing outputs, supports cancellation and verifies the input did not change between passes. XLSX/Parquet input, global sorting and arbitrary expressions are not part of this streaming route."#,
     },
     Operation {
+        id: "stream-parquet-query",
+        label: "Stream typed Parquet query",
+        hint: r#"JSON: {"columns":["site","score"],"filter":{"column":"score","comparison":"gte","value":"10"}}. Reads projected columns from bounded Parquet record batches, applies one typed predicate, and writes a new typed Parquet file without materializing the full dataset. Supports Int64, UInt64, Float64, Boolean and UTF-8 predicates; max 2 GiB input, 512 MiB projected decoded bytes, 8,192 row groups, and 512 MiB output. Existing destinations are never overwritten."#,
+    },
+    Operation {
         id: "filter",
         label: "Filter",
         hint: "Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields.",
@@ -2188,6 +2193,33 @@ fn try_typed_basic_operation(
     output: &Path,
     job: &Job,
 ) -> Result<Option<Outcome>> {
+    if operation == "stream-parquet-query" {
+        if input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("parquet"))
+        {
+            return Err(Error::input(
+                "Streaming typed queries require a Parquet input",
+            ));
+        }
+        if output.as_os_str().is_empty()
+            || output
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_none_or(|extension| !extension.eq_ignore_ascii_case("parquet"))
+        {
+            return Err(Error::input("Choose a new .parquet output file"));
+        }
+        let report =
+            typed::TypedTable::stream_parquet_query_to_parquet(input, output, parameter, job)?;
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            written: Some(output.to_path_buf()),
+            warnings: vec!["This query is streamed through projected Parquet batches with one typed predicate. It does not provide arbitrary expressions, joins, sorting or unbounded execution; file, row-group, decoded-column and output limits apply.".into()],
+            ..Outcome::default()
+        }));
+    }
     if operation == "stream-import-parquet" {
         if output.as_os_str().is_empty()
             || !output
