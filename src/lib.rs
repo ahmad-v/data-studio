@@ -45,6 +45,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"Stream a CSV or TSV source through typed Arrow record batches into a new Parquet file. Optional schema JSON supports type overrides and labels/units. Two passes infer/validate types then write bounded batches. Limits: 256 MiB input, 8 MiB per record, 2 million rows, 8 MiB text per batch and 512 MiB output. Preserves nulls and Arrow types, refuses existing outputs, supports cancellation and verifies the input did not change between passes. XLSX/Parquet input, global sorting and arbitrary expressions are not part of this streaming route."#,
     },
     Operation {
+        id: "stream-typed-query",
+        label: "Stream typed query",
+        hint: r#"JSON: {"columns":["site"],"expressions":[{"name":"adjusted","op":"add","left":"score","right":1.5}],"filter":{"column":"score","comparison":"gte","value":"10"},"schema":{"overrides":{"score":"float64"}}}. CSV/TSV input is typed and staged to temporary Parquet; Parquet inputs are read directly. Query output may be CSV, TSV or Parquet. `filter` or up to eight AND-combined `filters` support Int64, UInt64, Float64, Boolean or UTF-8. Up to 32 arithmetic expressions support add/sub/mul/div over Int64/UInt64/Float64 columns and finite numeric constants; results are nullable Float64, integer precision loss, zero division and non-finite values are errors. Limits: 256 MiB delimited source, 8 MiB/record, 2 million rows, 2 GiB Parquet source, 512 MiB projected decoded bytes/output and 8,192 row groups. Existing outputs are never overwritten."#,
+    },
+    Operation {
         id: "filter",
         label: "Filter",
         hint: "Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields.",
@@ -2188,6 +2193,61 @@ fn try_typed_basic_operation(
     output: &Path,
     job: &Job,
 ) -> Result<Option<Outcome>> {
+    if operation == "stream-typed-query" {
+        let input_kind = input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let output_kind = output
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(input_kind.as_deref(), Some("csv" | "tsv" | "parquet")) {
+            return Err(Error::input(
+                "Streaming typed query input must be CSV, TSV or Parquet",
+            ));
+        }
+        if !matches!(output_kind.as_deref(), Some("csv" | "tsv" | "parquet")) {
+            return Err(Error::input("Choose a new CSV, TSV or Parquet output file"));
+        }
+        let output_delimiter = if output_kind.as_deref() == Some("tsv") {
+            b'\t'
+        } else {
+            b','
+        };
+        let report = match input_kind.as_deref() {
+            Some("parquet") => typed::TypedTable::stream_typed_query_to_output(
+                input,
+                output,
+                output_delimiter,
+                parameter,
+                job,
+            )?,
+            Some("csv") => typed::TypedTable::stream_delimited_query_to_output(
+                input,
+                b',',
+                output,
+                output_delimiter,
+                parameter,
+                job,
+            )?,
+            Some("tsv") => typed::TypedTable::stream_delimited_query_to_output(
+                input,
+                b'\t',
+                output,
+                output_delimiter,
+                parameter,
+                job,
+            )?,
+            _ => unreachable!("input kind validated"),
+        };
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            written: Some(output.to_path_buf()),
+            warnings: vec!["Delimited sources are converted through a temporary typed Parquet stage, so processing uses bounded memory and additional temporary disk space. The query supports up to eight typed AND predicates and bounded add/sub/mul/div Float64 expressions; joins, global sorting and unrestricted size are not included. CSV/TSV cannot distinguish nulls from empty strings in exported cells.".into()],
+            ..Outcome::default()
+        }));
+    }
     if operation == "stream-import-parquet" {
         if output.as_os_str().is_empty()
             || !output

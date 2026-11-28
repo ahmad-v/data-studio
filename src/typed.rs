@@ -6,7 +6,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use localwright_core::{read_bounded, write_new, Error, ErrorKind, Job, Result};
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter, ProjectionMask};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -49,6 +49,124 @@ struct OutputLimitWriter<'a> {
     exceeded: bool,
 }
 
+enum StreamingQuerySink<'a> {
+    Parquet(ArrowWriter<OutputLimitWriter<'a>>),
+    Delimited(csv::Writer<OutputLimitWriter<'a>>),
+}
+
+fn arrow_value_is_text(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 => true,
+        DataType::Dictionary(_, value_type) => arrow_value_is_text(value_type),
+        _ => false,
+    }
+}
+
+impl StreamingQuerySink<'_> {
+    fn write_batch(&mut self, batch: &arrow_array::RecordBatch) -> Result<()> {
+        match self {
+            Self::Parquet(writer) => writer.write(batch).map_err(|error| {
+                if writer.inner().exceeded {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "Streaming output exceeds the 512 MiB limit",
+                    )
+                } else {
+                    Error::input(error.to_string())
+                }
+            }),
+            Self::Delimited(writer) => {
+                let mut string_columns = Vec::with_capacity(batch.num_columns());
+                for column in batch.columns() {
+                    let array = arrow_cast::cast(column, &DataType::Utf8).map_err(|error| {
+                        Error::input(format!("Could not format typed output: {error}"))
+                    })?;
+                    string_columns.push(array);
+                }
+                let strings = string_columns
+                    .iter()
+                    .map(|array| {
+                        array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                            Error::input("Typed output formatter returned an unexpected array")
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for row in 0..batch.num_rows() {
+                    let mut record = Vec::with_capacity(strings.len());
+                    for (index, column) in strings.iter().enumerate() {
+                        if column.is_null(row) {
+                            record.push(String::new());
+                            continue;
+                        }
+                        let value = column.value(row);
+                        if arrow_value_is_text(batch.column(index).data_type()) {
+                            record.push(safe_text(value));
+                        } else {
+                            record.push(value.to_owned());
+                        }
+                    }
+                    writer.write_record(record).map_err(|error| {
+                        if writer.get_ref().exceeded {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "Streaming output exceeds the 512 MiB limit",
+                            )
+                        } else {
+                            Error::input(format!("Could not write delimited batch: {error}"))
+                        }
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<u64> {
+        match self {
+            Self::Parquet(mut writer) => {
+                if let Err(error) = writer.finish() {
+                    if writer.inner().exceeded {
+                        return Err(Error::new(
+                            ErrorKind::Limit,
+                            "Streaming output exceeds the 512 MiB limit",
+                        ));
+                    }
+                    return Err(Error::input(error.to_string()));
+                }
+                if writer.inner().exceeded {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "Streaming output exceeds the 512 MiB limit",
+                    ));
+                }
+                Ok(writer.inner().bytes_written)
+            }
+            Self::Delimited(mut writer) => {
+                writer.flush().map_err(|error| {
+                    if writer.get_ref().exceeded {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Streaming output exceeds the 512 MiB limit",
+                        )
+                    } else {
+                        Error::input(error.to_string())
+                    }
+                })?;
+                let output = writer
+                    .into_inner()
+                    .map_err(|error| Error::input(error.error().to_string()))?;
+                if output.exceeded {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "Streaming output exceeds the 512 MiB limit",
+                    ));
+                }
+                Ok(output.bytes_written)
+            }
+        }
+    }
+}
+
 impl Write for OutputLimitWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if buffer.is_empty() {
@@ -59,7 +177,7 @@ impl Write for OutputLimitWriter<'_> {
             self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "streamed export exceeds the 256 MiB output limit",
+                "streamed output exceeds its configured byte limit",
             ));
         }
         let allowed = buffer
@@ -1481,7 +1599,678 @@ fn write_typed_parquet_batch(
     })
 }
 
+fn parquet_scalar_at(array: &ArrayRef, row: usize) -> Result<Scalar> {
+    if array.is_null(row) {
+        return Ok(Scalar::Null);
+    }
+    let invalid = || Error::input("Unsupported Parquet predicate value type");
+    Ok(match array.data_type() {
+        DataType::Boolean => Scalar::Boolean(
+            array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(invalid)?
+                .value(row),
+        ),
+        DataType::Int64 => Scalar::Int64(
+            array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(invalid)?
+                .value(row),
+        ),
+        DataType::UInt64 => Scalar::UInt64(
+            array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(invalid)?
+                .value(row),
+        ),
+        DataType::Float64 => {
+            let value = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(invalid)?
+                .value(row);
+            if !value.is_finite() {
+                return Err(Error::input(
+                    "Non-finite Parquet predicate values are rejected",
+                ));
+            }
+            Scalar::Float64(value)
+        }
+        DataType::Utf8 => Scalar::String(
+            array
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(invalid)?
+                .value(row)
+                .to_owned(),
+        ),
+        _ => return Err(invalid()),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamQueryFilter {
+    column: String,
+    comparison: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamTypedQueryRequest {
+    columns: Vec<String>,
+    #[serde(default)]
+    filter: Option<StreamQueryFilter>,
+    #[serde(default)]
+    filters: Vec<StreamQueryFilter>,
+    #[serde(default)]
+    expressions: Vec<StreamArithmeticExpression>,
+    #[serde(default)]
+    schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamArithmeticExpression {
+    name: String,
+    op: String,
+    left: StreamArithmeticOperand,
+    right: StreamArithmeticOperand,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StreamArithmeticOperand {
+    Column(String),
+    Constant(f64),
+}
+
+enum ResolvedArithmeticOperand {
+    Column { index: usize, kind: ColumnType },
+    Constant(f64),
+}
+
+struct ResolvedArithmeticExpression {
+    name: String,
+    op: String,
+    left: ResolvedArithmeticOperand,
+    right: ResolvedArithmeticOperand,
+    source: String,
+}
+
+struct StreamArithmeticExpressionPlan {
+    name: String,
+    op: String,
+    left: ResolvedArithmeticOperand,
+    right: ResolvedArithmeticOperand,
+    source: String,
+}
+
+fn remap_arithmetic_operand(
+    operand: ResolvedArithmeticOperand,
+    source_columns: &[usize],
+) -> Result<ResolvedArithmeticOperand> {
+    Ok(match operand {
+        ResolvedArithmeticOperand::Column { index, kind } => ResolvedArithmeticOperand::Column {
+            index: source_columns
+                .iter()
+                .position(|source_index| *source_index == index)
+                .ok_or_else(|| {
+                    Error::input("Arithmetic input is unavailable in the projected record batch")
+                })?,
+            kind,
+        },
+        constant => constant,
+    })
+}
+
+fn numeric_expression_value(
+    batch: &arrow_array::RecordBatch,
+    row: usize,
+    operand: &ResolvedArithmeticOperand,
+) -> Result<Option<f64>> {
+    match operand {
+        ResolvedArithmeticOperand::Constant(value) => Ok(Some(*value)),
+        ResolvedArithmeticOperand::Column { index, kind } => {
+            let scalar = parquet_scalar_at(batch.column(*index), row)?;
+            match (kind, scalar) {
+                (_, Scalar::Null) => Ok(None),
+                (ColumnType::Int64, Scalar::Int64(value)) => {
+                    if value.unsigned_abs() > 9_007_199_254_740_992 {
+                        return Err(Error::input(
+                            "Integer arithmetic operands must be exactly representable as Float64",
+                        ));
+                    }
+                    Ok(Some(value as f64))
+                }
+                (ColumnType::UInt64, Scalar::UInt64(value)) => {
+                    if value > 9_007_199_254_740_992 {
+                        return Err(Error::input(
+                            "Integer arithmetic operands must be exactly representable as Float64",
+                        ));
+                    }
+                    Ok(Some(value as f64))
+                }
+                (ColumnType::Float64, Scalar::Float64(value)) if value.is_finite() => {
+                    Ok(Some(value))
+                }
+                (ColumnType::Float64, Scalar::Float64(_)) => {
+                    Err(Error::input("Non-finite arithmetic operands are rejected"))
+                }
+                _ => Err(Error::input(
+                    "Arithmetic expression column type changed while reading",
+                )),
+            }
+        }
+    }
+}
+
+impl ResolvedArithmeticExpression {
+    fn evaluate(&self, batch: &arrow_array::RecordBatch, row: usize) -> Result<Option<f64>> {
+        let Some(left) = numeric_expression_value(batch, row, &self.left)? else {
+            return Ok(None);
+        };
+        let Some(right) = numeric_expression_value(batch, row, &self.right)? else {
+            return Ok(None);
+        };
+        let value = match self.op.as_str() {
+            "add" => left + right,
+            "sub" => left - right,
+            "mul" => left * right,
+            "div" if right != 0.0 => left / right,
+            "div" => return Err(Error::input("Arithmetic expression division by zero")),
+            _ => {
+                return Err(Error::input(
+                    "Arithmetic expression operator must be add, sub, mul or div",
+                ))
+            }
+        };
+        if !value.is_finite() {
+            return Err(Error::input(
+                "Arithmetic expression produced a non-finite result",
+            ));
+        }
+        Ok(Some(value))
+    }
+}
+
+struct StreamPredicate {
+    batch_index: usize,
+    column: Column,
+    comparison: String,
+    expected: Scalar,
+}
+
+impl StreamPredicate {
+    fn matches(&self, batch: &arrow_array::RecordBatch, row: usize) -> Result<bool> {
+        let actual = parquet_scalar_at(batch.column(self.batch_index), row)?;
+        if matches!(&actual, Scalar::Null) || matches!(&self.expected, Scalar::Null) {
+            return Ok(self.comparison == "eq"
+                && matches!(&actual, Scalar::Null)
+                && matches!(&self.expected, Scalar::Null));
+        }
+        let ordering = compare_scalar(&self.column, &actual, &self.expected)?;
+        Ok(match self.comparison.as_str() {
+            "eq" => ordering.is_eq(),
+            "ne" => !ordering.is_eq(),
+            "lt" => ordering.is_lt(),
+            "lte" => !ordering.is_gt(),
+            "gt" => ordering.is_gt(),
+            "gte" => !ordering.is_lt(),
+            _ => false,
+        })
+    }
+}
+
 impl TypedTable {
+    /// Execute a bounded, typed projection/filter pipeline over Parquet batches.
+    /// Only projected columns plus the predicate column are decoded; matching
+    /// rows are emitted as typed Parquet batches without materializing the file.
+    pub(crate) fn stream_typed_query_to_output(
+        input: &Path,
+        output: &Path,
+        output_delimiter: u8,
+        parameter: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+        const MAX_ROW_GROUPS: usize = 8_192;
+        if parameter.len() > MAX_WORKSPACE_QUERY_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming query settings exceed 16 KiB",
+            ));
+        }
+        let request: StreamTypedQueryRequest = serde_json::from_str(parameter)?;
+        if request.schema.is_some() {
+            return Err(Error::input(
+                "Schema overrides apply to CSV/TSV sources only",
+            ));
+        }
+        const MAX_STREAM_EXPRESSIONS: usize = 32;
+        if request.columns.len() + request.expressions.len() == 0
+            || request.columns.len() + request.expressions.len() > MAX_COLS
+            || request.expressions.len() > MAX_STREAM_EXPRESSIONS
+        {
+            return Err(Error::input(format!(
+                "Select at least one output and no more than {MAX_COLS} columns, including at most {MAX_STREAM_EXPRESSIONS} expressions"
+            )));
+        }
+        let mut requested_filters = request.filter.into_iter().collect::<Vec<_>>();
+        requested_filters.extend(request.filters);
+        if requested_filters.is_empty() || requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS {
+            return Err(Error::input(format!(
+                "Choose between 1 and {MAX_WORKSPACE_QUERY_FILTERS} typed filters"
+            )));
+        }
+        let metadata = std::fs::metadata(input)
+            .map_err(|error| Error::input(format!("Could not inspect Parquet source: {error}")))?;
+        if !metadata.is_file() || metadata.len() > MAX_INPUT_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Parquet query requires a regular file no larger than 2 GiB",
+            ));
+        }
+        let initial_len = metadata.len();
+        let initial_modified = metadata.modified().ok();
+        let file = File::open(input).map_err(|error| Error::input(error.to_string()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| Error::input(error.to_string()))?;
+        let source_schema = builder.schema().clone();
+        if source_schema.fields().is_empty() || source_schema.fields().len() > MAX_COLS {
+            return Err(Error::input("Invalid Parquet column count"));
+        }
+        if builder.metadata().num_row_groups() > MAX_ROW_GROUPS {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Parquet query exceeds the 8,192 row-group limit",
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        if source_schema
+            .fields()
+            .iter()
+            .any(|field| field.name().is_empty() || !names.insert(field.name()))
+        {
+            return Err(Error::input(
+                "Parquet column names must be unique and nonempty",
+            ));
+        }
+        let mut output_indices = Vec::with_capacity(request.columns.len());
+        let mut output_names = std::collections::HashSet::new();
+        let mut output_column_names =
+            Vec::with_capacity(request.columns.len() + request.expressions.len());
+        for name in &request.columns {
+            let index = source_schema
+                .index_of(name)
+                .map_err(|_| Error::input(format!("Unknown output column: {name:?}")))?;
+            if !output_names.insert(name.clone()) {
+                return Err(Error::input(format!(
+                    "Output column {name:?} was selected more than once"
+                )));
+            }
+            output_indices.push(index);
+            output_column_names.push(name.clone());
+        }
+        let mut needed = output_indices.clone();
+        let mut expression_sources = Vec::with_capacity(request.expressions.len());
+        for expression in &request.expressions {
+            validate_column_name(&expression.name)?;
+            if source_schema.index_of(&expression.name).is_ok()
+                || !output_names.insert(expression.name.clone())
+            {
+                return Err(Error::input(format!(
+                    "Arithmetic output column {:?} conflicts with another column",
+                    expression.name
+                )));
+            }
+            if !matches!(expression.op.as_str(), "add" | "sub" | "mul" | "div") {
+                return Err(Error::input(
+                    "Arithmetic expression operator must be add, sub, mul or div",
+                ));
+            }
+            let resolve = |operand: &StreamArithmeticOperand,
+                           needed: &mut Vec<usize>|
+             -> Result<ResolvedArithmeticOperand> {
+                match operand {
+                    StreamArithmeticOperand::Column(name) => {
+                        let index = source_schema.index_of(name).map_err(|_| {
+                            Error::input(format!("Unknown arithmetic input column: {name:?}"))
+                        })?;
+                        let kind = match source_schema.field(index).data_type() {
+                            DataType::Int64 => ColumnType::Int64,
+                            DataType::UInt64 => ColumnType::UInt64,
+                            DataType::Float64 => ColumnType::Float64,
+                            _ => {
+                                return Err(Error::input(format!(
+                                "Arithmetic input column {name:?} must be Int64, UInt64 or Float64"
+                            )))
+                            }
+                        };
+                        if !needed.contains(&index) {
+                            needed.push(index);
+                        }
+                        Ok(ResolvedArithmeticOperand::Column { index, kind })
+                    }
+                    StreamArithmeticOperand::Constant(value) if value.is_finite() => {
+                        Ok(ResolvedArithmeticOperand::Constant(*value))
+                    }
+                    StreamArithmeticOperand::Constant(_) => {
+                        Err(Error::input("Arithmetic constants must be finite numbers"))
+                    }
+                }
+            };
+            let left = resolve(&expression.left, &mut needed)?;
+            let right = resolve(&expression.right, &mut needed)?;
+            expression_sources.push(StreamArithmeticExpressionPlan {
+                name: expression.name.clone(),
+                op: expression.op.clone(),
+                left,
+                right,
+                source: format!(
+                    "{}({:?},{:?})",
+                    expression.op, expression.left, expression.right
+                ),
+            });
+            output_column_names.push(expression.name.clone());
+        }
+        let mut predicate_sources = Vec::with_capacity(requested_filters.len());
+        for filter in requested_filters {
+            let predicate_index = source_schema
+                .index_of(&filter.column)
+                .map_err(|_| Error::input(format!("Unknown filter column: {:?}", filter.column)))?;
+            let predicate_type = source_schema.field(predicate_index).data_type();
+            let predicate_kind = match predicate_type {
+                DataType::Int64 => ColumnType::Int64,
+                DataType::UInt64 => ColumnType::UInt64,
+                DataType::Float64 => ColumnType::Float64,
+                DataType::Boolean => ColumnType::Boolean,
+                DataType::Utf8 => ColumnType::String,
+                _ => return Err(Error::input("Streaming Parquet predicates support Int64, UInt64, Float64, Boolean and UTF-8 columns")),
+            };
+            if !matches!(
+                filter.comparison.as_str(),
+                "eq" | "ne" | "lt" | "lte" | "gt" | "gte"
+            ) {
+                return Err(Error::input(
+                    "Comparison must be eq, ne, lt, lte, gt or gte",
+                ));
+            }
+            let column = Column {
+                name: filter.column,
+                kind: predicate_kind,
+                values: Vec::new(),
+                raw_text: Vec::new(),
+                categories: Vec::new(),
+                metadata: ColumnMetadata::default(),
+            };
+            let expected = if predicate_kind == ColumnType::String {
+                Scalar::String(filter.value)
+            } else if is_missing(&filter.value) {
+                Scalar::Null
+            } else {
+                parse_filter_value(&column, &filter.value)?
+            };
+            if !needed.contains(&predicate_index) {
+                needed.push(predicate_index);
+            }
+            predicate_sources.push((predicate_index, column, filter.comparison, expected));
+        }
+        needed.sort_unstable();
+        let expressions = expression_sources
+            .into_iter()
+            .map(|plan| {
+                Ok(ResolvedArithmeticExpression {
+                    name: plan.name,
+                    op: plan.op,
+                    left: remap_arithmetic_operand(plan.left, &needed)?,
+                    right: remap_arithmetic_operand(plan.right, &needed)?,
+                    source: plan.source,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let predicates = predicate_sources
+            .into_iter()
+            .map(
+                |(source_index, column, comparison, expected)| StreamPredicate {
+                    batch_index: needed
+                        .iter()
+                        .position(|index| *index == source_index)
+                        .unwrap(),
+                    column,
+                    comparison,
+                    expected,
+                },
+            )
+            .collect::<Vec<_>>();
+        let output_batch_indices = output_indices
+            .iter()
+            .map(|index| {
+                needed
+                    .iter()
+                    .position(|needed_index| needed_index == index)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let projection = ProjectionMask::roots(builder.parquet_schema(), needed.iter().copied());
+        let expected_rows = u64::try_from(builder.metadata().file_metadata().num_rows())
+            .map_err(|_| Error::input("Invalid Parquet row count"))?;
+        let mut decoded_bytes = 0u64;
+        for group in builder.metadata().row_groups() {
+            for index in &needed {
+                let column = group
+                    .columns()
+                    .get(*index)
+                    .ok_or_else(|| Error::input("Invalid Parquet column metadata"))?;
+                decoded_bytes = decoded_bytes
+                    .checked_add(
+                        u64::try_from(column.uncompressed_size())
+                            .map_err(|_| Error::input("Invalid Parquet column size"))?,
+                    )
+                    .filter(|bytes| *bytes <= MAX_DECODED_BYTES)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Projected Parquet columns exceed the 512 MiB decoded-size limit",
+                        )
+                    })?;
+            }
+        }
+        let mut output_fields = output_indices
+            .iter()
+            .map(|index| source_schema.field(*index).clone())
+            .collect::<Vec<_>>();
+        for expression in &expressions {
+            let mut metadata = std::collections::HashMap::new();
+            metadata.insert("localwright.logical_type".into(), "float64".into());
+            metadata.insert("localwright.expression".into(), expression.source.clone());
+            output_fields.push(
+                Field::new(&expression.name, DataType::Float64, true).with_metadata(metadata),
+            );
+        }
+        let output_schema = Arc::new(Schema::new_with_metadata(
+            output_fields,
+            source_schema.metadata().clone(),
+        ));
+        let mut reader = builder
+            .with_projection(projection)
+            .with_batch_size(8_192)
+            .build()
+            .map_err(|error| Error::input(error.to_string()))?;
+        let mut input_rows = 0u64;
+        let mut output_rows = 0u64;
+        let mut output_bytes = 0u64;
+        let output_kind = output
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(output_kind.as_deref(), Some("parquet" | "csv" | "tsv")) {
+            return Err(Error::input(
+                "Streaming typed query output must be Parquet, CSV or TSV",
+            ));
+        }
+        write_new(output, |file| {
+            let limited = OutputLimitWriter {
+                file,
+                bytes_written: 0,
+                max_bytes: MAX_STREAM_TYPED_OUTPUT_BYTES,
+                exceeded: false,
+            };
+            let mut writer = match output_kind.as_deref() {
+                Some("parquet") => StreamingQuerySink::Parquet(
+                    ArrowWriter::try_new(limited, output_schema.clone(), None)
+                        .map_err(|error| Error::input(error.to_string()))?,
+                ),
+                Some("csv" | "tsv") => StreamingQuerySink::Delimited(
+                    csv::WriterBuilder::new()
+                        .delimiter(if output_kind.as_deref() == Some("tsv") {
+                            b'\t'
+                        } else {
+                            output_delimiter
+                        })
+                        .from_writer(limited),
+                ),
+                _ => unreachable!("output kind validated"),
+            };
+            if let StreamingQuerySink::Delimited(writer) = &mut writer {
+                let safe_headers = output_column_names
+                    .iter()
+                    .map(|name| safe_text(name))
+                    .collect::<Vec<_>>();
+                writer.write_record(&safe_headers).map_err(|error| {
+                    Error::input(format!("Could not write delimited header: {error}"))
+                })?;
+            }
+            for batch in reader.by_ref() {
+                job.check()?;
+                let batch = batch.map_err(|error| Error::input(error.to_string()))?;
+                let mut keep = Vec::with_capacity(batch.num_rows());
+                for row in 0..batch.num_rows() {
+                    if row % 1_024 == 0 {
+                        job.check()?;
+                    }
+                    let mut matches = true;
+                    for predicate in &predicates {
+                        if !predicate.matches(&batch, row)? {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    keep.push(matches);
+                }
+                let mask = BooleanArray::from(keep);
+                let filtered = arrow_select::filter::filter_record_batch(&batch, &mask)
+                    .map_err(|error| Error::input(error.to_string()))?;
+                let mut output_arrays = output_batch_indices
+                    .iter()
+                    .map(|index| filtered.column(*index).clone())
+                    .collect::<Vec<_>>();
+                for expression in &expressions {
+                    let mut values = Vec::with_capacity(filtered.num_rows());
+                    for row in 0..filtered.num_rows() {
+                        if row % 1_024 == 0 {
+                            job.check()?;
+                        }
+                        values.push(expression.evaluate(&filtered, row)?);
+                    }
+                    output_arrays.push(Arc::new(Float64Array::from(values)) as ArrayRef);
+                }
+                let projected =
+                    arrow_array::RecordBatch::try_new(output_schema.clone(), output_arrays)
+                        .map_err(|error| Error::input(error.to_string()))?;
+                input_rows = input_rows.saturating_add(batch.num_rows() as u64);
+                output_rows = output_rows.saturating_add(projected.num_rows() as u64);
+                job.check()?;
+                writer.write_batch(&projected)?;
+                job.progress(input_rows, expected_rows);
+            }
+            if input_rows != expected_rows {
+                return Err(Error::input("Parquet row count changed while reading"));
+            }
+            let final_metadata =
+                std::fs::metadata(input).map_err(|error| Error::input(error.to_string()))?;
+            if final_metadata.len() != initial_len
+                || initial_modified
+                    .is_some_and(|modified| final_metadata.modified().ok() != Some(modified))
+            {
+                return Err(Error::input(
+                    "Parquet source changed while querying; retry the operation",
+                ));
+            }
+            job.check()?;
+            output_bytes = writer.finish()?;
+            Ok(())
+        })?;
+        job.progress(expected_rows, expected_rows);
+        Ok(serde_json::json!({
+            "operation":"stream-typed-query",
+            "input_rows":input_rows,
+            "output_rows":output_rows,
+            "output_bytes":output_bytes,
+            "projected_columns":output_column_names,
+            "expressions":expressions.iter().map(|expression| expression.source.clone()).collect::<Vec<_>>(),
+            "predicate_columns":predicates.iter().map(|predicate| predicate.column.name.clone()).collect::<Vec<_>>(),
+            "memory_bound":"one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
+        }))
+    }
+
+    /// Stream a CSV/TSV source through typed batch conversion, then execute the
+    /// same projected record-batch query and stream a Parquet/CSV/TSV result.
+    /// The typed Parquet stage is disk-backed and temporary, so input size does
+    /// not imply full-table memory materialization.
+    pub(crate) fn stream_delimited_query_to_output(
+        input: &Path,
+        input_delimiter: u8,
+        output: &Path,
+        output_delimiter: u8,
+        parameter: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        if parameter.len() > MAX_WORKSPACE_QUERY_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming query settings exceed 16 KiB",
+            ));
+        }
+        let mut query: serde_json::Value = serde_json::from_str(parameter)?;
+        let schema = query
+            .as_object_mut()
+            .and_then(|object| object.remove("schema"));
+        let schema_json = match schema {
+            Some(value) => serde_json::to_string(&value)?,
+            None => String::new(),
+        };
+        SchemaRequest::from_json(&schema_json)?;
+        let query_json = serde_json::to_string(&query)?;
+        let temporary = tempfile::tempdir()?;
+        let intermediate = temporary.path().join("typed-query.parquet");
+        let import = Self::stream_import_delimited_to_parquet(
+            input,
+            input_delimiter,
+            &intermediate,
+            &schema_json,
+            job,
+        )?;
+        let mut report = Self::stream_typed_query_to_output(
+            &intermediate,
+            output,
+            output_delimiter,
+            &query_json,
+            job,
+        )?;
+        if let Some(object) = report.as_object_mut() {
+            object.insert("source_format".into(), serde_json::json!("csv/tsv"));
+            object.insert("typed_stage_rows".into(), import["rows"].clone());
+            object.insert("temporary_parquet_stage".into(), serde_json::json!(true));
+        }
+        Ok(report)
+    }
+
     /// Infer a complete delimited schema, then convert rows to typed Arrow batches
     /// and write Parquet without retaining the full table. The two passes compare
     /// a bounded row fingerprint as well as file metadata before accepting output.
@@ -6982,5 +7771,283 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Cancelled);
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn streaming_parquet_query_projects_filters_and_preserves_typed_output() {
+        use arrow_array::RecordBatchReader;
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("source.csv");
+        let source_parquet = directory.path().join("source.parquet");
+        let output = directory.path().join("query.parquet");
+        std::fs::write(
+            &source_csv,
+            "id,label,score\n1,a,1.5\n2,b,2.5\n3,c,3.5\n4,d,4.5\n,,\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"id":"int64","score":"float64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let source_before = std::fs::read(&source_parquet).unwrap();
+        let report = TypedTable::stream_typed_query_to_output(
+            &source_parquet, &output, b',',
+            r#"{"columns":["label","score"],"filter":{"column":"id","comparison":"gte","value":"3"}}"#,
+            &Job::new(),
+        ).unwrap();
+        assert_eq!(report["input_rows"], 5);
+        assert_eq!(report["output_rows"], 2);
+        assert_eq!(std::fs::read(&source_parquet).unwrap(), source_before);
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+            .unwrap()
+            .with_batch_size(2)
+            .build()
+            .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(1).data_type(), &DataType::Float64);
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        let scores = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(scores.value(0), 3.5);
+        assert_eq!(scores.value(1), 4.5);
+        assert!(reader.next().is_none());
+
+        let and_output = directory.path().join("and-query.parquet");
+        let and_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &and_output,
+            b',',
+            r#"{"columns":["id","score"],"filters":[{"column":"id","comparison":"ne","value":"3"},{"column":"score","comparison":"gte","value":"1.5"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(and_report["output_rows"], 3);
+
+        let before = std::fs::read(&output).unwrap();
+        assert!(TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":["score"],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), before);
+    }
+
+    #[test]
+    fn streaming_typed_query_evaluates_nullable_arithmetic_expressions() {
+        use arrow_array::RecordBatchReader;
+        let directory = tempfile::tempdir().unwrap();
+        let csv_path = directory.path().join("expression-source.csv");
+        let parquet_path = directory.path().join("expression-source.parquet");
+        std::fs::write(&csv_path, "id,score\n1,2.5\n2,4.0\n,\n").unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &csv_path,
+            b',',
+            &parquet_path,
+            r#"{"overrides":{"id":"int64","score":"float64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+
+        let arithmetic_output = directory.path().join("arithmetic.parquet");
+        let arithmetic_report = TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &arithmetic_output,
+            b',',
+            r#"{"columns":["id"],"expressions":[{"name":"adjusted","op":"add","left":"score","right":1.25}],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(arithmetic_report["output_rows"], 2);
+        let mut reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&arithmetic_output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.field(1).data_type(), &DataType::Float64);
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get("localwright.logical_type")
+                .unwrap(),
+            "float64"
+        );
+        assert!(schema
+            .field(1)
+            .metadata()
+            .contains_key("localwright.expression"));
+        let batch = reader.next().unwrap().unwrap();
+        let adjusted = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(adjusted.value(0), 3.75);
+        assert_eq!(adjusted.value(1), 5.25);
+
+        let null_output = directory.path().join("null-expression.parquet");
+        let null_report = TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &null_output,
+            b',',
+            r#"{"columns":[],"expressions":[{"name":"null_plus","op":"add","left":"score","right":1.0}],"filter":{"column":"id","comparison":"eq","value":""}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(null_report["output_rows"], 1);
+        let mut reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&null_output).unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(values.is_null(0));
+
+        let division_output = directory.path().join("division-by-zero.parquet");
+        assert!(TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &division_output,
+            b',',
+            r#"{"columns":["id"],"expressions":[{"name":"invalid","op":"div","left":"score","right":0.0}],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(!division_output.exists());
+
+        let overflow_output = directory.path().join("non-finite-expression.parquet");
+        assert!(TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &overflow_output,
+            b',',
+            r#"{"columns":["id"],"expressions":[{"name":"overflow","op":"mul","left":1.7976931348623157e308,"right":2.0}],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(!overflow_output.exists());
+    }
+
+    #[test]
+    fn streaming_parquet_query_handles_source_larger_than_materialization_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("wide.csv");
+        let input = directory.path().join("wide.parquet");
+        let output = directory.path().join("few.parquet");
+        let mut source = File::create(&csv).unwrap();
+        writeln!(source, "id,score,payload").unwrap();
+        for row in 0..28_000u64 {
+            let mut seed = row.wrapping_add(0x9e37_79b9);
+            let payload = (0..800)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    char::from(b'a' + ((seed >> 32) % 26) as u8)
+                })
+                .collect::<String>();
+            writeln!(source, "{row},{},{payload}", row as f64 / 10.0).unwrap();
+        }
+        source.sync_all().unwrap();
+        assert!(std::fs::metadata(&csv).unwrap().len() > MAX_BYTES);
+        TypedTable::stream_import_delimited_to_parquet(&csv, b',', &input, "", &Job::new())
+            .unwrap();
+        assert!(std::fs::metadata(&input).unwrap().len() > MAX_BYTES);
+        let report = TypedTable::stream_typed_query_to_output(
+            &input,
+            &output,
+            b',',
+            r#"{"columns":["id","score"],"filter":{"column":"id","comparison":"gte","value":"27998"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["input_rows"], 28_000);
+        assert_eq!(report["output_rows"], 2);
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+            .unwrap()
+            .with_batch_size(8)
+            .build()
+            .unwrap();
+        let mut ids = Vec::new();
+        for batch in reader.by_ref() {
+            let batch = batch.unwrap();
+            let array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            ids.extend((0..array.len()).map(|row| array.value(row)));
+        }
+        assert_eq!(ids, [27_998, 27_999]);
+    }
+
+    #[test]
+    fn streaming_delimited_query_stages_typed_batches_and_writes_csv() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("wide.tsv");
+        let output = directory.path().join("result.csv");
+        let mut source = File::create(&input).unwrap();
+        writeln!(source, "id\tscore\tnote\tpayload").unwrap();
+        for row in 0..24_000u64 {
+            let mut seed = row.wrapping_add(0x517c_c1b7);
+            let payload = (0..800)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    char::from(b'a' + ((seed >> 32) % 26) as u8)
+                })
+                .collect::<String>();
+            let note = if row >= 23_998 {
+                "=SUM(A1:A2)"
+            } else {
+                "ordinary text"
+            };
+            writeln!(source, "{row}\t{}\t{note}\t{payload}", row as f64 / 4.0).unwrap();
+        }
+        source.sync_all().unwrap();
+        assert!(std::fs::metadata(&input).unwrap().len() > MAX_BYTES);
+        let source_before = std::fs::metadata(&input).unwrap();
+        let source_before_modified = source_before.modified().unwrap();
+        let report = TypedTable::stream_delimited_query_to_output(
+            &input,
+            b'\t',
+            &output,
+            b',',
+            r#"{"columns":["id","score","note"],"filters":[{"column":"id","comparison":"gte","value":"23998"},{"column":"score","comparison":"gte","value":"5999.5"}],"schema":{"overrides":{"id":"int64","score":"float64","note":"string"}}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["typed_stage_rows"], 24_000);
+        assert_eq!(report["output_rows"], 2);
+        let source_after = std::fs::metadata(&input).unwrap();
+        assert_eq!(source_after.len(), source_before.len());
+        assert_eq!(source_after.modified().unwrap(), source_before_modified);
+        let mut csv_reader = csv::Reader::from_path(&output).unwrap();
+        assert_eq!(
+            csv_reader.headers().unwrap().iter().collect::<Vec<_>>(),
+            ["id", "score", "note"]
+        );
+        let rows = csv_reader
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0][0], "23998");
+        assert_eq!(&rows[1][0], "23999");
+        assert_eq!(&rows[0][2], "'=SUM(A1:A2)");
     }
 }
