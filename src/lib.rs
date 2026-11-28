@@ -16,93 +16,438 @@ use parquet::{
 };
 use project::{Project, Step};
 use std::{io::Cursor, path::Path, sync::Arc};
-pub const OPERATIONS:&[Operation]=&[
- Operation{id:"preview",label:"Preview",hint:"Preview CSV, TSV, XLSX or supported flat scalar Parquet columns as text. For XLSX, enter a worksheet name or leave blank for the first sheet."},
- Operation{id:"inspect-schema",label:"Inspect typed schema",hint:r#"Optional JSON: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates per-column types and missing values without changing source data. Optional new .json report."#},
- Operation{id:"inspect-table",label:"Inspect typed table",hint:r#"Optional JSON query: {"worksheet":"Data","filters":[{"column":"score","comparison":"gte","value":"10"}],"sort":{"column":"date","descending":true},"offset":0,"limit":100}. `worksheet` is optional for XLSX (leave blank/default for the first sheet); a plain worksheet name remains supported. Up to eight typed filters apply to the complete dataset before page selection. Unsorted CSV/TSV queries stream two passes from disk and retain only schema state, bounded category dictionaries, counters and the selected page (maximum 256 MiB source, 8 MiB record, 32 MiB category text and 100,000 categories). Global sort, XLSX and Parquet use the existing 16 MiB in-memory path; this is a streaming table query, not a general out-of-core transformation engine. Table header sort and search apply only to the displayed page. Optional output is not supported."#},
- Operation{id:"export-typed-parquet",label:"Export typed Parquet",hint:r#"Required JSON schema options: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates primitive types, nulls and categoricals, then writes a new typed .parquet file."#},
- Operation{id:"filter",label:"Filter",hint:"Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields."},
- Operation{id:"select-columns",label:"Select columns",hint:"Enter comma-separated column names in output order. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use typed columns for previews and supported outputs. CSV/TSV output serializes nulls as empty fields."},
- Operation{id:"sort",label:"Sort rows",hint:"Enter a column name. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use stable typed order for previews and supported outputs; nulls sort last. CSV/TSV output serializes nulls as empty fields."},
- Operation{id:"deduplicate",label:"Deduplicate rows",hint:"Keep the first occurrence of each exact row. Optional CSV, TSV or Parquet output."},
- Operation{id:"mask-column",label:"Mask a column",hint:"Enter the exact column name. Replace its nonempty cells with [MASKED]. Optional new CSV, TSV or Parquet output."},
- Operation{id:"inner-join",label:"Inner join tables",hint:r#"Enter JSON with right_path, left_key and right_key. CSV, TSV, first-sheet XLSX and supported scalar Parquet use type-matched keys (nulls never match); other formats retain exact nonblank text matching. Typed output preserves column types."#},
- Operation{id:"left-join",label:"Left join tables",hint:r#"Enter JSON with right_path, left_key and right_key. Typed CSV/TSV/XLSX/Parquet joins preserve unmatched left rows and nullable right columns. Null keys never match."#},
- Operation{id:"right-join",label:"Right join tables",hint:r#"Enter JSON with right_path, left_key and right_key. Typed CSV/TSV/XLSX/Parquet joins preserve right-row order and unmatched right rows; the right key remains omitted for compatibility."#},
- Operation{id:"full-join",label:"Full outer join tables",hint:r#"Enter JSON with right_path, left_key and right_key. Typed CSV/TSV/XLSX/Parquet joins preserve both unmatched sides and keep nulls in missing-side columns."#},
- Operation{id:"drop-missing",label:"Drop rows with missing values",hint:"Enter a column name. Removes rows where that column is blank after trimming whitespace."},
- Operation{id:"fill-missing",label:"Fill missing values",hint:"Enter column=value. Replaces blank or whitespace-only cells in the selected column."},
- Operation{id:"rename-column",label:"Rename a column",hint:"Enter old=new. The new name must be unique and nonblank. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs preserve inferred types in previews and Parquet output; CSV/TSV output serializes nulls as empty fields."},
- Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-only step such as `group-summary`. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, grouped descriptive summaries, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
- Operation{id:"counts",label:"Value counts",hint:"Enter a column name to count exact values, including blanks. Preview shows up to 30 groups."},
- Operation{id:"select-sql",label:"Run a local SQL query",hint:"Enter one SQLite SELECT over the input table. Use explicit numeric casts for imported text."},
- Operation{id:"stream-filter-export",label:"Stream filter and project to CSV/TSV",hint:r#"Parameter JSON: {"columns":["site","score"],"filters":[{"column":"score","comparison":"gte","value":"10"}]}. CSV/TSV only. Predicate columns infer boolean, int64, uint64, finite float64, date, time, datetime or string; all-null columns accept only blank equality. Supports typed eq, ne, lt, lte, gt and gte conjunctions; preserves row order; writes only selected columns to a new CSV/TSV. Limits: 256 MiB input/output, 8 MiB record, 2 million input rows, 16 KiB settings, 8 predicates. Source files and existing outputs are preserved. This is a focused streaming route, not a general out-of-core engine."#},
- Operation{id:"group-summary",label:"Grouped numeric summary",hint:"Enter group-column,value-column. CSV/TSV are scanned in two bounded passes (256 MiB input maximum) and retain only capped group aggregates; XLSX and Parquet use the existing materialized typed path. Reports counts, missing values, mean, sample SD and range. This streaming operation does not make other processing out-of-core."},
- Operation{id:"summary",label:"Summary",hint:"Parameter: column name. Finite numeric values only; blanks excluded, invalid values rejected."},
- Operation{id:"quantiles",label:"Quantiles and IQR",hint:"Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet values use typed columns; nulls are excluded and unsafe integer-to-float conversions are rejected."},
- Operation{id:"standard-error",label:"Standard error",hint:"Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet use typed columns; nulls are excluded."},
- Operation{id:"mean-ci",label:"Mean confidence interval",hint:"Parameter: inferred numeric column. Typed CSV, TSV, first-worksheet XLSX and Parquet; reports a two-sided 95% Student-t interval."},
- Operation{id:"bootstrap-mean-ci",label:"Bootstrap mean interval",hint:"Parameter: inferred numeric column. Typed CSV, TSV, first-worksheet XLSX and Parquet; deterministic 95% percentile bootstrap."},
- Operation{id:"bootstrap-median-ci",label:"Bootstrap median interval",hint:"Parameter: inferred numeric column. Typed CSV, TSV, first-worksheet XLSX and Parquet; deterministic 95% percentile bootstrap."},
- Operation{id:"welch-t-test",label:"Welch two-sample test",hint:"Enter group-column,value-column. Typed numeric values; null values and blank/null groups are excluded. Requires two groups with at least two observations each."},
- Operation{id:"paired-t-test",label:"Paired t test",hint:"Enter first-column,second-column. Typed numeric columns; incomplete pairs are excluded while preserving row alignment."},
- Operation{id:"one-way-anova",label:"One-way ANOVA",hint:"Enter group-column,value-column. Typed numeric values; null values and blank/null groups are excluded."},
- Operation{id:"spearman",label:"Spearman rank correlation",hint:"Enter x-column,y-column. Typed numeric columns; complete pairs only, average ranks for ties and approximate p value."},
- Operation{id:"correlation-interval",label:"Pearson correlation interval",hint:"Enter x-column,y-column. Typed numeric columns; complete pairs only. Reports a two-sided 95% Fisher-z interval."},
- Operation{id:"recode-values",label:"Recode exact values",hint:r#"Parameter JSON: {"column":"status","mapping":{"old":"new"}}. Unlisted values remain unchanged."#},
- Operation{id:"convert-number",label:"Convert to numeric text",hint:r#"Parameter JSON: {"column":"amount"}. Validates finite numbers and normalizes their text; blanks remain blank."#},
- Operation{id:"convert-integer",label:"Convert to integer text",hint:r#"Parameter JSON: {"column":"count"}. Requires exact signed 64-bit whole numbers; blanks remain blank."#},
- Operation{id:"convert-boolean",label:"Convert to boolean text",hint:r#"Parameter JSON: {"column":"active"}. Accepts true/false, yes/no or 1/0 and writes true/false."#},
- Operation{id:"split-column",label:"Split a column",hint:r#"Parameter JSON: {"column":"name","delimiter":" ","new_columns":["first","last"]}. Every nonblank row must split into exactly the declared parts."#},
- Operation{id:"merge-columns",label:"Merge columns",hint:r#"Parameter JSON: {"columns":["first","last"],"name":"full","delimiter":" "}. Source columns remain unchanged."#},
- Operation{id:"pivot",label:"Pivot long to wide",hint:r#"Parameter JSON: {"id_column":"id","pivot_column":"year","value_column":"value"}. Duplicate id/category pairs are rejected."#},
- Operation{id:"unpivot",label:"Unpivot wide to long",hint:r#"Parameter JSON: {"id_columns":["id"],"value_columns":["2024","2025"],"variable_name":"year","value_name":"value"}."#},
- Operation{id:"group-sum",label:"Group and sum",hint:r#"Parameter JSON: {"group_column":"site","value_column":"count"}. Supported CSV, TSV, first-sheet XLSX and scalar Parquet use the typed aggregator; null numeric values are excluded and output schema is preserved."#},
- Operation{id:"group-mean",label:"Group and average",hint:r#"Parameter JSON: {"group_column":"site","value_column":"score"}. Supported CSV, TSV, first-sheet XLSX and scalar Parquet use the typed aggregator; null numeric values are excluded and output schema is preserved."#},
- Operation{id:"filter-contains",label:"Filter literal contains",hint:r#"Parameter JSON: {"column":"name","value":"Ada"}. Case-sensitive literal substring match; empty search terms are rejected."#},
- Operation{id:"filter-not-contains",label:"Filter literal does not contain",hint:r#"Parameter JSON: {"column":"name","value":"test"}. Case-sensitive literal substring exclusion."#},
- Operation{id:"head-rows",label:"Keep first rows",hint:r#"Parameter JSON: {"rows":100}. Keeps the first N rows in their existing order."#},
- Operation{id:"tail-rows",label:"Keep last rows",hint:r#"Parameter JSON: {"rows":100}. Keeps the last N rows in their existing order."#},
- Operation{id:"drop-duplicates-by-columns",label:"Drop duplicates by columns",hint:r#"Parameter JSON: {"columns":["email"]}. Keeps the first exact key occurrence in input order."#},
- Operation{id:"add-index-column",label:"Add row index",hint:r#"Parameter JSON: {"name":"row_number","start":1}. Adds sequential signed 64-bit indices in row order."#},
- Operation{id:"add-constant-column",label:"Add constant column",hint:r#"Parameter JSON: {"name":"cohort","value":"pilot"}. Adds the specified text to every row."#},
- Operation{id:"normalize-text",label:"Normalize text column",hint:r#"Parameter JSON: {"column":"name","mode":"trim"}. Modes: trim, lower, upper, collapse-whitespace."#},
- Operation{id:"rename-columns",label:"Rename columns",hint:r#"Parameter JSON: {"mapping":{"old_name":"new_name"}}. Renames several columns atomically; names must remain unique."#},
- Operation{id:"drop-columns",label:"Drop columns",hint:r#"Parameter JSON: {"columns":["temporary"]}. Keeps at least one column and preserves the remaining order."#},
- Operation{id:"filter-not-equal",label:"Filter not equal",hint:r#"Parameter JSON: {"column":"status","value":"closed"}. Keeps rows whose exact text differs."#},
- Operation{id:"filter-contains-insensitive",label:"Filter contains (case-insensitive)",hint:r#"Parameter JSON: {"column":"name","value":"ada"}. Uses Unicode lowercase matching; search text cannot be empty."#},
- Operation{id:"filter-starts-with",label:"Filter starts with",hint:r#"Parameter JSON: {"column":"code","value":"AB"}. Case-sensitive literal prefix match."#},
- Operation{id:"filter-ends-with",label:"Filter ends with",hint:r#"Parameter JSON: {"column":"file","value":".csv"}. Case-sensitive literal suffix match."#},
- Operation{id:"filter-number-greater",label:"Filter number greater than",hint:r#"Parameter JSON: {"column":"score","value":10}. Finite numeric cells only; blanks are excluded."#},
- Operation{id:"filter-number-greater-equal",label:"Filter number greater than or equal",hint:r#"Parameter JSON: {"column":"score","value":10}. Inclusive finite numeric threshold; blanks are excluded."#},
- Operation{id:"filter-number-less",label:"Filter number less than",hint:r#"Parameter JSON: {"column":"score","value":10}. Finite numeric cells only; blanks are excluded."#},
- Operation{id:"filter-number-less-equal",label:"Filter number less than or equal",hint:r#"Parameter JSON: {"column":"score","value":10}. Inclusive finite numeric threshold; blanks are excluded."#},
- Operation{id:"filter-number-between",label:"Filter number between",hint:r#"Parameter JSON: {"column":"score","lower":10,"upper":20}. Inclusive finite bounds; lower must not exceed upper."#},
- Operation{id:"add-numeric-columns",label:"Add numeric columns",hint:r#"Parameter JSON: {"left":"income","right":"bonus","name":"total"}. Adds finite numeric values; blank inputs yield blank results."#},
- Operation{id:"subtract-numeric-columns",label:"Subtract numeric columns",hint:r#"Parameter JSON: {"left":"income","right":"cost","name":"net"}. Computes left minus right; blank inputs yield blank results."#},
- Operation{id:"multiply-numeric-columns",label:"Multiply numeric columns",hint:r#"Parameter JSON: {"left":"quantity","right":"price","name":"amount"}. Blank inputs yield blank results."#},
- Operation{id:"divide-numeric-columns",label:"Divide numeric columns",hint:r#"Parameter JSON: {"left":"amount","right":"quantity","name":"unit_price"}. Division by zero fails; blank inputs yield blank results."#},
- Operation{id:"percent-change-column",label:"Calculate percent change",hint:r#"Parameter JSON: {"current":"after","baseline":"before","name":"change_pct"}. Computes (current-baseline)/baseline*100; zero baselines fail."#},
- Operation{id:"absolute-value-column",label:"Add absolute values",hint:r#"Parameter JSON: {"column":"difference","name":"magnitude"}. Blank cells remain blank."#},
- Operation{id:"square-root-column",label:"Add square roots",hint:r#"Parameter JSON: {"column":"area","name":"side"}. Negative inputs fail; blanks remain blank."#},
- Operation{id:"log10-column",label:"Add base-10 logarithms",hint:r#"Parameter JSON: {"column":"amount","name":"log_amount"}. Inputs must be positive; blanks remain blank."#},
- Operation{id:"round-numeric-column",label:"Round numeric column",hint:r#"Parameter JSON: {"column":"amount","name":"rounded","decimal_places":2}. Precision must be from -12 to 12; blanks remain blank."#},
- Operation{id:"clip-numeric-column",label:"Clip numeric column",hint:r#"Parameter JSON: {"column":"score","name":"bounded","minimum":0,"maximum":100}. Bounds are inclusive, finite, and ordered."#},
- Operation{id:"replace-literal",label:"Replace literal text",hint:r#"Parameter JSON: {"column":"notes","find":"old","replace":"new"}. Replaces all non-overlapping literal matches in one column."#},
- Operation{id:"derive-string-column",label:"Derive string column",hint:r#"Typed expression JSON: {"name":"label","expression":{"op":"concat","values":[{"op":"column","name":"group"},{"op":"literal","value":" / "},{"op":"upper","value":{"op":"column","name":"site"}}]}}. Supports null-aware concat/coalesce, trim, Unicode case conversion, whitespace collapse and bounded literal replacement on String/Categorical columns. New output name; source columns are unchanged."#},
- Operation{id:"derive-boolean-column",label:"Derive Boolean column",hint:r#"Typed expression JSON: {"name":"eligible","expression":{"op":"compare_numbers","left":{"op":"column","name":"score"},"right":{"op":"literal","value":5.0},"comparison":"gte"}}. Supports numeric and typed-column comparisons, null checks, literal text matching, and/or/not. Null comparisons stay null; source columns are unchanged."#},
- Operation{id:"filter-expression",label:"Filter with expression",hint:r#"Enter a Boolean expression JSON object, for example {"op":"and","left":{"op":"is_null","column":"score"},"right":{"op":"contains","column":"group","value":"case","case_insensitive":true}}. Dataset-wide; null results are excluded."#},
- Operation{id:"drop-rows-any-missing",label:"Drop rows with any missing cells",hint:"Removes a row when any cell is blank or whitespace-only."},
- Operation{id:"fill-forward",label:"Fill forward",hint:r#"Parameter JSON: {"column":"group"}. Fills blank cells from the nearest preceding nonblank value; leading blanks remain blank."#},
- Operation{id:"fill-backward",label:"Fill backward",hint:r#"Parameter JSON: {"column":"group"}. Fills blank cells from the nearest following nonblank value; trailing blanks remain blank."#},
- Operation{id:"drop-empty-columns",label:"Drop empty columns",hint:"Removes columns whose cells are all blank or whitespace-only. At least one nonempty column must remain."},
- Operation{id:"reverse-rows",label:"Reverse row order",hint:"Reverses table rows without changing their cell values."},
- Operation{id:"correlation",label:"Pearson correlation",hint:"Enter x-column,y-column. Blank pairs excluded; numeric values must be finite."},
- Operation{id:"linear-regression",label:"Simple linear regression",hint:"Enter predictor,response. Fits an intercept and slope to finite numeric complete pairs."},
- Operation{id:"line-chart",label:"Line chart",hint:r#"Enter x-column,y-column or JSON {"x":"time","y":"signal","title":"…","x_axis":"…","y_axis":"…","width_mm":210,"height_mm":148}. Multi-series JSON: {"x":"time","series":["control","treatment"],"palette":"batlowS",…}. The current Data Studio renderer accepts qualitative batlowS only; Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Multi-series figures use distinct markers and line patterns. Writes a new vector .svg or .pdf; PDF sizes are in millimeters."#},
- Operation{id:"error-bar-chart",label:"Uncertainty / error-bar chart",hint:r#"Parameter JSON: {"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"ci_low","upper":"ci_high"}],"palette":"batlowS","title":"Response","x_axis":"Dose (mg)","y_axis":"Mean response","width_mm":210,"height_mm":148}. Bounds must be finite and contain each estimate; missing rows are skipped. Writes new SVG or physical-size vector PDF."#},
- Operation{id:"scatter",label:"Scatter plot",hint:r#"Enter x-column,y-column or JSON with x, y, title, x_axis, y_axis, width_mm and height_mm. Multi-series JSON accepts x, series, palette and labels as in line-chart; palette is qualitative batlowS only. Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Uses distinct markers. Writes a new vector .svg or .pdf."#},
- Operation{id:"export",label:"Export",hint:"Export to .csv, .tsv or .parquet as text. For XLSX, enter a worksheet name or leave blank for the first sheet."}];
+pub const OPERATIONS: &[Operation] = &[
+    Operation {
+        id: "preview",
+        label: "Preview",
+        hint: "Preview CSV, TSV, XLSX or supported flat scalar Parquet columns as text. For XLSX, enter a worksheet name or leave blank for the first sheet.",
+    },
+    Operation {
+        id: "inspect-schema",
+        label: "Inspect typed schema",
+        hint: r#"Optional JSON: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates per-column types and missing values without changing source data. Optional new .json report."#,
+    },
+    Operation {
+        id: "inspect-table",
+        label: "Inspect typed table",
+        hint: r#"Optional JSON query: {"worksheet":"Data","filters":[{"column":"score","comparison":"gte","value":"10"}],"sort":{"column":"date","descending":true},"offset":0,"limit":100}. `worksheet` is optional for XLSX (leave blank/default for the first sheet); a plain worksheet name remains supported. Up to eight typed filters apply to the complete dataset before page selection. Unsorted CSV/TSV queries stream two passes from disk and retain only schema state, bounded category dictionaries, counters and the selected page (maximum 256 MiB source, 8 MiB record, 32 MiB category text and 100,000 categories). Global sort, XLSX and Parquet use the existing 16 MiB in-memory path; this is a streaming table query, not a general out-of-core transformation engine. Table header sort and search apply only to the displayed page. Optional output is not supported."#,
+    },
+    Operation {
+        id: "export-typed-parquet",
+        label: "Export typed Parquet",
+        hint: r#"Required JSON schema options: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates primitive types, nulls and categoricals, then writes a new typed .parquet file."#,
+    },
+    Operation {
+        id: "filter",
+        label: "Filter",
+        hint: "Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields.",
+    },
+    Operation {
+        id: "select-columns",
+        label: "Select columns",
+        hint: "Enter comma-separated column names in output order. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use typed columns for previews and supported outputs. CSV/TSV output serializes nulls as empty fields.",
+    },
+    Operation {
+        id: "sort",
+        label: "Sort rows",
+        hint: "Enter a column name. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use stable typed order for previews and supported outputs; nulls sort last. CSV/TSV output serializes nulls as empty fields.",
+    },
+    Operation {
+        id: "deduplicate",
+        label: "Deduplicate rows",
+        hint: "Keep the first occurrence of each exact row. Optional CSV, TSV or Parquet output.",
+    },
+    Operation {
+        id: "mask-column",
+        label: "Mask a column",
+        hint: "Enter the exact column name. Replace its nonempty cells with [MASKED]. Optional new CSV, TSV or Parquet output.",
+    },
+    Operation {
+        id: "inner-join",
+        label: "Inner join tables",
+        hint: r#"Enter JSON with right_path, left_key and right_key. CSV, TSV, first-sheet XLSX and supported scalar Parquet use type-matched keys (nulls never match); other formats retain exact nonblank text matching. Typed output preserves column types."#,
+    },
+    Operation {
+        id: "left-join",
+        label: "Left join tables",
+        hint: r#"Enter JSON with right_path, left_key and right_key. Typed CSV/TSV/XLSX/Parquet joins preserve unmatched left rows and nullable right columns. Null keys never match."#,
+    },
+    Operation {
+        id: "right-join",
+        label: "Right join tables",
+        hint: r#"Enter JSON with right_path, left_key and right_key. Typed CSV/TSV/XLSX/Parquet joins preserve right-row order and unmatched right rows; the right key remains omitted for compatibility."#,
+    },
+    Operation {
+        id: "full-join",
+        label: "Full outer join tables",
+        hint: r#"Enter JSON with right_path, left_key and right_key. Typed CSV/TSV/XLSX/Parquet joins preserve both unmatched sides and keep nulls in missing-side columns."#,
+    },
+    Operation {
+        id: "drop-missing",
+        label: "Drop rows with missing values",
+        hint: "Enter a column name. Removes rows where that column is blank after trimming whitespace.",
+    },
+    Operation {
+        id: "fill-missing",
+        label: "Fill missing values",
+        hint: "Enter column=value. Replaces blank or whitespace-only cells in the selected column.",
+    },
+    Operation {
+        id: "rename-column",
+        label: "Rename a column",
+        hint: "Enter old=new. The new name must be unique and nonblank. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs preserve inferred types in previews and Parquet output; CSV/TSV output serializes nulls as empty fields.",
+    },
+    Operation {
+        id: "run-project",
+        label: "Run data project",
+        hint: r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-only step such as `group-summary`. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, grouped descriptive summaries, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#,
+    },
+    Operation {
+        id: "counts",
+        label: "Value counts",
+        hint: "Enter a column name to count exact values, including blanks. Preview shows up to 30 groups.",
+    },
+    Operation {
+        id: "select-sql",
+        label: "Run a local SQL query",
+        hint: "Enter one SQLite SELECT over the input table. Use explicit numeric casts for imported text.",
+    },
+    Operation {
+        id: "stream-filter-export",
+        label: "Stream filter and project to CSV/TSV",
+        hint: r#"Parameter JSON: {"columns":["site","score"],"filters":[{"column":"score","comparison":"gte","value":"10"}]}. CSV/TSV only. Predicate columns infer boolean, int64, uint64, finite float64, date, time, datetime or string; all-null columns accept only blank equality. Supports typed eq, ne, lt, lte, gt and gte conjunctions; preserves row order; writes only selected columns to a new CSV/TSV. Limits: 256 MiB input/output, 8 MiB record, 2 million input rows, 16 KiB settings, 8 predicates. Source files and existing outputs are preserved. This is a focused streaming route, not a general out-of-core engine."#,
+    },
+    Operation {
+        id: "group-summary",
+        label: "Grouped numeric summary",
+        hint: "Enter group-column,value-column. CSV/TSV are scanned in two bounded passes (256 MiB input maximum) and retain only capped group aggregates; XLSX and Parquet use the existing materialized typed path. Reports counts, missing values, mean, sample SD and range. This streaming operation does not make other processing out-of-core.",
+    },
+    Operation {
+        id: "summary",
+        label: "Summary",
+        hint: "Parameter: column name. Finite numeric values only; blanks excluded, invalid values rejected.",
+    },
+    Operation {
+        id: "quantiles",
+        label: "Quantiles and IQR",
+        hint: "Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet values use typed columns; nulls are excluded and unsafe integer-to-float conversions are rejected.",
+    },
+    Operation {
+        id: "standard-error",
+        label: "Standard error",
+        hint: "Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet use typed columns; nulls are excluded.",
+    },
+    Operation {
+        id: "mean-ci",
+        label: "Mean confidence interval",
+        hint: "Parameter: inferred numeric column. Typed CSV, TSV, first-worksheet XLSX and Parquet; reports a two-sided 95% Student-t interval.",
+    },
+    Operation {
+        id: "bootstrap-mean-ci",
+        label: "Bootstrap mean interval",
+        hint: "Parameter: inferred numeric column. Typed CSV, TSV, first-worksheet XLSX and Parquet; deterministic 95% percentile bootstrap.",
+    },
+    Operation {
+        id: "bootstrap-median-ci",
+        label: "Bootstrap median interval",
+        hint: "Parameter: inferred numeric column. Typed CSV, TSV, first-worksheet XLSX and Parquet; deterministic 95% percentile bootstrap.",
+    },
+    Operation {
+        id: "welch-t-test",
+        label: "Welch two-sample test",
+        hint: "Enter group-column,value-column. Typed numeric values; null values and blank/null groups are excluded. Requires two groups with at least two observations each.",
+    },
+    Operation {
+        id: "paired-t-test",
+        label: "Paired t test",
+        hint: "Enter first-column,second-column. Typed numeric columns; incomplete pairs are excluded while preserving row alignment.",
+    },
+    Operation {
+        id: "one-way-anova",
+        label: "One-way ANOVA",
+        hint: "Enter group-column,value-column. Typed numeric values; null values and blank/null groups are excluded.",
+    },
+    Operation {
+        id: "spearman",
+        label: "Spearman rank correlation",
+        hint: "Enter x-column,y-column. Typed numeric columns; complete pairs only, average ranks for ties and approximate p value.",
+    },
+    Operation {
+        id: "correlation-interval",
+        label: "Pearson correlation interval",
+        hint: "Enter x-column,y-column. Typed numeric columns; complete pairs only. Reports a two-sided 95% Fisher-z interval.",
+    },
+    Operation {
+        id: "recode-values",
+        label: "Recode exact values",
+        hint: r#"Parameter JSON: {"column":"status","mapping":{"old":"new"}}. Unlisted values remain unchanged."#,
+    },
+    Operation {
+        id: "convert-number",
+        label: "Convert to numeric text",
+        hint: r#"Parameter JSON: {"column":"amount"}. Validates finite numbers and normalizes their text; blanks remain blank."#,
+    },
+    Operation {
+        id: "convert-integer",
+        label: "Convert to integer text",
+        hint: r#"Parameter JSON: {"column":"count"}. Requires exact signed 64-bit whole numbers; blanks remain blank."#,
+    },
+    Operation {
+        id: "convert-boolean",
+        label: "Convert to boolean text",
+        hint: r#"Parameter JSON: {"column":"active"}. Accepts true/false, yes/no or 1/0 and writes true/false."#,
+    },
+    Operation {
+        id: "split-column",
+        label: "Split a column",
+        hint: r#"Parameter JSON: {"column":"name","delimiter":" ","new_columns":["first","last"]}. Every nonblank row must split into exactly the declared parts."#,
+    },
+    Operation {
+        id: "merge-columns",
+        label: "Merge columns",
+        hint: r#"Parameter JSON: {"columns":["first","last"],"name":"full","delimiter":" "}. Source columns remain unchanged."#,
+    },
+    Operation {
+        id: "pivot",
+        label: "Pivot long to wide",
+        hint: r#"Parameter JSON: {"id_column":"id","pivot_column":"year","value_column":"value"}. Duplicate id/category pairs are rejected."#,
+    },
+    Operation {
+        id: "unpivot",
+        label: "Unpivot wide to long",
+        hint: r#"Parameter JSON: {"id_columns":["id"],"value_columns":["2024","2025"],"variable_name":"year","value_name":"value"}."#,
+    },
+    Operation {
+        id: "group-sum",
+        label: "Group and sum",
+        hint: r#"Parameter JSON: {"group_column":"site","value_column":"count"}. Supported CSV, TSV, first-sheet XLSX and scalar Parquet use the typed aggregator; null numeric values are excluded and output schema is preserved."#,
+    },
+    Operation {
+        id: "group-mean",
+        label: "Group and average",
+        hint: r#"Parameter JSON: {"group_column":"site","value_column":"score"}. Supported CSV, TSV, first-sheet XLSX and scalar Parquet use the typed aggregator; null numeric values are excluded and output schema is preserved."#,
+    },
+    Operation {
+        id: "filter-contains",
+        label: "Filter literal contains",
+        hint: r#"Parameter JSON: {"column":"name","value":"Ada"}. Case-sensitive literal substring match; empty search terms are rejected."#,
+    },
+    Operation {
+        id: "filter-not-contains",
+        label: "Filter literal does not contain",
+        hint: r#"Parameter JSON: {"column":"name","value":"test"}. Case-sensitive literal substring exclusion."#,
+    },
+    Operation {
+        id: "head-rows",
+        label: "Keep first rows",
+        hint: r#"Parameter JSON: {"rows":100}. Keeps the first N rows in their existing order."#,
+    },
+    Operation {
+        id: "tail-rows",
+        label: "Keep last rows",
+        hint: r#"Parameter JSON: {"rows":100}. Keeps the last N rows in their existing order."#,
+    },
+    Operation {
+        id: "drop-duplicates-by-columns",
+        label: "Drop duplicates by columns",
+        hint: r#"Parameter JSON: {"columns":["email"]}. Keeps the first exact key occurrence in input order."#,
+    },
+    Operation {
+        id: "add-index-column",
+        label: "Add row index",
+        hint: r#"Parameter JSON: {"name":"row_number","start":1}. Adds sequential signed 64-bit indices in row order."#,
+    },
+    Operation {
+        id: "add-constant-column",
+        label: "Add constant column",
+        hint: r#"Parameter JSON: {"name":"cohort","value":"pilot"}. Adds the specified text to every row."#,
+    },
+    Operation {
+        id: "normalize-text",
+        label: "Normalize text column",
+        hint: r#"Parameter JSON: {"column":"name","mode":"trim"}. Modes: trim, lower, upper, collapse-whitespace."#,
+    },
+    Operation {
+        id: "rename-columns",
+        label: "Rename columns",
+        hint: r#"Parameter JSON: {"mapping":{"old_name":"new_name"}}. Renames several columns atomically; names must remain unique."#,
+    },
+    Operation {
+        id: "drop-columns",
+        label: "Drop columns",
+        hint: r#"Parameter JSON: {"columns":["temporary"]}. Keeps at least one column and preserves the remaining order."#,
+    },
+    Operation {
+        id: "filter-not-equal",
+        label: "Filter not equal",
+        hint: r#"Parameter JSON: {"column":"status","value":"closed"}. Keeps rows whose exact text differs."#,
+    },
+    Operation {
+        id: "filter-contains-insensitive",
+        label: "Filter contains (case-insensitive)",
+        hint: r#"Parameter JSON: {"column":"name","value":"ada"}. Uses Unicode lowercase matching; search text cannot be empty."#,
+    },
+    Operation {
+        id: "filter-starts-with",
+        label: "Filter starts with",
+        hint: r#"Parameter JSON: {"column":"code","value":"AB"}. Case-sensitive literal prefix match."#,
+    },
+    Operation {
+        id: "filter-ends-with",
+        label: "Filter ends with",
+        hint: r#"Parameter JSON: {"column":"file","value":".csv"}. Case-sensitive literal suffix match."#,
+    },
+    Operation {
+        id: "filter-number-greater",
+        label: "Filter number greater than",
+        hint: r#"Parameter JSON: {"column":"score","value":10}. Finite numeric cells only; blanks are excluded."#,
+    },
+    Operation {
+        id: "filter-number-greater-equal",
+        label: "Filter number greater than or equal",
+        hint: r#"Parameter JSON: {"column":"score","value":10}. Inclusive finite numeric threshold; blanks are excluded."#,
+    },
+    Operation {
+        id: "filter-number-less",
+        label: "Filter number less than",
+        hint: r#"Parameter JSON: {"column":"score","value":10}. Finite numeric cells only; blanks are excluded."#,
+    },
+    Operation {
+        id: "filter-number-less-equal",
+        label: "Filter number less than or equal",
+        hint: r#"Parameter JSON: {"column":"score","value":10}. Inclusive finite numeric threshold; blanks are excluded."#,
+    },
+    Operation {
+        id: "filter-number-between",
+        label: "Filter number between",
+        hint: r#"Parameter JSON: {"column":"score","lower":10,"upper":20}. Inclusive finite bounds; lower must not exceed upper."#,
+    },
+    Operation {
+        id: "add-numeric-columns",
+        label: "Add numeric columns",
+        hint: r#"Parameter JSON: {"left":"income","right":"bonus","name":"total"}. Adds finite numeric values; blank inputs yield blank results."#,
+    },
+    Operation {
+        id: "subtract-numeric-columns",
+        label: "Subtract numeric columns",
+        hint: r#"Parameter JSON: {"left":"income","right":"cost","name":"net"}. Computes left minus right; blank inputs yield blank results."#,
+    },
+    Operation {
+        id: "multiply-numeric-columns",
+        label: "Multiply numeric columns",
+        hint: r#"Parameter JSON: {"left":"quantity","right":"price","name":"amount"}. Blank inputs yield blank results."#,
+    },
+    Operation {
+        id: "divide-numeric-columns",
+        label: "Divide numeric columns",
+        hint: r#"Parameter JSON: {"left":"amount","right":"quantity","name":"unit_price"}. Division by zero fails; blank inputs yield blank results."#,
+    },
+    Operation {
+        id: "percent-change-column",
+        label: "Calculate percent change",
+        hint: r#"Parameter JSON: {"current":"after","baseline":"before","name":"change_pct"}. Computes (current-baseline)/baseline*100; zero baselines fail."#,
+    },
+    Operation {
+        id: "absolute-value-column",
+        label: "Add absolute values",
+        hint: r#"Parameter JSON: {"column":"difference","name":"magnitude"}. Blank cells remain blank."#,
+    },
+    Operation {
+        id: "square-root-column",
+        label: "Add square roots",
+        hint: r#"Parameter JSON: {"column":"area","name":"side"}. Negative inputs fail; blanks remain blank."#,
+    },
+    Operation {
+        id: "log10-column",
+        label: "Add base-10 logarithms",
+        hint: r#"Parameter JSON: {"column":"amount","name":"log_amount"}. Inputs must be positive; blanks remain blank."#,
+    },
+    Operation {
+        id: "round-numeric-column",
+        label: "Round numeric column",
+        hint: r#"Parameter JSON: {"column":"amount","name":"rounded","decimal_places":2}. Precision must be from -12 to 12; blanks remain blank."#,
+    },
+    Operation {
+        id: "clip-numeric-column",
+        label: "Clip numeric column",
+        hint: r#"Parameter JSON: {"column":"score","name":"bounded","minimum":0,"maximum":100}. Bounds are inclusive, finite, and ordered."#,
+    },
+    Operation {
+        id: "replace-literal",
+        label: "Replace literal text",
+        hint: r#"Parameter JSON: {"column":"notes","find":"old","replace":"new"}. Replaces all non-overlapping literal matches in one column."#,
+    },
+    Operation {
+        id: "derive-string-column",
+        label: "Derive string column",
+        hint: r#"Typed expression JSON: {"name":"label","expression":{"op":"concat","values":[{"op":"column","name":"group"},{"op":"literal","value":" / "},{"op":"upper","value":{"op":"column","name":"site"}}]}}. Supports null-aware concat/coalesce, trim, Unicode case conversion, whitespace collapse and bounded literal replacement on String/Categorical columns. New output name; source columns are unchanged."#,
+    },
+    Operation {
+        id: "derive-boolean-column",
+        label: "Derive Boolean column",
+        hint: r#"Typed expression JSON: {"name":"eligible","expression":{"op":"compare_numbers","left":{"op":"column","name":"score"},"right":{"op":"literal","value":5.0},"comparison":"gte"}}. Supports numeric and typed-column comparisons, null checks, literal text matching, and/or/not. Null comparisons stay null; source columns are unchanged."#,
+    },
+    Operation {
+        id: "filter-expression",
+        label: "Filter with expression",
+        hint: r#"Enter a Boolean expression JSON object, for example {"op":"and","left":{"op":"is_null","column":"score"},"right":{"op":"contains","column":"group","value":"case","case_insensitive":true}}. Dataset-wide; null results are excluded."#,
+    },
+    Operation {
+        id: "drop-rows-any-missing",
+        label: "Drop rows with any missing cells",
+        hint: "Removes a row when any cell is blank or whitespace-only.",
+    },
+    Operation {
+        id: "fill-forward",
+        label: "Fill forward",
+        hint: r#"Parameter JSON: {"column":"group"}. Fills blank cells from the nearest preceding nonblank value; leading blanks remain blank."#,
+    },
+    Operation {
+        id: "fill-backward",
+        label: "Fill backward",
+        hint: r#"Parameter JSON: {"column":"group"}. Fills blank cells from the nearest following nonblank value; trailing blanks remain blank."#,
+    },
+    Operation {
+        id: "drop-empty-columns",
+        label: "Drop empty columns",
+        hint: "Removes columns whose cells are all blank or whitespace-only. At least one nonempty column must remain.",
+    },
+    Operation {
+        id: "reverse-rows",
+        label: "Reverse row order",
+        hint: "Reverses table rows without changing their cell values.",
+    },
+    Operation {
+        id: "correlation",
+        label: "Pearson correlation",
+        hint: "Enter x-column,y-column. Blank pairs excluded; numeric values must be finite.",
+    },
+    Operation {
+        id: "linear-regression",
+        label: "Simple linear regression",
+        hint: "Enter predictor,response. Fits an intercept and slope to finite numeric complete pairs.",
+    },
+    Operation {
+        id: "line-chart",
+        label: "Line chart",
+        hint: r#"Enter x-column,y-column or JSON {"x":"time","y":"signal","title":"…","x_axis":"…","y_axis":"…","width_mm":210,"height_mm":148}. Multi-series JSON: {"x":"time","series":["control","treatment"],"palette":"batlowS",…}. The current Data Studio renderer accepts qualitative batlowS only; Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Multi-series figures use distinct markers and line patterns. Writes a new vector .svg or .pdf; PDF sizes are in millimeters."#,
+    },
+    Operation {
+        id: "error-bar-chart",
+        label: "Uncertainty / error-bar chart",
+        hint: r#"Parameter JSON: {"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"ci_low","upper":"ci_high"}],"palette":"batlowS","title":"Response","x_axis":"Dose (mg)","y_axis":"Mean response","width_mm":210,"height_mm":148}. Bounds must be finite and contain each estimate; missing rows are skipped. Writes new SVG or physical-size vector PDF."#,
+    },
+    Operation {
+        id: "scatter",
+        label: "Scatter plot",
+        hint: r#"Enter x-column,y-column or JSON with x, y, title, x_axis, y_axis, width_mm and height_mm. Multi-series JSON accepts x, series, palette and labels as in line-chart; palette is qualitative batlowS only. Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Uses distinct markers. Writes a new vector .svg or .pdf."#,
+    },
+    Operation {
+        id: "export",
+        label: "Export",
+        hint: "Export to .csv, .tsv or .parquet as text. For XLSX, enter a worksheet name or leave blank for the first sheet.",
+    },
+];
 #[derive(Debug)]
 pub(crate) struct Table {
     pub(crate) headers: Vec<String>,
@@ -440,10 +785,10 @@ fn apply_step(mut table: Table, step: Step, job: &Job) -> Result<Table> {
         | Step::GroupSummary { .. } => {
             return Err(Error::input(
                 "Typed project steps require a project with typed_schema",
-            ))
+            ));
         }
         Step::SelectColumns { columns } => {
-            return select_columns(table, columns.iter().map(String::as_str), job)
+            return select_columns(table, columns.iter().map(String::as_str), job);
         }
         Step::Filter {
             column: name,
@@ -1484,7 +1829,7 @@ fn try_typed_basic_operation(
             _ => {
                 return Err(Error::input(
                     "Streaming export requires a new CSV or TSV output",
-                ))
+                ));
             }
         };
         if output.as_os_str().is_empty() {
@@ -2284,10 +2629,22 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                 "inner-join" | "left-join" | "right-join" | "full-join"
             ) {
                 let (kind, warning) = match r.operation.as_str() {
-                    "left-join" => (join::Kind::Left, "Left join uses exact text keys. Blank keys do not match; unmatched left rows are preserved with blank right columns. Duplicate matches produce every matching pair."),
-                    "right-join" => (join::Kind::Right, "Right join uses exact text keys. Blank keys do not match; unmatched right rows are preserved with blank left columns. Results follow right input order, with duplicate left matches in left input order."),
-                    "full-join" => (join::Kind::Full, "Full outer join uses exact text keys. Blank keys do not match; unmatched rows from both tables are preserved with blank columns on the missing side."),
-                    _ => (join::Kind::Inner, "Inner join uses exact text keys. Blank and unmatched keys are excluded. Matching duplicate keys produce every matching pair."),
+                    "left-join" => (
+                        join::Kind::Left,
+                        "Left join uses exact text keys. Blank keys do not match; unmatched left rows are preserved with blank right columns. Duplicate matches produce every matching pair.",
+                    ),
+                    "right-join" => (
+                        join::Kind::Right,
+                        "Right join uses exact text keys. Blank keys do not match; unmatched right rows are preserved with blank left columns. Results follow right input order, with duplicate left matches in left input order.",
+                    ),
+                    "full-join" => (
+                        join::Kind::Full,
+                        "Full outer join uses exact text keys. Blank keys do not match; unmatched rows from both tables are preserved with blank columns on the missing side.",
+                    ),
+                    _ => (
+                        join::Kind::Inner,
+                        "Inner join uses exact text keys. Blank and unmatched keys are excluded. Matching duplicate keys produce every matching pair.",
+                    ),
                 };
                 t = join::run(t, &r.parameter, kind, &j)?;
                 warnings.push(warning.into());

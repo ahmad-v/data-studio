@@ -73,7 +73,6 @@ impl Write for OutputLimitWriter<'_> {
     }
 }
 
-
 struct BoundedReader<R> {
     inner: R,
     remaining: u64,
@@ -751,7 +750,7 @@ fn compare_scalar(column: &Column, left: &Scalar, right: &Scalar) -> Result<std:
             return Err(Error::input(format!(
                 "Typed values do not match column {:?} schema",
                 column.name
-            )))
+            )));
         }
     })
 }
@@ -2282,9 +2281,9 @@ impl TypedTable {
                         let aware = datetime.offset_minutes.is_some();
                         if datetime_awareness[index].is_some_and(|previous| previous != aware) {
                             return Err(Error::input(format!(
-                            "Datetime column {:?} mixes timezone-aware and timezone-naive values",
-                            headers[index]
-                        )));
+                                "Datetime column {:?} mixes timezone-aware and timezone-naive values",
+                                headers[index]
+                            )));
                         }
                         datetime_awareness[index] = Some(aware);
                     }
@@ -2951,7 +2950,7 @@ impl TypedTable {
                             _ => {
                                 return Err(Error::input(
                                     "Typed string column contains an incompatible scalar",
-                                ))
+                                ));
                             }
                         }
                     }
@@ -3040,7 +3039,7 @@ impl TypedTable {
                             _ => {
                                 return Err(Error::input(
                                     "Typed categorical column contains an incompatible scalar",
-                                ))
+                                ));
                             }
                         }
                     }
@@ -3114,12 +3113,12 @@ impl TypedTable {
                 Scalar::Int64(_) | Scalar::UInt64(_) => {
                     return Err(Error::input(format!(
                         "Numeric comparison for {name:?} exceeds the exact floating-point range"
-                    )))
+                    )));
                 }
                 _ => {
                     return Err(Error::input(
                         "Typed numeric column contains an invalid value",
-                    ))
+                    ));
                 }
             };
             keep.push(ordering.is_some_and(|ordering| match comparison {
@@ -5319,16 +5318,16 @@ fn xlsx_scalar(
             ColumnType::UInt64 => {
                 return Err(Error::input(format!(
                     "Column {name:?} contains a negative value"
-                )))
+                )));
             }
             ColumnType::Int64 => return Ok(Scalar::Int64(*value)),
             ColumnType::Float64 if value.unsigned_abs() <= (1u64 << 53) => {
-                return Ok(Scalar::Float64(*value as f64))
+                return Ok(Scalar::Float64(*value as f64));
             }
             ColumnType::Float64 => {
                 return Err(Error::input(format!(
                     "Column {name:?} integer cannot be represented exactly as float64"
-                )))
+                )));
             }
             _ => {}
         }
@@ -5376,6 +5375,27 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn streaming_output_writer_enforces_exact_byte_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bounded-output.csv");
+        let mut file = File::create(&path).unwrap();
+        {
+            let mut writer = OutputLimitWriter {
+                file: &mut file,
+                bytes_written: 0,
+                max_bytes: 3,
+                exceeded: false,
+            };
+            writer.write_all(b"abc").unwrap();
+            assert!(writer.write_all(b"d").is_err());
+            assert!(writer.exceeded);
+            assert_eq!(writer.bytes_written, 3);
+        }
+        drop(file);
+        assert_eq!(std::fs::read(path).unwrap(), b"abc");
     }
 
     #[test]
