@@ -9,6 +9,7 @@ No capability is marked device-verified or released. The merged typed-processing
 | rename-column | Typed CSV/TSV and supported flat Parquet rename with preview and supported output | New regression route; hosted verification pending |
 | preview | CSV / first XLSX sheet text preview | implemented-unverified |
 | stream-filter-export | CSV/TSV only: infer Boolean, Int64, UInt64, finite Float64, date, time, datetime or string predicates; apply up to eight `eq`/`ne`/`lt`/`lte`/`gt`/`gte` comparisons and stream selected original-text columns to a new file in source order; bounded to 256 MiB input/output, 8 MiB records and 2 million rows | Large-file projection, typed filter, null, formula-guard, cancellation, output-bound and no-clobber fixtures added; hosted verification pending |
+| stream-numeric-summary | CSV/TSV only: infer one numeric column, then stream a Welford summary with null count, mean, sample variance/SD and range; bounded to 256 MiB input, 8 MiB records and 2 million rows | Large-file independent-reference, cancellation, type-rejection and progress fixtures added; hosted verification pending |
 | inspect-schema | Infer or validate scalar types and metadata | Linux fixture-tested; native matrix pending |
 | export-typed-parquet | Arrow scalar, temporal and categorical Parquet export with import round-trip | Linux fixture-tested; native matrix pending |
 | filter | Type-aware equality and inequality for supported CSV/TSV and scalar Parquet inputs, with preview and delimited or Parquet output | Regression route added; hosted verification pending |

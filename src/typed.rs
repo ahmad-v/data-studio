@@ -1425,6 +1425,254 @@ pub(crate) struct TypedTable {
 }
 
 impl TypedTable {
+    /// Summarize one numeric CSV/TSV column in two bounded passes. The first
+    /// pass infers its type; the second computes Welford statistics without
+    /// retaining rows.
+    pub(crate) fn stream_numeric_summary_delimited_path(
+        path: &Path,
+        delimiter: u8,
+        column_name: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        if column_name.trim().is_empty() || column_name.chars().count() > MAX_METADATA_CHARS {
+            return Err(Error::input(
+                "Choose a column name of at most 256 characters",
+            ));
+        }
+        let mut source = File::open(path)
+            .map_err(|error| Error::input(format!("Could not open table source: {error}")))?;
+        let initial_metadata = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if !initial_metadata.is_file() {
+            return Err(Error::input("Table source must be a regular file"));
+        }
+        if initial_metadata.len() > MAX_WORKSPACE_STREAM_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming numeric summaries are limited to 256 MiB of CSV/TSV input",
+            ));
+        }
+        let initial_len = initial_metadata.len();
+        let initial_modified = initial_metadata.modified().ok();
+        job.check()?;
+
+        let (headers, value_index, kind, source_rows, source_fingerprint) = {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_WORKSPACE_STREAM_BYTES));
+            let headers = reader
+                .headers()
+                .map_err(|error| Error::input(error.to_string()))?
+                .iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            validate_headers(&headers)?;
+            if headers
+                .iter()
+                .try_fold(0usize, |total, header| total.checked_add(header.len()))
+                .is_none_or(|bytes| bytes > 64 * 1024)
+            {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "CSV/TSV summary headers are limited to 64 KiB",
+                ));
+            }
+            let value_index = headers
+                .iter()
+                .position(|header| header == column_name)
+                .ok_or_else(|| Error::input(format!("Unknown numeric column: {column_name:?}")))?;
+            let mut inference = TypeInference::default();
+            let mut rows = 0u64;
+            let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+            for record in reader.records() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                if record
+                    .iter()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV summary records are limited to 8 MiB",
+                    ));
+                }
+                rows = rows
+                    .checked_add(1)
+                    .filter(|rows| *rows <= MAX_STREAM_EXPORT_ROWS)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Streaming numeric summaries are limited to 2 million rows",
+                        )
+                    })?;
+                inference.observe(&record[value_index]);
+                for cell in record.iter() {
+                    cell.hash(&mut fingerprint);
+                }
+                if rows.is_multiple_of(1_024) {
+                    job.progress(rows, 0);
+                }
+            }
+            (
+                headers,
+                value_index,
+                inference.finish(),
+                rows,
+                fingerprint.finish(),
+            )
+        };
+        if !matches!(
+            kind,
+            ColumnType::Null | ColumnType::Int64 | ColumnType::UInt64 | ColumnType::Float64
+        ) {
+            return Err(Error::input(format!(
+                "Summary column {column_name:?} must infer as a numeric type"
+            )));
+        }
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Error::input(format!("Could not rewind table source: {error}")))?;
+        let after_inference = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if after_inference.len() != initial_len
+            || initial_modified
+                .is_some_and(|modified| after_inference.modified().ok() != Some(modified))
+        {
+            return Err(Error::input(
+                "Table source changed during numeric schema inference; retry the summary",
+            ));
+        }
+
+        let column = Column {
+            name: column_name.to_owned(),
+            kind,
+            values: Vec::new(),
+            raw_text: Vec::new(),
+            categories: Vec::new(),
+            metadata: ColumnMetadata::default(),
+        };
+        let mut categories = Vec::new();
+        let mut category_ids = HashMap::new();
+        let mut observations = 0u64;
+        let mut missing = 0u64;
+        let mut mean = 0.0f64;
+        let mut m2 = 0.0f64;
+        let mut minimum = f64::INFINITY;
+        let mut maximum = f64::NEG_INFINITY;
+        let mut second_fingerprint = std::collections::hash_map::DefaultHasher::new();
+        job.progress(0, source_rows);
+        {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_WORKSPACE_STREAM_BYTES));
+            let second_headers = reader
+                .headers()
+                .map_err(|error| Error::input(error.to_string()))?
+                .iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if second_headers != headers {
+                return Err(Error::input(
+                    "Table headers changed between numeric summary passes; retry the summary",
+                ));
+            }
+            for (row_index, record) in reader.records().enumerate() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                if record
+                    .iter()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV summary records are limited to 8 MiB",
+                    ));
+                }
+                for cell in record.iter() {
+                    cell.hash(&mut second_fingerprint);
+                }
+                let value = convert_cell(
+                    column_name,
+                    kind,
+                    &record[value_index],
+                    &mut categories,
+                    &mut category_ids,
+                )
+                .map_err(|error| {
+                    Error::input(format!(
+                        "Row {}, column {column_name:?}: {error}",
+                        row_index + 2
+                    ))
+                })?;
+                let Some(value) = scalar_to_f64(&column, &value)? else {
+                    missing = missing.checked_add(1).ok_or_else(|| {
+                        Error::new(ErrorKind::Limit, "Missing-value count overflow")
+                    })?;
+                    continue;
+                };
+                observations = observations.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Numeric observation count overflow")
+                })?;
+                let delta = value - mean;
+                mean += delta / observations as f64;
+                m2 += delta * (value - mean);
+                minimum = minimum.min(value);
+                maximum = maximum.max(value);
+                if !mean.is_finite() || !m2.is_finite() {
+                    return Err(Error::input("Numerical overflow in streaming summary"));
+                }
+                if (row_index + 1).is_multiple_of(1_024) {
+                    job.progress(row_index as u64 + 1, source_rows);
+                }
+            }
+        }
+        if source_rows != observations + missing
+            || second_fingerprint.finish() != source_fingerprint
+        {
+            return Err(Error::input(
+                "Table contents changed between numeric summary passes; retry the summary",
+            ));
+        }
+        let final_metadata = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if final_metadata.len() != initial_len
+            || initial_modified
+                .is_some_and(|modified| final_metadata.modified().ok() != Some(modified))
+        {
+            return Err(Error::input(
+                "Table source changed during numeric summary; retry the operation",
+            ));
+        }
+        if observations == 0 {
+            return Err(Error::input("No finite numeric observations"));
+        }
+        let sample_variance = (observations > 1).then(|| (m2 / (observations - 1) as f64).max(0.0));
+        job.progress(source_rows, source_rows);
+        Ok(serde_json::json!({
+            "column": column_name,
+            "rows": source_rows,
+            "n": observations,
+            "missing": missing,
+            "mean": mean,
+            "sample_variance": sample_variance,
+            "sample_sd": sample_variance.map(f64::sqrt),
+            "min": minimum,
+            "max": maximum,
+            "method": "Welford, sample denominator n-1",
+        }))
+    }
+
     /// Stream a typed conjunction of comparisons and project selected columns
     /// directly to a new delimited file. The operation retains only filter
     /// schema, one input record and the CSV writer buffer.

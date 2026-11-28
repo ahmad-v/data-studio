@@ -72,6 +72,10 @@ Use `stream-filter-export` to filter CSV or TSV rows and write selected columns 
 
 Each filter uses an inferred Boolean, Int64, UInt64, finite Float64, date, time, datetime or string value and one of `eq`, `ne`, `lt`, `lte`, `gt` or `gte`; filters are combined with AND. An all-null predicate column accepts only blank equality. Nulls match only an `eq` filter with an empty or whitespace-only literal. The operation preserves input row order and the original text of projected cells except for the existing spreadsheet-formula guard. It accepts CSV/TSV inputs up to 256 MiB, records up to 8 MiB and 2 million rows; exported output is limited to 256 MiB. Settings are limited to 16 KiB and filter literals to 1 KiB. Only the selected predicate columns are type-inferred, and this focused path does not make other operations out-of-core. The input remains unchanged and an existing destination is never overwritten. A failed or cancelled export removes its temporary output.
 
+## Stream a numeric summary
+
+Use `stream-numeric-summary` with one column name as the parameter to report row count, observations, missing values, mean, sample variance, sample standard deviation, minimum and maximum from a CSV or TSV file. The operation infers the selected column's type, then scans it again using Welford's online algorithm. Only inferred Int64, UInt64 and finite Float64 columns are accepted; null cells are counted separately, and integers outside the exact Float64 range are rejected. It supports cancellation and row progress, writes no output file, and is bounded to 256 MiB, 8 MiB per record and 2 million rows. This single-column summary path does not make other statistical operations out-of-core.
+
 ## Save and replay a table project
 
 Create a UTF-8 JSON file with schema version 1 or 2 and up to 32 ordered steps. Version 1 keeps the existing text semantics. Version 2 infers column types and executes through the typed pipeline; use `typed_schema` to override inference or add labels and units. The example below uses version 1, filters rows, removes exact duplicates, sorts by text ID, and projects the named columns.
