@@ -1590,8 +1590,10 @@ fn try_typed_basic_operation(
             _ => join::Kind::Inner,
         };
         table = table.join(right, &options.left_key, &options.right_key, kind, job)?;
-    } else if let Some((group, value)) = summary_request.filter(|_| !stream_summary) {
-        table = table.group_summary(group, value, job)?;
+    } else if let Some((group, value)) = summary_request {
+        if !stream_summary {
+            table = table.group_summary(group, value, job)?;
+        }
     } else {
         match step.expect("non-join operations have a parsed typed step") {
             Step::Filter { column, value } => table.filter_equal(&column, &value, job)?,
