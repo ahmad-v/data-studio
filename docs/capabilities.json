@@ -77,6 +77,15 @@
       "fixture_status": "Provider regression tests cover filtered/sorted page boundaries and navigation controls; typed query fixtures compare streamed CSV output to materialized results across filters, dates, categoricals, nulls and page slicing. Large-source streaming fixture and hosted verification pending"
     },
     {
+      "operation": "stream-filter-export",
+      "description": "CSV/TSV only: infer Boolean, Int64, UInt64, finite Float64, date, time, datetime or string predicate columns, evaluate up to eight typed eq/ne/lt/lte/gt/gte comparisons, and stream selected original-text columns to a new delimited file in source order; bounded at 256 MiB input/output, 8 MiB records, 2 million input rows and 16 KiB settings",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Large-file projection fixture checks typed conjunctions, null equality, formula mitigation, source preservation and output counts; cancellation and no-clobber fixtures plus exact output-byte limit unit test added; hosted check pending"
+    },
+    {
       "operation": "export-typed-parquet",
       "description": "Write typed Arrow/Parquet scalar columns, categorical dictionaries, nulls, labels and units from validated inferred or explicit schema",
       "status": "implemented-unverified",
