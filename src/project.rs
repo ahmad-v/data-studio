@@ -405,8 +405,13 @@ impl Project {
                     } else {
                         self.project_directory.join(right_path)
                     };
-                    TypedTable::from_path(&path, None, right_schema, job)
-                        .and_then(|right| table.join(right, &left_key, &right_key, kind, job))
+                    TypedTable::from_path(&path, None, right_schema, job).and_then(|right| {
+                        if matches!(kind, crate::join::Kind::Inner) {
+                            table.inner_join(right, &left_key, &right_key, job)
+                        } else {
+                            table.join(right, &left_key, &right_key, kind, job)
+                        }
+                    })
                 }
                 step => {
                     let result = match step {
