@@ -33,6 +33,7 @@ const MAX_STREAM_EXPORT_ROWS: u64 = 2_000_000;
 const MAX_STREAM_EXPORT_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_TYPED_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_TYPED_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_STREAM_STRING_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STREAM_GROUPS: usize = 100_000;
 const MAX_STREAM_GROUPED_STATE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -3135,17 +3136,30 @@ impl TypedTable {
                 }
                 if !string_expressions.is_empty() {
                     let expression_batch = utf8_expression_batch(&filtered)?;
+                    let mut string_batch_bytes = 0usize;
                     for expression in &string_expressions {
                         let mut values = Vec::with_capacity(filtered.num_rows());
                         for row in 0..filtered.num_rows() {
                             if row % 1_024 == 0 {
                                 job.check()?;
                             }
-                            values.push(expression.expression.evaluate(
+                            let value = expression.expression.evaluate(
                                 &expression_batch,
                                 row,
                                 MAX_STRING_EXPRESSION_CELL_BYTES,
-                            )?);
+                            )?;
+                            if let Some(text) = &value {
+                                string_batch_bytes = string_batch_bytes
+                                    .checked_add(text.len())
+                                    .filter(|bytes| *bytes <= MAX_STREAM_STRING_BATCH_BYTES)
+                                    .ok_or_else(|| {
+                                        Error::new(
+                                            ErrorKind::Limit,
+                                            "Streaming string expression batch exceeds the 32 MiB generated-text budget",
+                                        )
+                                    })?;
+                            }
+                            values.push(value);
                         }
                         output_arrays.push(Arc::new(StringArray::from(values)) as ArrayRef);
                     }
@@ -9321,6 +9335,8 @@ mod tests {
 
     #[test]
     fn streaming_string_expressions_preserve_nulls_categories_and_csv_reference_values() {
+        use arrow_array::RecordBatchReader;
+
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("strings.tsv");
         let output = directory.path().join("strings.csv");
@@ -9423,6 +9439,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Limit);
+        assert!(!parquet.exists());
+
+        // A batch-wide cap prevents many individually valid 1 MiB cells from
+        // expanding one projected 8,192-row batch without bound.
+        let batch_input = directory.path().join("batch-budget.csv");
+        let mut batch_source = File::create(&batch_input).unwrap();
+        writeln!(batch_source, "text").unwrap();
+        let one_mebibyte = vec![b'y'; MAX_STRING_EXPRESSION_CELL_BYTES];
+        for _ in 0..33 {
+            batch_source.write_all(&one_mebibyte).unwrap();
+            batch_source.write_all(b"\n").unwrap();
+        }
+        drop(batch_source);
+        let batch_error = TypedTable::stream_delimited_query_to_output(
+            &batch_input,
+            b',',
+            &parquet,
+            b',',
+            query,
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert_eq!(batch_error.kind, ErrorKind::Limit);
+        assert!(batch_error.message.contains("32 MiB generated-text budget"));
         assert!(!parquet.exists());
 
         let malformed = r#"{"string_expressions":[{"name":"bad","expression":{"op":"column","name":"absent"}}],"schema":{"overrides":{"text":"string"}}}"#;
