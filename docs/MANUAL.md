@@ -72,7 +72,7 @@ Create a UTF-8 JSON file with schema version 1 or 2 and up to 32 ordered steps. 
 }
 ```
 
-Use `mask-column` with a `column` field to include a fixed mask step. The optional top-level `worksheet` selects an exact XLSX sheet name. Set the table as Input and the project path as Parameter, or use `--cli run-project input.csv result.tsv project.json`. An empty output path previews the result. An invalid step reports its number and leaves the output absent. Keep project files local if filter values contain sensitive information. Projects without `typed_schema` use the existing text-table pipeline unless a typed-expression step is present; version 2 projects infer their schema by default.
+Use `mask-column` with a `column` field to include a fixed mask step. The optional top-level `worksheet` selects an exact XLSX sheet name. Set the table as Input and the project path as Parameter, or use `--cli run-project input.csv result.tsv project.json`. An empty output path previews the result. An invalid step reports its number and leaves the output absent. Keep project files local if filter values contain sensitive information. Projects without `typed_schema` use the existing text-table pipeline unless a typed-only step such as `group-summary` is present; version 2 projects infer their schema by default.
 
 Version 1 projects can opt into typed execution by including `typed_schema`. New projects can use version 2 to infer the input schema automatically. Save typed results as Parquet to keep physical types and nulls:
 
