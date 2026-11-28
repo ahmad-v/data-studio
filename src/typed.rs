@@ -2715,7 +2715,10 @@ impl TypedTable {
                 let mut column_values = (0..output_schema.fields().len())
                     .map(|_| Vec::with_capacity(groups.len()))
                     .collect::<Vec<_>>();
-                for (_, state) in groups.drain(..) {
+                for (group_index, (_, state)) in groups.drain(..).enumerate() {
+                    if group_index % 1_024 == 0 {
+                        job.check()?;
+                    }
                     for (index, value) in state.keys.into_iter().enumerate() {
                         column_values[index].push(value);
                     }
@@ -2733,6 +2736,7 @@ impl TypedTable {
                     .collect::<Result<Vec<_>>>()?;
                 let aggregate_batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
                     .map_err(|error| Error::input(error.to_string()))?;
+                job.check()?;
                 writer.write_batch(&aggregate_batch)?;
             }
             output_bytes = writer.finish()?;
