@@ -88,6 +88,24 @@ pub enum Step {
         right_key: String,
         right_schema: SchemaRequest,
     },
+    TypedLeftJoin {
+        right_path: PathBuf,
+        left_key: String,
+        right_key: String,
+        right_schema: SchemaRequest,
+    },
+    TypedRightJoin {
+        right_path: PathBuf,
+        left_key: String,
+        right_key: String,
+        right_schema: SchemaRequest,
+    },
+    TypedFullJoin {
+        right_path: PathBuf,
+        left_key: String,
+        right_key: String,
+        right_schema: SchemaRequest,
+    },
     RecodeValues {
         column: String,
         mapping: std::collections::BTreeMap<String, String>,
@@ -327,19 +345,73 @@ impl Project {
         for (index, step) in self.steps.into_iter().enumerate() {
             job.check()?;
             let result = match step {
-                Step::TypedInnerJoin {
-                    right_path,
-                    left_key,
-                    right_key,
-                    right_schema,
-                } => {
+                step @ (Step::TypedInnerJoin { .. }
+                | Step::TypedLeftJoin { .. }
+                | Step::TypedRightJoin { .. }
+                | Step::TypedFullJoin { .. }) => {
+                    let (right_path, left_key, right_key, right_schema, kind) = match step {
+                        Step::TypedInnerJoin {
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                        } => (
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                            crate::join::Kind::Inner,
+                        ),
+                        Step::TypedLeftJoin {
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                        } => (
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                            crate::join::Kind::Left,
+                        ),
+                        Step::TypedRightJoin {
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                        } => (
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                            crate::join::Kind::Right,
+                        ),
+                        Step::TypedFullJoin {
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                        } => (
+                            right_path,
+                            left_key,
+                            right_key,
+                            right_schema,
+                            crate::join::Kind::Full,
+                        ),
+                        _ => unreachable!("join step was matched above"),
+                    };
                     let path = if right_path.is_absolute() {
                         right_path
                     } else {
                         self.project_directory.join(right_path)
                     };
-                    TypedTable::from_path(&path, None, right_schema, job)
-                        .and_then(|right| table.inner_join(right, &left_key, &right_key, job))
+                    TypedTable::from_path(&path, None, right_schema, job).and_then(|right| {
+                        if matches!(kind, crate::join::Kind::Inner) {
+                            table.inner_join(right, &left_key, &right_key, job)
+                        } else {
+                            table.join(right, &left_key, &right_key, kind, job)
+                        }
+                    })
                 }
                 step => {
                     let result = match step {

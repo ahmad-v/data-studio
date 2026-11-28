@@ -157,12 +157,12 @@
     },
     {
       "operation": "run-project",
-      "description": "Versioned text and typed projects with bounded arithmetic, string and null-aware Boolean expressions; typed filters, joins, aggregation, sorting, missing-value handling and Parquet output",
+      "description": "Versioned text and typed projects with bounded expressions, typed filters, inner and outer joins, aggregation, sorting, missing-value handling and Parquet output",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Existing typed pipeline fixtures plus new end-to-end Boolean project fixture for numeric and categorical predicates, three-valued null semantics, filtered output, null preservation and source preservation; hosted verification pending"
+      "fixture_status": "End-to-end typed project regression covers left, right and full joins, unmatched-side nulls, Arrow schema and unchanged inputs; hosted verification pending"
     },
     {
       "operation": "select-sql",

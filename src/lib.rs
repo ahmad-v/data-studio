@@ -432,7 +432,10 @@ fn apply_step(mut table: Table, step: Step, job: &Job) -> Result<Table> {
         | Step::DeriveBooleanColumn { .. }
         | Step::FilterExpression { .. }
         | Step::DeriveNumericColumn { .. }
-        | Step::TypedInnerJoin { .. } => {
+        | Step::TypedInnerJoin { .. }
+        | Step::TypedLeftJoin { .. }
+        | Step::TypedRightJoin { .. }
+        | Step::TypedFullJoin { .. } => {
             return Err(Error::input(
                 "Typed project steps require a project with typed_schema",
             ))
@@ -2824,6 +2827,76 @@ mod tests {
             .downcast_ref::<arrow_array::Int64Array>()
             .unwrap();
         assert_eq!(scores.values(), &[10, 10]);
+    }
+
+    #[test]
+    fn typed_projects_support_outer_joins_with_nullable_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left.csv");
+        let right = directory.path().join("right.csv");
+        let project = directory.path().join("project.json");
+        let original_left = "id,value\n1,left-one\n2,left-two\n";
+        let original_right = "key,value\n2,right-two\n3,right-three\n";
+        std::fs::write(&left, original_left).unwrap();
+        std::fs::write(&right, original_right).unwrap();
+
+        for (operation, expected_rows, expected_left_nulls, expected_right_nulls) in [
+            ("typed-left-join", 2, 0, 1),
+            ("typed-right-join", 2, 1, 0),
+            ("typed-full-join", 3, 1, 1),
+        ] {
+            let output = directory.path().join(format!("{operation}.parquet"));
+            let definition = serde_json::json!({
+                "schema_version": 2,
+                "steps": [{
+                    "operation": operation,
+                    "right_path": "right.csv",
+                    "left_key": "id",
+                    "right_key": "key",
+                    "right_schema": {"overrides": {"key": "int64"}}
+                }]
+            });
+            std::fs::write(&project, serde_json::to_vec(&definition).unwrap()).unwrap();
+            handle(
+                Request {
+                    operation: "run-project".into(),
+                    input: left.clone(),
+                    output: output.clone(),
+                    parameter: project.to_string_lossy().into_owned(),
+                    ..Request::default()
+                },
+                Job::new(),
+            )
+            .unwrap_or_else(|error| panic!("{operation}: {error}"));
+
+            let bytes = localwright_core::read_bounded(&output, 16 * 1024 * 1024).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            let batches = reader.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected_rows
+            );
+            let batch = &batches[0];
+            assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64);
+            assert_eq!(batch.schema().field(2).name(), "right.value");
+            let left_ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            let right_values = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(left_ids.null_count(), expected_left_nulls);
+            assert_eq!(right_values.null_count(), expected_right_nulls);
+            assert_eq!(std::fs::read_to_string(&left).unwrap(), original_left);
+            assert_eq!(std::fs::read_to_string(&right).unwrap(), original_right);
+        }
     }
 
     #[test]
