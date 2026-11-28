@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     hash::{BuildHasher, Hash, Hasher},
-    io::{self, Cursor, Read, Seek, SeekFrom},
+    io::{self, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::Arc,
 };
@@ -29,6 +29,50 @@ const MAX_WORKSPACE_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WORKSPACE_CATEGORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKSPACE_CATEGORY_VALUES: usize = 100_000;
 const MAX_GROUP_SUMMARY_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_STREAM_EXPORT_ROWS: u64 = 2_000_000;
+const MAX_STREAM_EXPORT_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamExportRequest {
+    columns: Vec<String>,
+    #[serde(default)]
+    filters: Vec<WorkspaceFilter>,
+}
+
+struct OutputLimitWriter<'a> {
+    file: &'a mut File,
+    bytes_written: u64,
+    max_bytes: u64,
+    exceeded: bool,
+}
+
+impl Write for OutputLimitWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.max_bytes.saturating_sub(self.bytes_written);
+        if remaining == 0 {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "streamed export exceeds the 256 MiB output limit",
+            ));
+        }
+        let allowed = buffer
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let written = self.file.write(&buffer[..allowed])?;
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 
 struct BoundedReader<R> {
     inner: R,
@@ -1382,6 +1426,344 @@ pub(crate) struct TypedTable {
 }
 
 impl TypedTable {
+    /// Stream a typed conjunction of comparisons and project selected columns
+    /// directly to a new delimited file. The operation retains only filter
+    /// schema, one input record and the CSV writer buffer.
+    pub(crate) fn stream_filtered_projection_export(
+        input: &Path,
+        input_delimiter: u8,
+        output: &Path,
+        output_delimiter: u8,
+        parameter: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        if parameter.len() > MAX_WORKSPACE_QUERY_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming export settings are limited to 16 KiB",
+            ));
+        }
+        let request: StreamExportRequest = serde_json::from_str(parameter)?;
+        if request.columns.is_empty() || request.columns.len() > MAX_COLS {
+            return Err(Error::input(format!(
+                "Select between 1 and {MAX_COLS} output columns"
+            )));
+        }
+        if request.filters.len() > MAX_WORKSPACE_QUERY_FILTERS
+            || request
+                .filters
+                .iter()
+                .any(|filter| filter.column.is_empty() || filter.value.len() > 1024)
+        {
+            return Err(Error::input(
+                "Streaming export supports up to eight filters with named columns and 1 KiB values",
+            ));
+        }
+
+        let mut source = File::open(input)
+            .map_err(|error| Error::input(format!("Could not open table source: {error}")))?;
+        let initial_metadata = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if !initial_metadata.is_file() {
+            return Err(Error::input("Table source must be a regular file"));
+        }
+        if initial_metadata.len() > MAX_WORKSPACE_STREAM_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming CSV/TSV exports are limited to 256 MiB of input",
+            ));
+        }
+        let initial_len = initial_metadata.len();
+        let initial_modified = initial_metadata.modified().ok();
+        job.check()?;
+
+        let (headers, projection, predicates, inferred_source_rows) = {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(input_delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_WORKSPACE_STREAM_BYTES));
+            let headers = reader
+                .headers()
+                .map_err(|error| Error::input(error.to_string()))?
+                .iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            validate_headers(&headers)?;
+            let header_bytes = headers
+                .iter()
+                .try_fold(0usize, |total, header| total.checked_add(header.len()));
+            if header_bytes.is_none_or(|bytes| bytes > 64 * 1024) {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "CSV/TSV export headers are limited to 64 KiB",
+                ));
+            }
+            let mut selected = std::collections::HashSet::new();
+            let projection = request
+                .columns
+                .iter()
+                .map(|name| {
+                    let index = headers
+                        .iter()
+                        .position(|header| header == name)
+                        .ok_or_else(|| Error::input(format!("Unknown output column: {name:?}")))?;
+                    if !selected.insert(index) {
+                        return Err(Error::input(format!(
+                            "Output column {name:?} was selected more than once"
+                        )));
+                    }
+                    Ok(index)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let filter_indices = request
+                .filters
+                .iter()
+                .map(|filter| {
+                    headers
+                        .iter()
+                        .position(|header| header == &filter.column)
+                        .ok_or_else(|| {
+                            Error::input(format!("Unknown filter column: {:?}", filter.column))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut inference = vec![TypeInference::default(); filter_indices.len()];
+            let mut source_rows = 0u64;
+            for record in reader.records() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                if record
+                    .iter()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV export records are limited to 8 MiB",
+                    ));
+                }
+                source_rows = source_rows
+                    .checked_add(1)
+                    .filter(|rows| *rows <= MAX_STREAM_EXPORT_ROWS)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Streaming CSV/TSV exports are limited to 2 million input rows",
+                        )
+                    })?;
+                for (state, index) in inference.iter_mut().zip(&filter_indices) {
+                    state.observe(&record[*index]);
+                }
+            }
+            let predicates = request
+                .filters
+                .into_iter()
+                .zip(filter_indices)
+                .zip(inference)
+                .map(|((filter, index), inference)| {
+                    let column = Column {
+                        name: filter.column,
+                        kind: inference.finish(),
+                        values: Vec::new(),
+                        raw_text: Vec::new(),
+                        categories: Vec::new(),
+                        metadata: ColumnMetadata::default(),
+                    };
+                    let expected = if column.kind == ColumnType::Null && is_missing(&filter.value) {
+                        Scalar::Null
+                    } else {
+                        parse_filter_value(&column, &filter.value)?
+                    };
+                    Ok((index, column, filter.comparison, expected))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (headers, projection, predicates, source_rows)
+        };
+
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Error::input(format!("Could not rewind table source: {error}")))?;
+        let after_inference = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if after_inference.len() != initial_len
+            || initial_modified
+                .is_some_and(|modified| after_inference.modified().ok() != Some(modified))
+        {
+            return Err(Error::input(
+                "Table source changed during streaming schema inference; retry the export",
+            ));
+        }
+
+        let mut scanned_rows = 0u64;
+        let mut exported_rows = 0u64;
+        let mut output_bytes = 0u64;
+        write_new(output, |file| {
+            let mut output_writer = csv::WriterBuilder::new()
+                .delimiter(output_delimiter)
+                .from_writer(OutputLimitWriter {
+                    file,
+                    bytes_written: 0,
+                    max_bytes: MAX_STREAM_EXPORT_OUTPUT_BYTES,
+                    exceeded: false,
+                });
+            let write_record = |writer: &mut csv::Writer<OutputLimitWriter<'_>>,
+                                record: &[String]| {
+                if let Err(error) = writer.write_record(record.iter().map(String::as_str)) {
+                    if writer.get_ref().exceeded {
+                        Err(Error::new(
+                            ErrorKind::Limit,
+                            "Streaming CSV/TSV export exceeds the 256 MiB output limit",
+                        ))
+                    } else {
+                        Err(Error::new(ErrorKind::Io, error.to_string()))
+                    }
+                } else {
+                    Ok(())
+                }
+            };
+            let output_headers = projection
+                .iter()
+                .map(|index| safe_text(&headers[*index]))
+                .collect::<Vec<_>>();
+            write_record(&mut output_writer, &output_headers)?;
+            let mut filter_categories = predicates
+                .iter()
+                .map(|_| (Vec::<String>::new(), HashMap::<String, u32>::new()))
+                .collect::<Vec<_>>();
+            {
+                let mut reader = csv::ReaderBuilder::new()
+                    .delimiter(input_delimiter)
+                    .from_reader(BoundedReader::new(&mut source, MAX_WORKSPACE_STREAM_BYTES));
+                let second_headers = reader
+                    .headers()
+                    .map_err(|error| Error::input(error.to_string()))?
+                    .iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if second_headers != headers {
+                    return Err(Error::input(
+                        "Table headers changed between streaming passes; retry the export",
+                    ));
+                }
+                for record in reader.records() {
+                    job.check()?;
+                    let record = record.map_err(|error| Error::input(error.to_string()))?;
+                    if record.len() != headers.len() {
+                        return Err(Error::input("Cell limit or inconsistent row width"));
+                    }
+                    if record
+                        .iter()
+                        .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                        .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                    {
+                        return Err(Error::new(
+                            ErrorKind::Limit,
+                            "CSV/TSV export records are limited to 8 MiB",
+                        ));
+                    }
+                    scanned_rows = scanned_rows
+                        .checked_add(1)
+                        .filter(|rows| *rows <= MAX_STREAM_EXPORT_ROWS)
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "Streaming CSV/TSV exports are limited to 2 million input rows",
+                            )
+                        })?;
+                    let mut matches = true;
+                    for (filter_index, (column_index, column, comparison, expected)) in
+                        predicates.iter().enumerate()
+                    {
+                        if !matches {
+                            break;
+                        }
+                        let (categories, category_ids) = &mut filter_categories[filter_index];
+                        let actual = convert_cell(
+                            &column.name,
+                            column.kind,
+                            &record[*column_index],
+                            categories,
+                            category_ids,
+                        )
+                        .map_err(|error| {
+                            Error::input(format!(
+                                "Row {}, column {:?}: {error}",
+                                scanned_rows + 1,
+                                column.name
+                            ))
+                        })?;
+                        let actual_null = matches!(&actual, &Scalar::Null);
+                        let expected_null = matches!(expected, &Scalar::Null);
+                        matches = if actual_null || expected_null {
+                            matches!(comparison, TypedComparison::Eq)
+                                && actual_null
+                                && expected_null
+                        } else {
+                            comparison_matches(
+                                compare_scalar(column, &actual, expected)?,
+                                *comparison,
+                            )
+                        };
+                    }
+                    if matches {
+                        let values = projection
+                            .iter()
+                            .map(|index| safe_text(&record[*index]))
+                            .collect::<Vec<_>>();
+                        write_record(&mut output_writer, &values)?;
+                        exported_rows = exported_rows.checked_add(1).ok_or_else(|| {
+                            Error::new(ErrorKind::Limit, "Export row count overflow")
+                        })?;
+                    }
+                }
+            }
+            if let Err(error) = output_writer.flush() {
+                if output_writer.get_ref().exceeded {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "Streaming CSV/TSV export exceeds the 256 MiB output limit",
+                    ));
+                }
+                return Err(Error::new(ErrorKind::Io, error.to_string()));
+            }
+            output_bytes = output_writer.get_ref().bytes_written;
+            if scanned_rows != inferred_source_rows {
+                return Err(Error::input(
+                    "Table source changed between streaming passes; retry the export",
+                ));
+            }
+            let final_metadata = source.metadata().map_err(|error| {
+                Error::input(format!("Could not inspect table source: {error}"))
+            })?;
+            if final_metadata.len() != initial_len
+                || initial_modified
+                    .is_some_and(|modified| final_metadata.modified().ok() != Some(modified))
+            {
+                return Err(Error::input(
+                    "Table source changed during streaming export; retry the operation",
+                ));
+            }
+            Ok(())
+        })?;
+
+        Ok(serde_json::json!({
+            "operation": "stream-filter-export",
+            "source_rows": scanned_rows,
+            "exported_rows": exported_rows,
+            "output_bytes": output_bytes,
+            "columns": request.columns,
+            "filters": predicates.len(),
+        }))
+    }
+
+    /// Run a bounded two-pass CSV/TSV table query directly from the input file.
+    /// Converted rows are not materialized: only schema inference, bounded
+    /// categorical dictionaries, row counters and the requested filtered page
+    /// are retained. Global sorting still uses the regular materialized path.
     /// Summarize a delimited file in two bounded passes without retaining its
     /// rows. Memory use is proportional to the number and size of distinct
     /// group keys, capped by the typed-table group and text limits.

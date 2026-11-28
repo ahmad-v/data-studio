@@ -36,6 +36,7 @@ pub const OPERATIONS:&[Operation]=&[
  Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-only step such as `group-summary`. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, grouped descriptive summaries, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
  Operation{id:"counts",label:"Value counts",hint:"Enter a column name to count exact values, including blanks. Preview shows up to 30 groups."},
  Operation{id:"select-sql",label:"Run a local SQL query",hint:"Enter one SQLite SELECT over the input table. Use explicit numeric casts for imported text."},
+ Operation{id:"stream-filter-export",label:"Stream filter and project to CSV/TSV",hint:r#"Parameter JSON: {"columns":["site","score"],"filters":[{"column":"score","comparison":"gte","value":"10"}]}. CSV/TSV only. Predicate columns infer boolean, int64, uint64, finite float64, date, time, datetime or string; all-null columns accept only blank equality. Supports typed eq, ne, lt, lte, gt and gte conjunctions; preserves row order; writes only selected columns to a new CSV/TSV. Limits: 256 MiB input/output, 8 MiB record, 2 million input rows, 16 KiB settings, 8 predicates. Source files and existing outputs are preserved. This is a focused streaming route, not a general out-of-core engine."#},
  Operation{id:"group-summary",label:"Grouped numeric summary",hint:"Enter group-column,value-column. CSV/TSV are scanned in two bounded passes (256 MiB input maximum) and retain only capped group aggregates; XLSX and Parquet use the existing materialized typed path. Reports counts, missing values, mean, sample SD and range. This streaming operation does not make other processing out-of-core."},
  Operation{id:"summary",label:"Summary",hint:"Parameter: column name. Finite numeric values only; blanks excluded, invalid values rejected."},
  Operation{id:"quantiles",label:"Quantiles and IQR",hint:"Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet values use typed columns; nulls are excluded and unsafe integer-to-float conversions are rejected."},
@@ -1463,6 +1464,47 @@ fn try_typed_basic_operation(
     output: &Path,
     job: &Job,
 ) -> Result<Option<Outcome>> {
+    if operation == "stream-filter-export" {
+        let input_kind = input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let input_delimiter = match input_kind.as_deref() {
+            Some("csv") => b',',
+            Some("tsv") => b'\t',
+            _ => return Err(Error::input("Streaming export requires CSV or TSV input")),
+        };
+        let output_kind = output
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let output_delimiter = match output_kind.as_deref() {
+            Some("csv") => b',',
+            Some("tsv") => b'\t',
+            _ => {
+                return Err(Error::input(
+                    "Streaming export requires a new CSV or TSV output",
+                ))
+            }
+        };
+        if output.as_os_str().is_empty() {
+            return Err(Error::input("Choose a new CSV or TSV output file"));
+        }
+        let report = typed::TypedTable::stream_filtered_projection_export(
+            input,
+            input_delimiter,
+            output,
+            output_delimiter,
+            parameter,
+            job,
+        )?;
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            written: Some(output.to_path_buf()),
+            warnings: vec!["This CSV/TSV route infers types only for predicate columns, then streams the complete input into a new projected file. It is limited to 256 MiB input and output, 8 MiB records and 2 million input rows. Only typed comparison predicates are supported; the source is unchanged and existing destinations are never overwritten.".into()],
+            ..Outcome::default()
+        }));
+    }
     if !matches!(
         operation,
         "filter"
@@ -2664,6 +2706,198 @@ mod tests {
             ((b_sum_squares - b_sum * b_sum / b_count as f64) / (b_count - 1) as f64).sqrt();
         assert!((result.rows[2][4].parse::<f64>().unwrap() - b_expected_sd).abs() < 1e-12);
         assert_eq!(std::fs::metadata(input).unwrap().len(), input_len);
+    }
+
+    #[test]
+    fn streaming_filter_export_projects_typed_predicates_and_preserves_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("source.csv");
+        let output = directory.path().join("projected.tsv");
+        let payload = "x".repeat(1_024);
+        let mut source_writer =
+            csv::WriterBuilder::new().from_writer(std::fs::File::create(&input).unwrap());
+        source_writer
+            .write_record(["id", "group", "score", "payload"])
+            .unwrap();
+        let mut expected_rows = Vec::new();
+        for row in 0..18_000_u32 {
+            let id = format!("{row:05}");
+            let group = if row == 6 {
+                "=SUM(1,2)"
+            } else if row % 2 == 0 {
+                "keep"
+            } else {
+                "skip"
+            };
+            let score = if row % 7 == 0 {
+                String::new()
+            } else {
+                (row % 10).to_string()
+            };
+            if !score.is_empty() && score.parse::<u8>().unwrap() >= 5 && group != "skip" {
+                expected_rows.push(vec![
+                    id.clone(),
+                    if group.starts_with('=') {
+                        format!("'{group}")
+                    } else {
+                        group.to_owned()
+                    },
+                ]);
+            }
+            source_writer
+                .write_record([id.as_str(), group, score.as_str(), payload.as_str()])
+                .unwrap();
+        }
+        source_writer.flush().unwrap();
+        drop(source_writer);
+        let original = std::fs::read(&input).unwrap();
+        assert!(original.len() as u64 > MAX_BYTES);
+
+        let outcome = handle(
+            Request {
+                operation: "stream-filter-export".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: serde_json::json!({
+                    "columns": ["id", "group"],
+                    "filters": [
+                        {"column": "score", "comparison": "gte", "value": "5"},
+                        {"column": "group", "comparison": "ne", "value": "skip"}
+                    ]
+                })
+                .to_string(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&outcome.preview).unwrap();
+        assert_eq!(report["source_rows"], 18_000);
+        assert_eq!(report["exported_rows"], expected_rows.len());
+        assert_eq!(report["filters"], 2);
+        assert_eq!(
+            report["output_bytes"],
+            std::fs::metadata(&output).unwrap().len()
+        );
+        let mut result_reader = csv::ReaderBuilder::new()
+            .delimiter(b'\t')
+            .from_path(&output)
+            .unwrap();
+        assert_eq!(
+            result_reader.headers().unwrap().iter().collect::<Vec<_>>(),
+            vec!["id", "group"]
+        );
+        let actual_rows = result_reader
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.iter().map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(actual_rows, expected_rows);
+        assert_eq!(std::fs::read(input).unwrap(), original);
+    }
+
+    #[test]
+    fn streaming_filter_export_cleans_up_on_cancellation_and_never_overwrites() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("source.tsv");
+        let output = directory.path().join("result.csv");
+        std::fs::write(
+            &input,
+            "id\tactive\tgroup\n1\ttrue\tA\n2\tfalse\tB\n3\t\tC\n",
+        )
+        .unwrap();
+        let parameter = serde_json::json!({
+            "columns": ["group"],
+            "filters": [{"column": "active", "comparison": "eq", "value": "true"}]
+        })
+        .to_string();
+
+        let cancelled = Job::new();
+        cancelled.cancel();
+        assert!(handle(
+            Request {
+                operation: "stream-filter-export".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: parameter.clone(),
+                ..Request::default()
+            },
+            cancelled,
+        )
+        .is_err());
+        assert!(!output.exists());
+
+        let null_filter = serde_json::json!({
+            "columns": ["group"],
+            "filters": [{"column": "active", "comparison": "eq", "value": ""}]
+        })
+        .to_string();
+        handle(
+            Request {
+                operation: "stream-filter-export".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: null_filter,
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "group\nC\n");
+        let existing_output = std::fs::read(&output).unwrap();
+        let error = handle(
+            Request {
+                operation: "stream-filter-export".into(),
+                input,
+                output: output.clone(),
+                parameter,
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Collision);
+        assert_eq!(std::fs::read(output).unwrap(), existing_output);
+    }
+
+    #[test]
+    fn streaming_filter_export_supports_typed_comparison_operators() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("comparisons.csv");
+        std::fs::write(&input, "id,value\n1,1\n2,2\n3,3\n4,\n").unwrap();
+        for (comparison, expected_rows) in [
+            ("eq", 1),
+            ("ne", 2),
+            ("lt", 1),
+            ("lte", 2),
+            ("gt", 1),
+            ("gte", 2),
+        ] {
+            let output = directory.path().join(format!("{comparison}.csv"));
+            let outcome = handle(
+                Request {
+                    operation: "stream-filter-export".into(),
+                    input: input.clone(),
+                    output,
+                    parameter: serde_json::json!({
+                        "columns": ["id"],
+                        "filters": [{
+                            "column": "value",
+                            "comparison": comparison,
+                            "value": "2"
+                        }]
+                    })
+                    .to_string(),
+                    ..Request::default()
+                },
+                Job::new(),
+            )
+            .unwrap();
+            let report: serde_json::Value = serde_json::from_str(&outcome.preview).unwrap();
+            assert_eq!(report["exported_rows"], expected_rows, "{comparison}");
+        }
     }
 
     #[test]
