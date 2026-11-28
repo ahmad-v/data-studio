@@ -36,7 +36,7 @@ pub const OPERATIONS:&[Operation]=&[
  Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-only step such as `group-summary`. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, grouped descriptive summaries, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
  Operation{id:"counts",label:"Value counts",hint:"Enter a column name to count exact values, including blanks. Preview shows up to 30 groups."},
  Operation{id:"select-sql",label:"Run a local SQL query",hint:"Enter one SQLite SELECT over the input table. Use explicit numeric casts for imported text."},
- Operation{id:"group-summary",label:"Grouped numeric summary",hint:"Enter group-column,value-column. CSV, TSV, first-sheet XLSX and supported scalar Parquet use typed keys/values; reports counts, missing values, mean, sample SD and range."},
+ Operation{id:"group-summary",label:"Grouped numeric summary",hint:"Enter group-column,value-column. CSV/TSV are scanned in two bounded passes (256 MiB input maximum) and retain only capped group aggregates; XLSX and Parquet use the existing materialized typed path. Reports counts, missing values, mean, sample SD and range. This streaming operation does not make other processing out-of-core."},
  Operation{id:"summary",label:"Summary",hint:"Parameter: column name. Finite numeric values only; blanks excluded, invalid values rejected."},
  Operation{id:"quantiles",label:"Quantiles and IQR",hint:"Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet values use typed columns; nulls are excluded and unsafe integer-to-float conversions are rejected."},
  Operation{id:"standard-error",label:"Standard error",hint:"Parameter: inferred numeric column. CSV, TSV, first-worksheet XLSX and Parquet use typed columns; nulls are excluded."},
@@ -1558,8 +1558,24 @@ fn try_typed_basic_operation(
     } else {
         None
     };
-    let mut table =
-        typed::TypedTable::from_path(input, None, typed::SchemaRequest::default(), job)?;
+    let stream_summary =
+        summary_request.is_some() && matches!(input_kind.as_deref(), Some("csv" | "tsv"));
+    let mut table = if stream_summary {
+        let (group, value) = summary_request.expect("streamed summary has a parsed column pair");
+        typed::TypedTable::group_summary_delimited_path(
+            input,
+            if input_kind.as_deref() == Some("tsv") {
+                b'\t'
+            } else {
+                b','
+            },
+            group,
+            value,
+            job,
+        )?
+    } else {
+        typed::TypedTable::from_path(input, None, typed::SchemaRequest::default(), job)?
+    };
     if let Some(options) = join_request {
         let right = typed::TypedTable::from_path(
             &options.right_path,
@@ -1575,7 +1591,9 @@ fn try_typed_basic_operation(
         };
         table = table.join(right, &options.left_key, &options.right_key, kind, job)?;
     } else if let Some((group, value)) = summary_request {
-        table = table.group_summary(group, value, job)?;
+        if !stream_summary {
+            table = table.group_summary(group, value, job)?;
+        }
     } else {
         match step.expect("non-join operations have a parsed typed step") {
             Step::Filter { column, value } => table.filter_equal(&column, &value, job)?,
@@ -2560,6 +2578,92 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(input).unwrap(), source);
         assert!(output.is_file());
+    }
+
+    #[test]
+    fn grouped_summary_streams_csv_above_the_materialized_import_limit() {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("large-groups.csv");
+        let output = directory.path().join("summary.parquet");
+        let mut file = std::fs::File::create(&input).unwrap();
+        let payload = "x".repeat(1_024);
+        writeln!(file, "group,value,payload").unwrap();
+        let (
+            mut a_count,
+            mut a_missing,
+            mut a_sum,
+            mut a_sum_squares,
+            mut b_count,
+            mut b_missing,
+            mut b_sum,
+            mut b_sum_squares,
+        ) = (0_i64, 0_i64, 0_f64, 0_f64, 0_i64, 0_i64, 0_f64, 0_f64);
+        for row in 0..18_000 {
+            let group = if row % 2 == 0 { "A" } else { "B" };
+            let value = if row % 7 == 0 {
+                "".to_owned()
+            } else {
+                (row % 17).to_string()
+            };
+            match (group, value.is_empty()) {
+                ("A", true) => a_missing += 1,
+                ("A", false) => {
+                    a_count += 1;
+                    let value = value.parse::<f64>().unwrap();
+                    a_sum += value;
+                    a_sum_squares += value * value;
+                }
+                ("B", false) => {
+                    b_count += 1;
+                    let value = value.parse::<f64>().unwrap();
+                    b_sum += value;
+                    b_sum_squares += value * value;
+                }
+                ("B", true) => b_missing += 1,
+                _ => unreachable!(),
+            }
+            writeln!(file, "{group},{value},{payload}").unwrap();
+        }
+        writeln!(file, ",{},{payload}", 5).unwrap();
+        file.flush().unwrap();
+        drop(file);
+        let input_len = std::fs::metadata(&input).unwrap().len();
+        assert!(input_len > MAX_BYTES);
+
+        let outcome = handle(
+            Request {
+                operation: "group-summary".into(),
+                parameter: "group,value".into(),
+                input: input.clone(),
+                output: output.clone(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&outcome.preview).unwrap();
+        assert_eq!(report["rows"], 3);
+        let result = load(&output, None, &Job::new()).unwrap();
+        assert_eq!(result.rows[0][0], "");
+        assert_eq!(result.rows[0][1], "1");
+        assert!((result.rows[0][3].parse::<f64>().unwrap() - 5.0).abs() < 1e-12);
+        assert_eq!(result.rows[1][0], "A");
+        assert_eq!(result.rows[1][1], a_count.to_string());
+        assert_eq!(result.rows[1][2], a_missing.to_string());
+        assert!((result.rows[1][3].parse::<f64>().unwrap() - a_sum / a_count as f64).abs() < 1e-12);
+        let a_expected_sd =
+            ((a_sum_squares - a_sum * a_sum / a_count as f64) / (a_count - 1) as f64).sqrt();
+        assert!((result.rows[1][4].parse::<f64>().unwrap() - a_expected_sd).abs() < 1e-12);
+        assert_eq!(result.rows[2][0], "B");
+        assert_eq!(result.rows[2][1], b_count.to_string());
+        assert_eq!(result.rows[2][2], b_missing.to_string());
+        assert!((result.rows[2][3].parse::<f64>().unwrap() - b_sum / b_count as f64).abs() < 1e-12);
+        let b_expected_sd =
+            ((b_sum_squares - b_sum * b_sum / b_count as f64) / (b_count - 1) as f64).sqrt();
+        assert!((result.rows[2][4].parse::<f64>().unwrap() - b_expected_sd).abs() < 1e-12);
+        assert_eq!(std::fs::metadata(input).unwrap().len(), input_len);
     }
 
     #[test]
