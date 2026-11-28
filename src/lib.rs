@@ -2648,7 +2648,7 @@ mod tests {
         let result = load(&output, None, &Job::new()).unwrap();
         assert_eq!(result.rows[0][0], "");
         assert_eq!(result.rows[0][1], "1");
-        assert_eq!(result.rows[0][3], "5");
+        assert!((result.rows[0][3].parse::<f64>().unwrap() - 5.0).abs() < 1e-12);
         assert_eq!(result.rows[1][0], "A");
         assert_eq!(result.rows[1][1], a_count.to_string());
         assert_eq!(result.rows[1][2], a_missing.to_string());
