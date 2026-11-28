@@ -28,6 +28,7 @@ const MAX_WORKSPACE_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WORKSPACE_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WORKSPACE_CATEGORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKSPACE_CATEGORY_VALUES: usize = 100_000;
+const MAX_GROUP_SUMMARY_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 
 struct BoundedReader<R> {
     inner: R,
@@ -1381,6 +1382,337 @@ pub(crate) struct TypedTable {
 }
 
 impl TypedTable {
+    /// Summarize a delimited file in two bounded passes without retaining its
+    /// rows. Memory use is proportional to the number and size of distinct
+    /// group keys, capped by the typed-table group and text limits.
+    pub(crate) fn group_summary_delimited_path(
+        path: &Path,
+        delimiter: u8,
+        group_name: &str,
+        value_name: &str,
+        job: &Job,
+    ) -> Result<Self> {
+        struct Summary {
+            key: Scalar,
+            raw_text: Option<String>,
+            n: i64,
+            missing: i64,
+            mean: f64,
+            m2: f64,
+            min: f64,
+            max: f64,
+        }
+
+        let mut source = File::open(path)
+            .map_err(|error| Error::input(format!("Could not open table source: {error}")))?;
+        let initial_metadata = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if !initial_metadata.is_file() {
+            return Err(Error::input("Table source must be a regular file"));
+        }
+        if initial_metadata.len() > MAX_GROUP_SUMMARY_STREAM_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming grouped summaries are limited to 256 MiB of CSV/TSV input",
+            ));
+        }
+        let initial_len = initial_metadata.len();
+        let initial_modified = initial_metadata.modified().ok();
+        job.check()?;
+
+        let (headers, group_column_index, value_index, group_kind, value_kind) = {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_GROUP_SUMMARY_STREAM_BYTES));
+            let headers = reader
+                .headers()
+                .map_err(|error| Error::input(error.to_string()))?
+                .iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            validate_headers(&headers)?;
+            let group_index = headers
+                .iter()
+                .position(|header| header == group_name)
+                .ok_or_else(|| Error::input(format!("Unknown group column: {group_name:?}")))?;
+            let value_index = headers
+                .iter()
+                .position(|header| header == value_name)
+                .ok_or_else(|| Error::input(format!("Unknown value column: {value_name:?}")))?;
+            if group_index == value_index {
+                return Err(Error::input("Group and numeric columns must be different"));
+            }
+            let mut group_inference = TypeInference::default();
+            let mut value_inference = TypeInference::default();
+            for record in reader.records() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                if record
+                    .iter()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV records are limited to 8 MiB",
+                    ));
+                }
+                group_inference.observe(&record[group_index]);
+                value_inference.observe(&record[value_index]);
+            }
+            (
+                headers,
+                group_index,
+                value_index,
+                group_inference.finish(),
+                value_inference.finish(),
+            )
+        };
+        if !matches!(
+            value_kind,
+            ColumnType::Null | ColumnType::Int64 | ColumnType::UInt64 | ColumnType::Float64
+        ) {
+            return Err(Error::input(format!(
+                "Summary column {value_name:?} must have a numeric type"
+            )));
+        }
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Error::input(format!("Could not rewind table source: {error}")))?;
+        let after_inference = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if after_inference.len() != initial_len
+            || initial_modified
+                .is_some_and(|modified| after_inference.modified().ok() != Some(modified))
+        {
+            return Err(Error::input(
+                "Table source changed during typed schema inference; retry the summary",
+            ));
+        }
+
+        let mut group_schema = Column {
+            name: group_name.to_owned(),
+            kind: group_kind,
+            values: Vec::new(),
+            raw_text: Vec::new(),
+            categories: Vec::new(),
+            metadata: ColumnMetadata::default(),
+        };
+        let value_schema = Column {
+            name: value_name.to_owned(),
+            kind: value_kind,
+            values: Vec::new(),
+            raw_text: Vec::new(),
+            categories: Vec::new(),
+            metadata: ColumnMetadata::default(),
+        };
+        let mut group_categories = Vec::new();
+        let mut group_category_ids = HashMap::new();
+        let mut value_categories = Vec::new();
+        let mut value_category_ids = HashMap::new();
+        let mut lookup = HashMap::<String, usize>::new();
+        let mut groups = Vec::<Summary>::new();
+        let mut retained_group_text_bytes = 0usize;
+        {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_GROUP_SUMMARY_STREAM_BYTES));
+            for (row_index, record) in reader.records().enumerate() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                if record
+                    .iter()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV records are limited to 8 MiB",
+                    ));
+                }
+                let key_value = convert_cell(
+                    group_name,
+                    group_kind,
+                    &record[group_column_index],
+                    &mut group_categories,
+                    &mut group_category_ids,
+                )
+                .map_err(|error| {
+                    Error::input(format!(
+                        "Row {}, column {group_name:?}: {error}",
+                        row_index + 2
+                    ))
+                })?;
+                group_schema.categories = std::mem::take(&mut group_categories);
+                let typed_key = typed_join_key(&group_schema, &key_value)?
+                    .unwrap_or_else(|| "n:".to_owned());
+                group_categories = std::mem::take(&mut group_schema.categories);
+                let group_state_index = if let Some(index) = lookup.get(&typed_key) {
+                    *index
+                } else {
+                    if groups.len() >= MAX_CELLS / 7 {
+                        return Err(Error::new(
+                            ErrorKind::Limit,
+                            "Grouped summary exceeds the typed cell limit",
+                        ));
+                    }
+                    let raw_text = preserved_raw_text(&record[group_column_index], &key_value);
+                    let key_text_bytes = match &key_value {
+                        Scalar::String(value) => value.len(),
+                        Scalar::Categorical(id) => group_categories
+                            .get(*id as usize)
+                            .map_or(0, String::len),
+                        _ => 0,
+                    };
+                    let text_bytes = key_text_bytes
+                        + raw_text.as_ref().map_or(0, String::len)
+                        + typed_key.len();
+                    retained_group_text_bytes = retained_group_text_bytes
+                        .checked_add(text_bytes)
+                        .filter(|bytes| *bytes <= MAX_WORKSPACE_CATEGORY_BYTES)
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "Grouped summary keys exceed the 32 MiB text limit",
+                            )
+                        })?;
+                    let index = groups.len();
+                    lookup.insert(typed_key, index);
+                    groups.push(Summary {
+                        key: key_value,
+                        raw_text,
+                        n: 0,
+                        missing: 0,
+                        mean: 0.0,
+                        m2: 0.0,
+                        min: f64::INFINITY,
+                        max: f64::NEG_INFINITY,
+                    });
+                    index
+                };
+                let value = convert_cell(
+                    value_name,
+                    value_kind,
+                    &record[value_index],
+                    &mut value_categories,
+                    &mut value_category_ids,
+                )
+                .map_err(|error| {
+                    Error::input(format!(
+                        "Row {}, column {value_name:?}: {error}",
+                        row_index + 2
+                    ))
+                })?;
+                let group = &mut groups[group_state_index];
+                let Some(value) = scalar_to_f64(&value_schema, &value)? else {
+                    group.missing = group.missing.checked_add(1).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Missing-value count exceeds the supported range",
+                        )
+                    })?;
+                    continue;
+                };
+                let next_n = group.n.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Group count exceeds the supported range")
+                })?;
+                let delta = value - group.mean;
+                group.mean += delta / next_n as f64;
+                group.m2 += delta * (value - group.mean);
+                group.min = group.min.min(value);
+                group.max = group.max.max(value);
+                if !group.mean.is_finite() || !group.m2.is_finite() {
+                    return Err(Error::input("Numerical overflow in grouped summary"));
+                }
+                group.n = next_n;
+            }
+        }
+        let final_metadata = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if final_metadata.len() != initial_len
+            || initial_modified
+                .is_some_and(|modified| final_metadata.modified().ok() != Some(modified))
+        {
+            return Err(Error::input(
+                "Table source changed during typed grouped summary; retry the operation",
+            ));
+        }
+
+        let mut order = (0..groups.len()).collect::<Vec<_>>();
+        order.sort_by(|left, right| {
+            let label = |index: usize| {
+                let group = &groups[index];
+                scalar_text(
+                    &group.key,
+                    &group_categories,
+                    group.raw_text.as_deref(),
+                )
+            };
+            label(*left).cmp(&label(*right))
+        });
+        let groups = order.iter().map(|index| &groups[*index]).collect::<Vec<_>>();
+        let group_output = Column {
+            name: "group".into(),
+            kind: group_kind,
+            values: groups.iter().map(|group| group.key.clone()).collect(),
+            raw_text: groups.iter().map(|group| group.raw_text.clone()).collect(),
+            categories: group_categories,
+            metadata: ColumnMetadata::default(),
+        };
+        let count_column = |name: &str, select: fn(&Summary) -> i64| Column {
+            name: name.into(),
+            kind: ColumnType::Int64,
+            values: groups
+                .iter()
+                .map(|group| Scalar::Int64(select(group)))
+                .collect(),
+            raw_text: vec![None; groups.len()],
+            categories: Vec::new(),
+            metadata: ColumnMetadata {
+                label: Some(name.into()),
+                unit: None,
+            },
+        };
+        let numeric_column = |name: &str, select: fn(&Summary) -> Option<f64>| Column {
+            name: name.into(),
+            kind: ColumnType::Float64,
+            values: groups
+                .iter()
+                .map(|group| select(group).map_or(Scalar::Null, Scalar::Float64))
+                .collect(),
+            raw_text: vec![None; groups.len()],
+            categories: Vec::new(),
+            metadata: ColumnMetadata {
+                label: Some(name.into()),
+                unit: None,
+            },
+        };
+        let columns = vec![
+            group_output,
+            count_column("n", |group| group.n),
+            count_column("missing", |group| group.missing),
+            numeric_column("mean", |group| (group.n > 0).then_some(group.mean)),
+            numeric_column("sample_sd", |group| {
+                (group.n > 1).then(|| (group.m2 / (group.n - 1) as f64).max(0.0).sqrt())
+            }),
+            numeric_column("min", |group| (group.n > 0).then_some(group.min)),
+            numeric_column("max", |group| (group.n > 0).then_some(group.max)),
+        ];
+        Ok(Self {
+            columns,
+            rows: groups.len(),
+        })
+    }
+
     /// Run a bounded two-pass CSV/TSV table query directly from the input file.
     /// Converted rows are not materialized: only schema inference, bounded
     /// categorical dictionaries, row counters and the requested filtered page
