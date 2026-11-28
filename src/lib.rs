@@ -33,7 +33,7 @@ pub const OPERATIONS:&[Operation]=&[
  Operation{id:"drop-missing",label:"Drop rows with missing values",hint:"Enter a column name. Removes rows where that column is blank after trimming whitespace."},
  Operation{id:"fill-missing",label:"Fill missing values",hint:"Enter column=value. Replaces blank or whitespace-only cells in the selected column."},
  Operation{id:"rename-column",label:"Rename a column",hint:"Enter old=new. The new name must be unique and nonblank. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs preserve inferred types in previews and Parquet output; CSV/TSV output serializes nulls as empty fields."},
- Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-expression step. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
+ Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-expression step. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, grouped descriptive summaries, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
  Operation{id:"counts",label:"Value counts",hint:"Enter a column name to count exact values, including blanks. Preview shows up to 30 groups."},
  Operation{id:"select-sql",label:"Run a local SQL query",hint:"Enter one SQLite SELECT over the input table. Use explicit numeric casts for imported text."},
  Operation{id:"group-summary",label:"Grouped numeric summary",hint:"Enter group-column,value-column. CSV, TSV, first-sheet XLSX and supported scalar Parquet use typed keys/values; reports counts, missing values, mean, sample SD and range."},
@@ -2897,6 +2897,102 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&left).unwrap(), original_left);
             assert_eq!(std::fs::read_to_string(&right).unwrap(), original_right);
         }
+    }
+
+    #[test]
+    fn typed_project_runs_group_summary_and_writes_reproducible_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("summary-input.csv");
+        let project = dir.path().join("summary-project.json");
+        let output = dir.path().join("summary-output.parquet");
+        let original = "group,value\nb,2\na,1\nb,4\na,\n,9\n, \n";
+        std::fs::write(&input, original).unwrap();
+        std::fs::write(
+            &project,
+            r#"{
+                "schema_version": 2,
+                "steps": [
+                    {"operation":"group-summary","group_column":"group","value_column":"value"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let result = handle(
+            Request {
+                operation: "run-project".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: project.to_string_lossy().into_owned(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert_eq!(result.written.as_deref(), Some(output.as_path()));
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), original);
+
+        let bytes = localwright_core::read_bounded(&output, 16 * 1024 * 1024).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        assert_eq!(
+            reader
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            ["group", "n", "missing", "mean", "sample_sd", "min", "max"]
+        );
+        let batch = reader.build().unwrap().next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(counts.values(), &[1, 1, 2]);
+        let missing = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .unwrap();
+        assert_eq!(missing.values(), &[1, 1, 0]);
+        let means = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        assert_eq!(means.values(), &[9.0, 1.0, 3.0]);
+        let standard_deviations = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        assert_eq!(standard_deviations.null_count(), 2);
+        assert!((standard_deviations.value(2) - 2.0_f64.sqrt()).abs() < 1e-12);
+        let minimums = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        let maximums = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        assert_eq!(minimums.values(), &[9.0, 1.0, 2.0]);
+        assert_eq!(maximums.values(), &[9.0, 1.0, 4.0]);
+        assert!(handle(
+            Request {
+                operation: "run-project".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: project.to_string_lossy().into_owned(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .is_err());
     }
 
     #[test]

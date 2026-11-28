@@ -157,12 +157,12 @@
     },
     {
       "operation": "run-project",
-      "description": "Versioned text and typed projects with bounded expressions, typed filters, inner and outer joins, aggregation, sorting, missing-value handling and Parquet output",
+      "description": "Versioned text and typed projects with bounded expressions, typed filters, joins, grouped aggregation and descriptive summaries, sorting, missing-value handling and Parquet output",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "End-to-end typed project regression covers left, right and full joins, unmatched-side nulls, Arrow schema and unchanged inputs; hosted verification pending"
+      "fixture_status": "End-to-end typed project regressions cover left/right/full joins and grouped descriptive statistics with Arrow schema, missing counts and source preservation; hosted verification pending"
     },
     {
       "operation": "select-sql",

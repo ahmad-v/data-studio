@@ -148,6 +148,12 @@ pub enum Step {
         group_column: String,
         value_column: String,
     },
+    /// Produce the typed grouped descriptive summary with counts, missing
+    /// values, mean, sample standard deviation, minimum, and maximum.
+    GroupSummary {
+        group_column: String,
+        value_column: String,
+    },
     FilterContains {
         column: String,
         value: String,
@@ -315,6 +321,7 @@ impl Project {
                     Step::DeriveStringColumn { .. }
                         | Step::DeriveBooleanColumn { .. }
                         | Step::FilterExpression { .. }
+                        | Step::GroupSummary { .. }
                 )
             })
         {
@@ -413,6 +420,10 @@ impl Project {
                         }
                     })
                 }
+                Step::GroupSummary {
+                    group_column,
+                    value_column,
+                } => table.group_summary(&group_column, &value_column, job),
                 step => {
                     let result = match step {
                         Step::Filter { column, value } => {
