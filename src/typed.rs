@@ -1045,6 +1045,239 @@ pub(crate) struct TypedTable {
 }
 
 impl TypedTable {
+    /// Run a bounded two-pass CSV/TSV table query without materializing every
+    /// converted cell. The source bytes remain bounded by `MAX_BYTES`; only
+    /// schema inference, categorical dictionaries, row counters and the
+    /// requested filtered page are retained. Global sorting still uses the
+    /// regular materialized path because it requires a complete ordering.
+    pub(crate) fn workspace_delimited_query_report(
+        path: &Path,
+        delimiter: u8,
+        request: SchemaRequest,
+        query: WorkspaceQuery,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        debug_assert!(query.sort.is_none());
+        let bytes = read_bounded(path, MAX_BYTES)?;
+        job.check()?;
+
+        let mut inference_reader = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .from_reader(Cursor::new(bytes.as_slice()));
+        let headers = inference_reader
+            .headers()
+            .map_err(|error| Error::input(error.to_string()))?
+            .iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        validate_schema_request(&headers, &request)?;
+        let mut inference = vec![TypeInference::default(); headers.len()];
+        let mut source_rows = 0usize;
+        for record in inference_reader.records() {
+            job.check()?;
+            let record = record.map_err(|error| Error::input(error.to_string()))?;
+            if record.len() != headers.len() {
+                return Err(Error::input("Cell limit or inconsistent row width"));
+            }
+            source_rows = source_rows
+                .checked_add(1)
+                .filter(|rows| rows.saturating_mul(headers.len()) <= MAX_CELLS)
+                .ok_or_else(|| Error::input("Cell limit exceeded"))?;
+            for (state, value) in inference.iter_mut().zip(record.iter()) {
+                state.observe(value);
+            }
+        }
+        let kinds = headers
+            .iter()
+            .zip(inference)
+            .map(|(name, state)| {
+                request
+                    .overrides
+                    .get(name)
+                    .copied()
+                    .unwrap_or_else(|| state.finish())
+            })
+            .collect::<Vec<_>>();
+        let columns = headers
+            .iter()
+            .enumerate()
+            .map(|(index, name)| Column {
+                name: name.clone(),
+                kind: kinds[index],
+                values: Vec::new(),
+                raw_text: Vec::new(),
+                categories: Vec::new(),
+                metadata: request.metadata.get(name).cloned().unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        let filters = query
+            .filters
+            .iter()
+            .map(|filter| {
+                let index = columns
+                    .iter()
+                    .position(|column| column.name == filter.column)
+                    .ok_or_else(|| Error::input(format!("Unknown column: {:?}", filter.column)))?;
+                let expected = parse_filter_value(&columns[index], &filter.value)?;
+                Ok((index, filter.comparison, expected))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut datetime_awareness = vec![None; headers.len()];
+        let mut categories = (0..headers.len())
+            .map(|_| Vec::<String>::new())
+            .collect::<Vec<_>>();
+        let mut category_ids = (0..headers.len())
+            .map(|_| HashMap::<String, u32>::new())
+            .collect::<Vec<_>>();
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .from_reader(Cursor::new(bytes.as_slice()));
+        let mut matched_rows = 0usize;
+        let mut missing = vec![0usize; headers.len()];
+        let mut page_rows = Vec::with_capacity(query.limit.unwrap_or(MAX_WORKSPACE_PAGE_ROWS));
+        let page_end = query
+            .offset
+            .saturating_add(query.limit.unwrap_or(MAX_WORKSPACE_PAGE_ROWS));
+        for (row_index, record) in reader.records().enumerate() {
+            job.check()?;
+            let record = record.map_err(|error| Error::input(error.to_string()))?;
+            if record.len() != headers.len() {
+                return Err(Error::input("Cell limit or inconsistent row width"));
+            }
+            let mut values = Vec::with_capacity(headers.len());
+            for index in 0..headers.len() {
+                let value = convert_cell(
+                    &headers[index],
+                    kinds[index],
+                    &record[index],
+                    &mut categories[index],
+                    &mut category_ids[index],
+                )
+                .map_err(|error| {
+                    Error::input(format!(
+                        "Row {}, column {:?}: {}",
+                        row_index + 2,
+                        headers[index],
+                        error
+                    ))
+                })?;
+                if let Scalar::DateTime(datetime) = &value {
+                    let aware = datetime.offset_minutes.is_some();
+                    if datetime_awareness[index].is_some_and(|previous| previous != aware) {
+                        return Err(Error::input(format!(
+                            "Datetime column {:?} mixes timezone-aware and timezone-naive values",
+                            headers[index]
+                        )));
+                    }
+                    datetime_awareness[index] = Some(aware);
+                }
+                values.push(value);
+            }
+            let matches = filters.iter().try_fold(
+                true,
+                |matches, (index, comparison, expected)| -> Result<bool> {
+                    if !matches {
+                        return Ok(false);
+                    }
+                    let value = &values[*index];
+                    let value_is_null = matches!(value, Scalar::Null);
+                    let expected_is_null = matches!(expected, Scalar::Null);
+                    if value_is_null || expected_is_null {
+                        return Ok(matches!(comparison, TypedComparison::Eq)
+                            && value_is_null
+                            && expected_is_null);
+                    }
+                    let ordering = compare_scalar(&columns[*index], value, expected)?;
+                    Ok(match comparison {
+                        TypedComparison::Eq => ordering == std::cmp::Ordering::Equal,
+                        TypedComparison::Ne => ordering != std::cmp::Ordering::Equal,
+                        TypedComparison::Lt => ordering == std::cmp::Ordering::Less,
+                        TypedComparison::Lte => ordering != std::cmp::Ordering::Greater,
+                        TypedComparison::Gt => ordering == std::cmp::Ordering::Greater,
+                        TypedComparison::Gte => ordering != std::cmp::Ordering::Less,
+                    })
+                },
+            )?;
+            if !matches {
+                continue;
+            }
+            for (index, value) in values.iter().enumerate() {
+                missing[index] += usize::from(matches!(value, Scalar::Null));
+            }
+            if matched_rows >= query.offset && matched_rows < page_end {
+                page_rows.push(
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| match value {
+                            Scalar::Null => serde_json::Value::Null,
+                            Scalar::Boolean(value) => serde_json::json!(value),
+                            Scalar::Int64(value) => serde_json::json!(value),
+                            Scalar::UInt64(value) => serde_json::json!(value),
+                            Scalar::Float64(value) => serde_json::json!(value),
+                            Scalar::Date(date) => serde_json::json!(format!(
+                                "{:04}-{:02}-{:02}",
+                                date.year, date.month, date.day
+                            )),
+                            Scalar::Time(time) => serde_json::json!(format_time(*time)),
+                            Scalar::DateTime(datetime) => {
+                                serde_json::json!(format_datetime(*datetime))
+                            }
+                            Scalar::Categorical(category) => serde_json::json!(categories[index]
+                                .get(*category as usize)
+                                .map(String::as_str)
+                                .unwrap_or("")),
+                            Scalar::String(value) => serde_json::json!(value),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            matched_rows += 1;
+        }
+        let displayed_rows = page_rows.len();
+        let row_offset = query.offset.min(matched_rows);
+        let schema = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                serde_json::json!({
+                    "name": column.name,
+                    "type": column.kind,
+                    "nullable": missing[index] > 0,
+                    "missing": missing[index],
+                    "label": column.metadata.label,
+                    "unit": column.metadata.unit,
+                })
+            })
+            .collect::<Vec<_>>();
+        let report = serde_json::json!({
+            "workspace_version": 1,
+            "rows": page_rows,
+            "total_rows": matched_rows,
+            "source_rows": source_rows,
+            "row_offset": row_offset,
+            "displayed_rows": displayed_rows,
+            "page_size": query.limit.unwrap_or(MAX_WORKSPACE_PAGE_ROWS),
+            "truncated": row_offset.saturating_add(displayed_rows) < matched_rows,
+            "headers": headers,
+            "schema": schema,
+            "dataset_filtered": !query.filters.is_empty(),
+            "dataset_sort_column": serde_json::Value::Null,
+            "dataset_sort_descending": false,
+        });
+        if serde_json::to_vec(&report)
+            .map_err(|error| Error::input(error.to_string()))?
+            .len()
+            > 4 * 1024 * 1024
+        {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Native table preview exceeds the 4 MiB payload limit",
+            ));
+        }
+        Ok(report)
+    }
+
     /// Load supported inputs directly into typed columns without creating a
     /// row-oriented text `Table` where the format exposes native cell values.
     pub(crate) fn from_path(
@@ -3102,6 +3335,7 @@ impl TypedTable {
             "total_rows": self.rows,
             "row_offset": row_offset,
             "displayed_rows": displayed_rows,
+            "page_size": limit,
             "truncated": row_end < self.rows,
             "headers": self.columns.iter().map(|column| &column.name).collect::<Vec<_>>(),
             "schema": schema,
@@ -4211,6 +4445,88 @@ mod tests {
         assert_eq!(report["dataset_sort_column"], "score");
         assert_eq!(report["rows"][0][0], 5);
         assert_eq!(report["rows"][1][0], 3);
+    }
+
+    #[test]
+    fn bounded_delimited_query_matches_materialized_typed_results_and_keeps_one_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("typed-stream.csv");
+        std::fs::write(
+            &path,
+            "id,active,when,group,note\n1,true,2024-01-01,A,first\n2,false,2024-01-02,B,second\n3,true,2024-01-03,A,\n4,true,2024-01-04,B,fourth\n5,true,2024-01-05,A,last\n",
+        )
+        .unwrap();
+        let request = SchemaRequest {
+            overrides: [("group".into(), ColumnType::Categorical)]
+                .into_iter()
+                .collect(),
+            ..SchemaRequest::default()
+        };
+        let make_query = || WorkspaceQuery {
+            offset: 1,
+            limit: Some(1),
+            filters: vec![
+                WorkspaceFilter {
+                    column: "active".into(),
+                    comparison: TypedComparison::Eq,
+                    value: "yes".into(),
+                },
+                WorkspaceFilter {
+                    column: "id".into(),
+                    comparison: TypedComparison::Gte,
+                    value: "3".into(),
+                },
+            ],
+            ..WorkspaceQuery::default()
+        };
+        let streamed = TypedTable::workspace_delimited_query_report(
+            &path,
+            b',',
+            request.clone(),
+            make_query(),
+            &Job::new(),
+        )
+        .unwrap();
+        let mut materialized = TypedTable::from_path(&path, None, request, &Job::new()).unwrap();
+        let reference = materialized
+            .workspace_query_report(make_query(), &Job::new())
+            .unwrap();
+        assert_eq!(streamed, reference);
+        assert_eq!(streamed["source_rows"], 5);
+        assert_eq!(streamed["total_rows"], 3);
+        assert_eq!(streamed["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(streamed["rows"][0][0], 4);
+        assert_eq!(streamed["rows"][0][4], "fourth");
+        assert_eq!(streamed["schema"][4]["missing"], 1);
+
+        let empty = TypedTable::workspace_delimited_query_report(
+            &path,
+            b',',
+            SchemaRequest::default(),
+            WorkspaceQuery {
+                filters: vec![WorkspaceFilter {
+                    column: "id".into(),
+                    comparison: TypedComparison::Gt,
+                    value: "99".into(),
+                }],
+                ..WorkspaceQuery::default()
+            },
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(empty["total_rows"], 0);
+        assert_eq!(empty["rows"].as_array().unwrap().len(), 0);
+
+        let cancelled = Job::new();
+        cancelled.cancel();
+        assert!(TypedTable::workspace_delimited_query_report(
+            &path,
+            b',',
+            SchemaRequest::default(),
+            WorkspaceQuery::default(),
+            &cancelled,
+        )
+        .is_err());
     }
 
     #[test]
