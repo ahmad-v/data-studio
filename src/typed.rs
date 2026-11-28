@@ -2489,11 +2489,9 @@ impl TypedTable {
         let filter_logic = request.filter_logic;
         let mut requested_filters = request.filter.into_iter().collect::<Vec<_>>();
         requested_filters.extend(request.filters);
-        if (requested_filters.is_empty() && !grouped)
-            || requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS
-        {
+        if requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS {
             return Err(Error::input(format!(
-                "Choose between 1 and {MAX_WORKSPACE_QUERY_FILTERS} typed filters (or omit filters for a grouped aggregation)"
+                "Choose no more than {MAX_WORKSPACE_QUERY_FILTERS} typed filters"
             )));
         }
         let metadata = std::fs::metadata(input)
