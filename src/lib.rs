@@ -2588,8 +2588,16 @@ mod tests {
         let mut file = std::fs::File::create(&input).unwrap();
         let payload = "x".repeat(1_024);
         writeln!(file, "group,value,payload").unwrap();
-        let (mut a_count, mut a_missing, mut a_sum, mut b_count, mut b_missing, mut b_sum) =
-            (0_i64, 0_i64, 0_f64, 0_i64, 0_i64, 0_f64);
+        let (
+            mut a_count,
+            mut a_missing,
+            mut a_sum,
+            mut a_sum_squares,
+            mut b_count,
+            mut b_missing,
+            mut b_sum,
+            mut b_sum_squares,
+        ) = (0_i64, 0_i64, 0_f64, 0_f64, 0_i64, 0_i64, 0_f64, 0_f64);
         for row in 0..18_000 {
             let group = if row % 2 == 0 { "A" } else { "B" };
             let value = if row % 7 == 0 {
@@ -2601,11 +2609,15 @@ mod tests {
                 ("A", true) => a_missing += 1,
                 ("A", false) => {
                     a_count += 1;
-                    a_sum += value.parse::<f64>().unwrap();
+                    let value = value.parse::<f64>().unwrap();
+                    a_sum += value;
+                    a_sum_squares += value * value;
                 }
                 ("B", false) => {
                     b_count += 1;
-                    b_sum += value.parse::<f64>().unwrap();
+                    let value = value.parse::<f64>().unwrap();
+                    b_sum += value;
+                    b_sum_squares += value * value;
                 }
                 ("B", true) => b_missing += 1,
                 _ => unreachable!(),
@@ -2639,10 +2651,18 @@ mod tests {
         assert_eq!(result.rows[1][1], a_count.to_string());
         assert_eq!(result.rows[1][2], a_missing.to_string());
         assert!((result.rows[1][3].parse::<f64>().unwrap() - a_sum / a_count as f64).abs() < 1e-12);
+        let a_expected_sd = ((a_sum_squares - a_sum * a_sum / a_count as f64)
+            / (a_count - 1) as f64)
+            .sqrt();
+        assert!((result.rows[1][4].parse::<f64>().unwrap() - a_expected_sd).abs() < 1e-12);
         assert_eq!(result.rows[2][0], "B");
         assert_eq!(result.rows[2][1], b_count.to_string());
         assert_eq!(result.rows[2][2], b_missing.to_string());
         assert!((result.rows[2][3].parse::<f64>().unwrap() - b_sum / b_count as f64).abs() < 1e-12);
+        let b_expected_sd = ((b_sum_squares - b_sum * b_sum / b_count as f64)
+            / (b_count - 1) as f64)
+            .sqrt();
+        assert!((result.rows[2][4].parse::<f64>().unwrap() - b_expected_sd).abs() < 1e-12);
         assert_eq!(std::fs::metadata(input).unwrap().len(), input_len);
     }
 
