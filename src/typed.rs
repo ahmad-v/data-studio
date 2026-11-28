@@ -9426,7 +9426,7 @@ mod tests {
             .unwrap();
         file.write_all(b"\n").unwrap();
         drop(file);
-        let query = r#"{"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}],"schema":{"overrides":{"text":"string"}}}"#;
+        let query = r#"{"columns":[],"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}],"schema":{"overrides":{"text":"string"}}}"#;
         let error = TypedTable::stream_delimited_query_to_output(
             &input,
             b',',
@@ -9459,7 +9459,7 @@ mod tests {
             &batch_input,
             &parquet,
             b',',
-            r#"{"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}]}"#,
+            r#"{"columns":[],"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}]}"#,
             &Job::new(),
         )
         .unwrap_err();
@@ -9467,7 +9467,7 @@ mod tests {
         assert!(batch_error.message.contains("32 MiB generated-text budget"));
         assert!(!parquet.exists());
 
-        let malformed = r#"{"string_expressions":[{"name":"bad","expression":{"op":"column","name":"absent"}}],"schema":{"overrides":{"text":"string"}}}"#;
+        let malformed = r#"{"columns":[],"string_expressions":[{"name":"bad","expression":{"op":"column","name":"absent"}}],"schema":{"overrides":{"text":"string"}}}"#;
         let error = TypedTable::stream_delimited_query_to_output(
             &input,
             b',',
