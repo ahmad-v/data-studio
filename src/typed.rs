@@ -8605,7 +8605,8 @@ mod tests {
         let mut reader = csv::Reader::from_path(output).unwrap();
         let row = reader.records().next().unwrap().unwrap();
         // Independent reference for 1e16 + 1 - 1e16 in IEEE-754 arithmetic.
-        assert_eq!(row[0].parse::<f64>().unwrap(), 1.0);
+        assert_eq!(row.get(0), Some("k"));
+        assert_eq!(row[1].parse::<f64>().unwrap(), 1.0);
     }
 
     #[test]
