@@ -2911,7 +2911,7 @@ mod tests {
         std::fs::write(
             &project,
             r#"{
-                "schema_version": 2,
+                "schema_version": 1,
                 "steps": [
                     {"operation":"group-summary","group_column":"group","value_column":"value"}
                 ]
