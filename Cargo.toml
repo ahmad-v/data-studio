@@ -23,6 +23,7 @@ arrow-select = "=57.3.3"
 parquet = { version = "=57.3.3", default-features = false, features = ["arrow"] }
 bytes = "=1.12.2"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks", "limits"] }
+tempfile = "=3.19.1"
 
 
 [features]
@@ -30,4 +31,3 @@ default = ["gui"]
 gui = ["dep:localwright-ui"]
 
 [dev-dependencies]
-tempfile = "=3.19.1"

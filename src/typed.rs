@@ -1668,7 +1668,134 @@ struct StreamTypedQueryRequest {
     #[serde(default)]
     filters: Vec<StreamQueryFilter>,
     #[serde(default)]
+    expressions: Vec<StreamArithmeticExpression>,
+    #[serde(default)]
     schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamArithmeticExpression {
+    name: String,
+    op: String,
+    left: StreamArithmeticOperand,
+    right: StreamArithmeticOperand,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StreamArithmeticOperand {
+    Column(String),
+    Constant(f64),
+}
+
+enum ResolvedArithmeticOperand {
+    Column { index: usize, kind: ColumnType },
+    Constant(f64),
+}
+
+struct ResolvedArithmeticExpression {
+    name: String,
+    op: String,
+    left: ResolvedArithmeticOperand,
+    right: ResolvedArithmeticOperand,
+    source: String,
+}
+
+struct StreamArithmeticExpressionPlan {
+    name: String,
+    op: String,
+    left: ResolvedArithmeticOperand,
+    right: ResolvedArithmeticOperand,
+    source: String,
+}
+
+fn remap_arithmetic_operand(
+    operand: ResolvedArithmeticOperand,
+    source_columns: &[usize],
+) -> Result<ResolvedArithmeticOperand> {
+    Ok(match operand {
+        ResolvedArithmeticOperand::Column { index, kind } => ResolvedArithmeticOperand::Column {
+            index: source_columns
+                .iter()
+                .position(|source_index| *source_index == index)
+                .ok_or_else(|| {
+                    Error::input("Arithmetic input is unavailable in the projected record batch")
+                })?,
+            kind,
+        },
+        constant => constant,
+    })
+}
+
+fn numeric_expression_value(
+    batch: &arrow_array::RecordBatch,
+    row: usize,
+    operand: &ResolvedArithmeticOperand,
+) -> Result<Option<f64>> {
+    match operand {
+        ResolvedArithmeticOperand::Constant(value) => Ok(Some(*value)),
+        ResolvedArithmeticOperand::Column { index, kind } => {
+            let scalar = parquet_scalar_at(batch.column(*index), row)?;
+            match (kind, scalar) {
+                (_, Scalar::Null) => Ok(None),
+                (ColumnType::Int64, Scalar::Int64(value)) => {
+                    if value.unsigned_abs() > 9_007_199_254_740_992 {
+                        return Err(Error::input(
+                            "Integer arithmetic operands must be exactly representable as Float64",
+                        ));
+                    }
+                    Ok(Some(value as f64))
+                }
+                (ColumnType::UInt64, Scalar::UInt64(value)) => {
+                    if value > 9_007_199_254_740_992 {
+                        return Err(Error::input(
+                            "Integer arithmetic operands must be exactly representable as Float64",
+                        ));
+                    }
+                    Ok(Some(value as f64))
+                }
+                (ColumnType::Float64, Scalar::Float64(value)) if value.is_finite() => {
+                    Ok(Some(value))
+                }
+                (ColumnType::Float64, Scalar::Float64(_)) => {
+                    Err(Error::input("Non-finite arithmetic operands are rejected"))
+                }
+                _ => Err(Error::input(
+                    "Arithmetic expression column type changed while reading",
+                )),
+            }
+        }
+    }
+}
+
+impl ResolvedArithmeticExpression {
+    fn evaluate(&self, batch: &arrow_array::RecordBatch, row: usize) -> Result<Option<f64>> {
+        let Some(left) = numeric_expression_value(batch, row, &self.left)? else {
+            return Ok(None);
+        };
+        let Some(right) = numeric_expression_value(batch, row, &self.right)? else {
+            return Ok(None);
+        };
+        let value = match self.op.as_str() {
+            "add" => left + right,
+            "sub" => left - right,
+            "mul" => left * right,
+            "div" if right != 0.0 => left / right,
+            "div" => return Err(Error::input("Arithmetic expression division by zero")),
+            _ => {
+                return Err(Error::input(
+                    "Arithmetic expression operator must be add, sub, mul or div",
+                ))
+            }
+        };
+        if !value.is_finite() {
+            return Err(Error::input(
+                "Arithmetic expression produced a non-finite result",
+            ));
+        }
+        Ok(Some(value))
+    }
 }
 
 struct StreamPredicate {
@@ -1725,9 +1852,13 @@ impl TypedTable {
                 "Schema overrides apply to CSV/TSV sources only",
             ));
         }
-        if request.columns.is_empty() || request.columns.len() > MAX_COLS {
+        const MAX_STREAM_EXPRESSIONS: usize = 32;
+        if request.columns.len() + request.expressions.len() == 0
+            || request.columns.len() + request.expressions.len() > MAX_COLS
+            || request.expressions.len() > MAX_STREAM_EXPRESSIONS
+        {
             return Err(Error::input(format!(
-                "Select between 1 and {MAX_COLS} output columns"
+                "Select at least one output and no more than {MAX_COLS} columns, including at most {MAX_STREAM_EXPRESSIONS} expressions"
             )));
         }
         let mut requested_filters = request.filter.into_iter().collect::<Vec<_>>();
@@ -1772,18 +1903,82 @@ impl TypedTable {
         }
         let mut output_indices = Vec::with_capacity(request.columns.len());
         let mut output_names = std::collections::HashSet::new();
+        let mut output_column_names =
+            Vec::with_capacity(request.columns.len() + request.expressions.len());
         for name in &request.columns {
             let index = source_schema
                 .index_of(name)
                 .map_err(|_| Error::input(format!("Unknown output column: {name:?}")))?;
-            if !output_names.insert(index) {
+            if !output_names.insert(name.clone()) {
                 return Err(Error::input(format!(
                     "Output column {name:?} was selected more than once"
                 )));
             }
             output_indices.push(index);
+            output_column_names.push(name.clone());
         }
         let mut needed = output_indices.clone();
+        let mut expression_sources = Vec::with_capacity(request.expressions.len());
+        for expression in &request.expressions {
+            validate_column_name(&expression.name)?;
+            if source_schema.index_of(&expression.name).is_ok()
+                || !output_names.insert(expression.name.clone())
+            {
+                return Err(Error::input(format!(
+                    "Arithmetic output column {:?} conflicts with another column",
+                    expression.name
+                )));
+            }
+            if !matches!(expression.op.as_str(), "add" | "sub" | "mul" | "div") {
+                return Err(Error::input(
+                    "Arithmetic expression operator must be add, sub, mul or div",
+                ));
+            }
+            let resolve = |operand: &StreamArithmeticOperand,
+                           needed: &mut Vec<usize>|
+             -> Result<ResolvedArithmeticOperand> {
+                match operand {
+                    StreamArithmeticOperand::Column(name) => {
+                        let index = source_schema.index_of(name).map_err(|_| {
+                            Error::input(format!("Unknown arithmetic input column: {name:?}"))
+                        })?;
+                        let kind = match source_schema.field(index).data_type() {
+                            DataType::Int64 => ColumnType::Int64,
+                            DataType::UInt64 => ColumnType::UInt64,
+                            DataType::Float64 => ColumnType::Float64,
+                            _ => {
+                                return Err(Error::input(format!(
+                                "Arithmetic input column {name:?} must be Int64, UInt64 or Float64"
+                            )))
+                            }
+                        };
+                        if !needed.contains(&index) {
+                            needed.push(index);
+                        }
+                        Ok(ResolvedArithmeticOperand::Column { index, kind })
+                    }
+                    StreamArithmeticOperand::Constant(value) if value.is_finite() => {
+                        Ok(ResolvedArithmeticOperand::Constant(*value))
+                    }
+                    StreamArithmeticOperand::Constant(_) => {
+                        Err(Error::input("Arithmetic constants must be finite numbers"))
+                    }
+                }
+            };
+            let left = resolve(&expression.left, &mut needed)?;
+            let right = resolve(&expression.right, &mut needed)?;
+            expression_sources.push(StreamArithmeticExpressionPlan {
+                name: expression.name.clone(),
+                op: expression.op.clone(),
+                left,
+                right,
+                source: format!(
+                    "{}({:?},{:?})",
+                    expression.op, expression.left, expression.right
+                ),
+            });
+            output_column_names.push(expression.name.clone());
+        }
         let mut predicate_sources = Vec::with_capacity(requested_filters.len());
         for filter in requested_filters {
             let predicate_index = source_schema
@@ -1827,6 +2022,18 @@ impl TypedTable {
             predicate_sources.push((predicate_index, column, filter.comparison, expected));
         }
         needed.sort_unstable();
+        let expressions = expression_sources
+            .into_iter()
+            .map(|plan| {
+                Ok(ResolvedArithmeticExpression {
+                    name: plan.name,
+                    op: plan.op,
+                    left: remap_arithmetic_operand(plan.left, &needed)?,
+                    right: remap_arithmetic_operand(plan.right, &needed)?,
+                    source: plan.source,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let predicates = predicate_sources
             .into_iter()
             .map(
@@ -1874,10 +2081,18 @@ impl TypedTable {
                     })?;
             }
         }
-        let output_fields = output_indices
+        let mut output_fields = output_indices
             .iter()
             .map(|index| source_schema.field(*index).clone())
             .collect::<Vec<_>>();
+        for expression in &expressions {
+            let mut metadata = std::collections::HashMap::new();
+            metadata.insert("localwright.logical_type".into(), "float64".into());
+            metadata.insert("localwright.expression".into(), expression.source.clone());
+            output_fields.push(
+                Field::new(&expression.name, DataType::Float64, true).with_metadata(metadata),
+            );
+        }
         let output_schema = Arc::new(Schema::new_with_metadata(
             output_fields,
             source_schema.metadata().clone(),
@@ -1923,8 +2138,7 @@ impl TypedTable {
                 _ => unreachable!("output kind validated"),
             };
             if let StreamingQuerySink::Delimited(writer) = &mut writer {
-                let safe_headers = request
-                    .columns
+                let safe_headers = output_column_names
                     .iter()
                     .map(|name| safe_text(name))
                     .collect::<Vec<_>>();
@@ -1952,11 +2166,23 @@ impl TypedTable {
                 let mask = BooleanArray::from(keep);
                 let filtered = arrow_select::filter::filter_record_batch(&batch, &mask)
                     .map_err(|error| Error::input(error.to_string()))?;
-                let projected = filtered
-                    .project(&output_batch_indices)
-                    .map_err(|error| Error::input(error.to_string()))?
-                    .with_schema(output_schema.clone())
-                    .map_err(|error| Error::input(error.to_string()))?;
+                let mut output_arrays = output_batch_indices
+                    .iter()
+                    .map(|index| filtered.column(*index).clone())
+                    .collect::<Vec<_>>();
+                for expression in &expressions {
+                    let mut values = Vec::with_capacity(filtered.num_rows());
+                    for row in 0..filtered.num_rows() {
+                        if row % 1_024 == 0 {
+                            job.check()?;
+                        }
+                        values.push(expression.evaluate(&filtered, row)?);
+                    }
+                    output_arrays.push(Arc::new(Float64Array::from(values)) as ArrayRef);
+                }
+                let projected =
+                    arrow_array::RecordBatch::try_new(output_schema.clone(), output_arrays)
+                        .map_err(|error| Error::input(error.to_string()))?;
                 input_rows = input_rows.saturating_add(batch.num_rows() as u64);
                 output_rows = output_rows.saturating_add(projected.num_rows() as u64);
                 job.check()?;
@@ -1986,7 +2212,8 @@ impl TypedTable {
             "input_rows":input_rows,
             "output_rows":output_rows,
             "output_bytes":output_bytes,
-            "projected_columns":request.columns,
+            "projected_columns":output_column_names,
+            "expressions":expressions.iter().map(|expression| expression.source.clone()).collect::<Vec<_>>(),
             "predicate_columns":predicates.iter().map(|predicate| predicate.column.name.clone()).collect::<Vec<_>>(),
             "memory_bound":"one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
         }))
@@ -7615,6 +7842,107 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&output).unwrap(), before);
+    }
+
+    #[test]
+    fn streaming_typed_query_evaluates_nullable_arithmetic_expressions() {
+        use arrow_array::RecordBatchReader;
+        let directory = tempfile::tempdir().unwrap();
+        let csv_path = directory.path().join("expression-source.csv");
+        let parquet_path = directory.path().join("expression-source.parquet");
+        std::fs::write(&csv_path, "id,score\n1,2.5\n2,4.0\n,\n").unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &csv_path,
+            b',',
+            &parquet_path,
+            r#"{"overrides":{"id":"int64","score":"float64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+
+        let arithmetic_output = directory.path().join("arithmetic.parquet");
+        let arithmetic_report = TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &arithmetic_output,
+            b',',
+            r#"{"columns":["id"],"expressions":[{"name":"adjusted","op":"add","left":"score","right":1.25}],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(arithmetic_report["output_rows"], 2);
+        let mut reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&arithmetic_output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.field(1).data_type(), &DataType::Float64);
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get("localwright.logical_type")
+                .unwrap(),
+            "float64"
+        );
+        assert!(schema
+            .field(1)
+            .metadata()
+            .contains_key("localwright.expression"));
+        let batch = reader.next().unwrap().unwrap();
+        let adjusted = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(adjusted.value(0), 3.75);
+        assert_eq!(adjusted.value(1), 5.25);
+
+        let null_output = directory.path().join("null-expression.parquet");
+        let null_report = TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &null_output,
+            b',',
+            r#"{"columns":[],"expressions":[{"name":"null_plus","op":"add","left":"score","right":1.0}],"filter":{"column":"id","comparison":"eq","value":""}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(null_report["output_rows"], 1);
+        let mut reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&null_output).unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(values.is_null(0));
+
+        let division_output = directory.path().join("division-by-zero.parquet");
+        assert!(TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &division_output,
+            b',',
+            r#"{"columns":["id"],"expressions":[{"name":"invalid","op":"div","left":"score","right":0.0}],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(!division_output.exists());
+
+        let overflow_output = directory.path().join("non-finite-expression.parquet");
+        assert!(TypedTable::stream_typed_query_to_output(
+            &parquet_path,
+            &overflow_output,
+            b',',
+            r#"{"columns":["id"],"expressions":[{"name":"overflow","op":"mul","left":1.7976931348623157e308,"right":2.0}],"filter":{"column":"id","comparison":"gt","value":"0"}}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(!overflow_output.exists());
     }
 
     #[test]

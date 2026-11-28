@@ -47,7 +47,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "stream-typed-query",
         label: "Stream typed query",
-        hint: r#"JSON: {"columns":["site","score"],"filter":{"column":"score","comparison":"gte","value":"10"},"schema":{"overrides":{"score":"float64"}}}. CSV/TSV input is typed and staged to temporary Parquet; Parquet inputs are read directly. Query output may be CSV, TSV or Parquet. Use `filter` for one predicate or `filters` for up to eight AND-combined typed predicates on Int64, UInt64, Float64, Boolean or UTF-8 columns. Limits: 256 MiB delimited source, 8 MiB/record, 2 million rows, 2 GiB Parquet source, 512 MiB projected decoded bytes/output and 8,192 row groups. Existing outputs are never overwritten."#,
+        hint: r#"JSON: {"columns":["site"],"expressions":[{"name":"adjusted","op":"add","left":"score","right":1.5}],"filter":{"column":"score","comparison":"gte","value":"10"},"schema":{"overrides":{"score":"float64"}}}. CSV/TSV input is typed and staged to temporary Parquet; Parquet inputs are read directly. Query output may be CSV, TSV or Parquet. `filter` or up to eight AND-combined `filters` support Int64, UInt64, Float64, Boolean or UTF-8. Up to 32 arithmetic expressions support add/sub/mul/div over Int64/UInt64/Float64 columns and finite numeric constants; results are nullable Float64, integer precision loss, zero division and non-finite values are errors. Limits: 256 MiB delimited source, 8 MiB/record, 2 million rows, 2 GiB Parquet source, 512 MiB projected decoded bytes/output and 8,192 row groups. Existing outputs are never overwritten."#,
     },
     Operation {
         id: "filter",
@@ -2244,7 +2244,7 @@ fn try_typed_basic_operation(
         return Ok(Some(Outcome {
             preview: serde_json::to_string_pretty(&report)?,
             written: Some(output.to_path_buf()),
-            warnings: vec!["Delimited sources are converted through a temporary typed Parquet stage, so processing uses bounded memory and additional temporary disk space. Up to eight typed AND predicates are supported; arbitrary expressions, sorting, joins and unrestricted size are not. CSV/TSV cannot distinguish nulls from empty strings in exported cells.".into()],
+            warnings: vec!["Delimited sources are converted through a temporary typed Parquet stage, so processing uses bounded memory and additional temporary disk space. The query supports up to eight typed AND predicates and bounded add/sub/mul/div Float64 expressions; joins, global sorting and unrestricted size are not included. CSV/TSV cannot distinguish nulls from empty strings in exported cells.".into()],
             ..Outcome::default()
         }));
     }

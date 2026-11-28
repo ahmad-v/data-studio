@@ -96,10 +96,10 @@
     },
     {
       "operation": "stream-typed-query",
-      "description": "CSV/TSV typed input is streamed into a temporary typed Parquet stage, or Parquet is read directly. Up to eight AND-combined typed predicates and selected columns stream to a new Parquet, CSV or TSV output. Delimited source limit 256 MiB, 8 MiB per record and 2 million rows; Parquet source limit 2 GiB, 512 MiB projected decoded bytes and 8,192 row groups; intermediate and final output each limited to 512 MiB.",
+      "description": "CSV/TSV typed input is streamed into a temporary typed Parquet stage, or Parquet is read directly. Up to eight AND-combined typed predicates and up to 32 add/sub/mul/div expressions over Int64/UInt64/Float64 source columns and finite constants stream to Parquet, CSV or TSV output. Expressions are nullable Float64; exact integer-to-Float64 conversion is required, and zero division/non-finite values fail. Delimited source limit 256 MiB, 8 MiB per record and 2 million rows; Parquet source limit 2 GiB, 512 MiB projected decoded bytes and 8,192 row groups; intermediate and final output each limited to 512 MiB.",
       "status": "implemented-unverified",
       "targets": ["x86_64-unknown-linux-gnu"],
-      "fixture_status": "Focused headless streaming suite passed 14/14, including the >16 MiB TSV-to-CSV end-to-end fixture, schema overrides, two AND-combined predicates, source-preservation checks, typed output and formula guarding. A separate Linux peak-RSS benchmark is present but has not yet been run; hosted verification pending."
+      "fixture_status": "The previous head's focused headless streaming suite passed 14/14. New arithmetic fixtures cover Float64 output schema metadata, constants, null propagation, division-by-zero and non-finite rejection; they have not yet been executed. The Linux peak-RSS benchmark and hosted verification are pending."
     },
     {
       "operation": "stream-numeric-summary",
