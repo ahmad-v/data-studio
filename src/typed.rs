@@ -7869,13 +7869,12 @@ mod tests {
         .unwrap();
         assert_eq!(any_report["filter_logic"], "any");
         assert_eq!(any_report["output_rows"], 2);
-        let mut any_reader = ParquetRecordBatchReaderBuilder::try_new(
-            File::open(&any_output).unwrap(),
-        )
-            .unwrap()
-            .with_batch_size(8)
-            .build()
-            .unwrap();
+        let mut any_reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&any_output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
         let any_batch = any_reader.next().unwrap().unwrap();
         let any_ids = any_batch
             .column(0)
