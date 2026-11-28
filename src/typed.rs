@@ -1756,7 +1756,9 @@ impl StreamAggregateAccumulator {
                     "Grouped numeric inputs must be exactly representable as Float64",
                 ))
             }
-            Scalar::Float64(_) => return Err(Error::input("Non-finite aggregate input is rejected")),
+            Scalar::Float64(_) => {
+                return Err(Error::input("Non-finite aggregate input is rejected"))
+            }
             _ => return Err(Error::input("Sum and mean require numeric input columns")),
         };
         match self {
@@ -1843,7 +1845,9 @@ fn stream_scalar_array(values: Vec<Scalar>, data_type: &DataType) -> Result<Arra
                 .map(|value| match value {
                     Scalar::Boolean(value) => Ok(Some(value)),
                     Scalar::Null => Ok(None),
-                    _ => Err(Error::input("Grouped Boolean key type changed unexpectedly")),
+                    _ => Err(Error::input(
+                        "Grouped Boolean key type changed unexpectedly",
+                    )),
                 })
                 .collect::<Result<Vec<_>>>()?,
         )) as ArrayRef,
@@ -1873,7 +1877,9 @@ fn stream_scalar_array(values: Vec<Scalar>, data_type: &DataType) -> Result<Arra
                 .map(|value| match value {
                     Scalar::Float64(value) => Ok(Some(value)),
                     Scalar::Null => Ok(None),
-                    _ => Err(Error::input("Grouped Float64 key type changed unexpectedly")),
+                    _ => Err(Error::input(
+                        "Grouped Float64 key type changed unexpectedly",
+                    )),
                 })
                 .collect::<Result<Vec<_>>>()?,
         )) as ArrayRef,
@@ -2149,7 +2155,10 @@ impl TypedTable {
         let mut output_indices = Vec::with_capacity(request.columns.len());
         let mut output_names = std::collections::HashSet::new();
         let mut output_column_names = Vec::with_capacity(
-            request.columns.len() + request.expressions.len() + request.group_by.len() + request.aggregations.len(),
+            request.columns.len()
+                + request.expressions.len()
+                + request.group_by.len()
+                + request.aggregations.len(),
         );
         let mut group_source_indices = Vec::with_capacity(request.group_by.len());
         for name in &request.group_by {
@@ -2307,9 +2316,12 @@ impl TypedTable {
                     aggregation.name
                 )));
             }
-            let source_index = source_schema
-                .index_of(&aggregation.column)
-                .map_err(|_| Error::input(format!("Unknown aggregation column: {:?}", aggregation.column)))?;
+            let source_index = source_schema.index_of(&aggregation.column).map_err(|_| {
+                Error::input(format!(
+                    "Unknown aggregation column: {:?}",
+                    aggregation.column
+                ))
+            })?;
             let source_type = source_schema.field(source_index).data_type();
             let function = match aggregation.function.as_str() {
                 "count"
@@ -2330,8 +2342,13 @@ impl TypedTable {
                     ))
                 }
                 "sum" | "mean" => {
-                    if !matches!(source_type, DataType::Int64 | DataType::UInt64 | DataType::Float64) {
-                        return Err(Error::input("Sum and mean require Int64, UInt64 or Float64 columns"));
+                    if !matches!(
+                        source_type,
+                        DataType::Int64 | DataType::UInt64 | DataType::Float64
+                    ) {
+                        return Err(Error::input(
+                            "Sum and mean require Int64, UInt64 or Float64 columns",
+                        ));
                     }
                     if aggregation.function == "sum" {
                         StreamAggregateFunction::Sum
@@ -2339,7 +2356,11 @@ impl TypedTable {
                         StreamAggregateFunction::Mean
                     }
                 }
-                _ => return Err(Error::input("Aggregation function must be count, sum or mean")),
+                _ => {
+                    return Err(Error::input(
+                        "Aggregation function must be count, sum or mean",
+                    ))
+                }
             };
             if !needed.contains(&source_index) {
                 needed.push(source_index);
@@ -2464,8 +2485,14 @@ impl TypedTable {
                     DataType::Float64
                 };
                 let mut metadata = std::collections::HashMap::new();
-                metadata.insert("localwright.aggregation".into(), aggregation.function.clone());
-                metadata.insert("localwright.source_column".into(), aggregation.column.clone());
+                metadata.insert(
+                    "localwright.aggregation".into(),
+                    aggregation.function.clone(),
+                );
+                metadata.insert(
+                    "localwright.source_column".into(),
+                    aggregation.column.clone(),
+                );
                 output_fields.push(
                     Field::new(
                         &aggregation.name,
@@ -2593,8 +2620,8 @@ impl TypedTable {
                     if row % 1_024 == 0 {
                         job.check()?;
                     }
-                    let mut matches = predicates.is_empty()
-                        || matches!(filter_logic, StreamFilterLogic::All);
+                    let mut matches =
+                        predicates.is_empty() || matches!(filter_logic, StreamFilterLogic::All);
                     for predicate in &predicates {
                         let predicate_matches = predicate.matches(&batch, row)?;
                         match filter_logic {
@@ -2734,8 +2761,9 @@ impl TypedTable {
                         stream_scalar_array(values, output_schema.field(index).data_type())
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let aggregate_batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
-                    .map_err(|error| Error::input(error.to_string()))?;
+                let aggregate_batch =
+                    arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+                        .map_err(|error| Error::input(error.to_string()))?;
                 job.check()?;
                 writer.write_batch(&aggregate_batch)?;
             }
@@ -8434,11 +8462,7 @@ mod tests {
         let source_csv = directory.path().join("groups.csv");
         let source_parquet = directory.path().join("groups.parquet");
         let output = directory.path().join("groups-result.parquet");
-        std::fs::write(
-            &source_csv,
-            "group,score\nA,1\nA,3\nB,\nB,5\n,7\n",
-        )
-        .unwrap();
+        std::fs::write(&source_csv, "group,score\nA,1\nA,3\nB,\nB,5\n,7\n").unwrap();
         TypedTable::stream_import_delimited_to_parquet(
             &source_csv,
             b',',
@@ -8461,12 +8485,11 @@ mod tests {
         assert_eq!(report["aggregations"], 3);
         assert_eq!(std::fs::read(&source_parquet).unwrap(), source_before);
 
-        let mut reader =
-            ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
-                .unwrap()
-                .with_batch_size(8)
-                .build()
-                .unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+            .unwrap()
+            .with_batch_size(8)
+            .build()
+            .unwrap();
         let schema = reader.schema();
         assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
         assert_eq!(
@@ -8489,10 +8512,26 @@ mod tests {
             Some("sum")
         );
         let batch = reader.next().unwrap().unwrap();
-        let groups = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
-        let counts = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-        let sums = batch.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
-        let means = batch.column(3).as_any().downcast_ref::<Float64Array>().unwrap();
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sums = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let means = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         let mut actual = std::collections::HashMap::new();
         for row in 0..batch.num_rows() {
             let key = if groups.is_null(row) {
@@ -8509,8 +8548,14 @@ mod tests {
                 ),
             );
         }
-        assert_eq!(actual.get(&Some("A".into())), Some(&(2, Some(4.0), Some(2.0))));
-        assert_eq!(actual.get(&Some("B".into())), Some(&(1, Some(5.0), Some(5.0))));
+        assert_eq!(
+            actual.get(&Some("A".into())),
+            Some(&(2, Some(4.0), Some(2.0)))
+        );
+        assert_eq!(
+            actual.get(&Some("B".into())),
+            Some(&(1, Some(5.0), Some(5.0)))
+        );
         assert_eq!(actual.get(&None), Some(&(1, Some(7.0), Some(7.0))));
         assert!(reader.next().is_none());
 
@@ -8536,7 +8581,11 @@ mod tests {
         let source_csv = directory.path().join("cancellation.csv");
         let source_parquet = directory.path().join("cancellation.parquet");
         let output = directory.path().join("cancellation-result.csv");
-        std::fs::write(&source_csv, "group,score\nk,10000000000000000\nk,1\nk,-10000000000000000\n").unwrap();
+        std::fs::write(
+            &source_csv,
+            "group,score\nk,10000000000000000\nk,1\nk,-10000000000000000\n",
+        )
+        .unwrap();
         TypedTable::stream_import_delimited_to_parquet(
             &source_csv,
             b',',
@@ -8597,7 +8646,9 @@ mod tests {
             let mut writer = csv::Writer::from_path(&source_csv).unwrap();
             writer.write_record(["group", "value"]).unwrap();
             for value in 0..=MAX_STREAM_GROUPS {
-                writer.write_record([value.to_string(), "1".to_owned()]).unwrap();
+                writer
+                    .write_record([value.to_string(), "1".to_owned()])
+                    .unwrap();
             }
             writer.flush().unwrap();
         }
