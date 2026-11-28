@@ -31,6 +31,8 @@ const MAX_WORKSPACE_CATEGORY_VALUES: usize = 100_000;
 const MAX_GROUP_SUMMARY_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_EXPORT_ROWS: u64 = 2_000_000;
 const MAX_STREAM_EXPORT_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_STREAM_TYPED_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_TYPED_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1424,7 +1426,384 @@ pub(crate) struct TypedTable {
     rows: usize,
 }
 
+fn write_typed_parquet_batch(
+    writer: &mut ArrowWriter<OutputLimitWriter<'_>>,
+    records: &[csv::StringRecord],
+    headers: &[String],
+    kinds: &[ColumnType],
+    metadata: &BTreeMap<String, ColumnMetadata>,
+    schema: &Arc<Schema>,
+    job: &Job,
+) -> Result<()> {
+    let mut arrays = Vec::with_capacity(headers.len());
+    for (index, name) in headers.iter().enumerate() {
+        job.check()?;
+        let mut values = Vec::with_capacity(records.len());
+        let mut categories = Vec::new();
+        let mut category_ids = HashMap::new();
+        for record in records {
+            job.check()?;
+            let value = convert_cell(
+                name,
+                kinds[index],
+                &record[index],
+                &mut categories,
+                &mut category_ids,
+            )
+            .map_err(|error| {
+                Error::input(format!("Row in typed import, column {name:?}: {error}"))
+            })?;
+            values.push(value);
+        }
+        let column = Column {
+            name: name.clone(),
+            kind: kinds[index],
+            raw_text: vec![None; values.len()],
+            values,
+            categories,
+            metadata: metadata.get(name).cloned().unwrap_or_default(),
+        };
+        let (_, array, _) = arrow_column(&column)?;
+        arrays.push(array);
+    }
+    let batch = arrow_array::RecordBatch::try_new(schema.clone(), arrays)
+        .map_err(|error| Error::input(error.to_string()))?;
+    job.check()?;
+    writer.write(&batch).map_err(|error| {
+        if writer.inner().exceeded {
+            Error::new(
+                ErrorKind::Limit,
+                "Typed Parquet output exceeds the 512 MiB limit",
+            )
+        } else {
+            Error::input(error.to_string())
+        }
+    })
+}
+
 impl TypedTable {
+    /// Infer a complete delimited schema, then convert rows to typed Arrow batches
+    /// and write Parquet without retaining the full table. The two passes compare
+    /// a bounded row fingerprint as well as file metadata before accepting output.
+    pub(crate) fn stream_import_delimited_to_parquet(
+        input: &Path,
+        delimiter: u8,
+        output: &Path,
+        schema_json: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        let request = SchemaRequest::from_json(schema_json)?;
+        let mut source = File::open(input)
+            .map_err(|error| Error::input(format!("Could not open table source: {error}")))?;
+        let initial = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if !initial.is_file() {
+            return Err(Error::input("Table source must be a regular file"));
+        }
+        if initial.len() > MAX_WORKSPACE_STREAM_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Streaming typed import is limited to 256 MiB of CSV/TSV input",
+            ));
+        }
+        let initial_len = initial.len();
+        let initial_modified = initial.modified().ok();
+        job.check()?;
+
+        let (headers, kinds, metadata, datetime_awareness, source_rows, fingerprint) = {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_WORKSPACE_STREAM_BYTES));
+            let headers = reader
+                .headers()
+                .map_err(|error| Error::input(error.to_string()))?
+                .iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            validate_schema_request(&headers, &request)?;
+            if headers
+                .iter()
+                .try_fold(0usize, |total, header| total.checked_add(header.len()))
+                .is_none_or(|bytes| bytes > 64 * 1024)
+            {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "CSV/TSV import headers are limited to 64 KiB",
+                ));
+            }
+            let mut inference = vec![TypeInference::default(); headers.len()];
+            // 0 = unseen, 1 = naive, 2 = offset-aware, 3 = mixed.
+            let mut datetime_awareness = vec![0u8; headers.len()];
+            let mut rows = 0u64;
+            let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+            for record in reader.records() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                if record
+                    .iter()
+                    .try_fold(0usize, |total, cell| total.checked_add(cell.len()))
+                    .is_none_or(|bytes| bytes > MAX_WORKSPACE_RECORD_BYTES)
+                {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV import records are limited to 8 MiB",
+                    ));
+                }
+                rows = rows
+                    .checked_add(1)
+                    .filter(|rows| *rows <= MAX_STREAM_EXPORT_ROWS)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Streaming typed import is limited to 2 million rows",
+                        )
+                    })?;
+                for index in 0..headers.len() {
+                    let cell = &record[index];
+                    inference[index].observe(cell);
+                    if let Some(datetime) = parse_datetime(cell) {
+                        let awareness = if datetime.offset_minutes.is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        datetime_awareness[index] = match datetime_awareness[index] {
+                            0 => awareness,
+                            previous if previous == awareness || previous == 3 => previous,
+                            _ => 3,
+                        }
+                    }
+                    cell.hash(&mut fingerprint);
+                }
+                if rows.is_multiple_of(1_024) {
+                    job.progress(rows, 0);
+                }
+            }
+            let kinds = headers
+                .iter()
+                .zip(inference)
+                .map(|(name, state)| {
+                    request
+                        .overrides
+                        .get(name)
+                        .copied()
+                        .unwrap_or_else(|| state.finish())
+                })
+                .collect::<Vec<_>>();
+            for (index, kind) in kinds.iter().enumerate() {
+                if *kind == ColumnType::DateTime && datetime_awareness[index] == 3 {
+                    return Err(Error::input(format!(
+                        "Datetime column {:?} mixes timezone-aware and timezone-naive values",
+                        headers[index]
+                    )));
+                }
+            }
+            (
+                headers,
+                kinds,
+                request.metadata,
+                datetime_awareness,
+                rows,
+                fingerprint.finish(),
+            )
+        };
+        let mut fields = Vec::with_capacity(headers.len());
+        for (index, name) in headers.iter().enumerate() {
+            job.check()?;
+            let mut template = Column {
+                name: name.clone(),
+                kind: kinds[index],
+                values: Vec::new(),
+                raw_text: Vec::new(),
+                categories: Vec::new(),
+                metadata: metadata.get(name).cloned().unwrap_or_default(),
+            };
+            if kinds[index] == ColumnType::DateTime && datetime_awareness[index] == 2 {
+                template.values.push(Scalar::DateTime(DateTime {
+                    date: Date {
+                        year: 1970,
+                        month: 1,
+                        day: 1,
+                    },
+                    time: Time {
+                        seconds: 0,
+                        nanoseconds: 0,
+                    },
+                    offset_minutes: Some(0),
+                }));
+            }
+            let (data_type, _, mut field_metadata) = arrow_column(&template)?;
+            field_metadata.insert(
+                "localwright.logical_type".into(),
+                format!("{:?}", kinds[index]).to_ascii_lowercase(),
+            );
+            if let Some(label) = &template.metadata.label {
+                field_metadata.insert("localwright.label".into(), label.clone());
+            }
+            if let Some(unit) = &template.metadata.unit {
+                field_metadata.insert("localwright.unit".into(), unit.clone());
+            }
+            fields.push(Field::new(name, data_type, true).with_metadata(field_metadata));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| Error::input(format!("Could not rewind table source: {error}")))?;
+        let after_inference = source
+            .metadata()
+            .map_err(|error| Error::input(format!("Could not inspect table source: {error}")))?;
+        if after_inference.len() != initial_len
+            || initial_modified
+                .is_some_and(|modified| after_inference.modified().ok() != Some(modified))
+        {
+            return Err(Error::input(
+                "Table source changed during typed schema inference; retry the import",
+            ));
+        }
+
+        let mut scanned_rows = 0u64;
+        let mut second_fingerprint = std::collections::hash_map::DefaultHasher::new();
+        let mut batch = Vec::<csv::StringRecord>::new();
+        let mut batch_bytes = 0usize;
+        let mut output_bytes = 0u64;
+        write_new(output, |file| {
+            let mut writer = ArrowWriter::try_new(
+                OutputLimitWriter {
+                    file,
+                    bytes_written: 0,
+                    max_bytes: MAX_STREAM_TYPED_OUTPUT_BYTES,
+                    exceeded: false,
+                },
+                schema.clone(),
+                None,
+            )
+            .map_err(|error| Error::input(error.to_string()))?;
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(BoundedReader::new(&mut source, MAX_WORKSPACE_STREAM_BYTES));
+            let second_headers = reader
+                .headers()
+                .map_err(|error| Error::input(error.to_string()))?
+                .iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if second_headers != headers {
+                return Err(Error::input(
+                    "Table headers changed between typed import passes; retry the operation",
+                ));
+            }
+            for record in reader.records() {
+                job.check()?;
+                let record = record.map_err(|error| Error::input(error.to_string()))?;
+                if record.len() != headers.len() {
+                    return Err(Error::input("Cell limit or inconsistent row width"));
+                }
+                let record_bytes = record.iter().map(str::len).sum::<usize>();
+                if record_bytes > MAX_WORKSPACE_RECORD_BYTES {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "CSV/TSV import records are limited to 8 MiB",
+                    ));
+                }
+                if !batch.is_empty()
+                    && (batch.len() >= 8_192
+                        || batch_bytes.saturating_add(record_bytes) > MAX_STREAM_TYPED_BATCH_BYTES)
+                {
+                    write_typed_parquet_batch(
+                        &mut writer,
+                        &batch,
+                        &headers,
+                        &kinds,
+                        &metadata,
+                        &schema,
+                        job,
+                    )?;
+                    batch.clear();
+                    batch_bytes = 0;
+                    job.progress(scanned_rows, source_rows);
+                }
+                scanned_rows = scanned_rows
+                    .checked_add(1)
+                    .filter(|rows| *rows <= MAX_STREAM_EXPORT_ROWS)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Streaming typed import is limited to 2 million rows",
+                        )
+                    })?;
+                for cell in record.iter() {
+                    cell.hash(&mut second_fingerprint);
+                }
+                batch_bytes = batch_bytes.saturating_add(record_bytes);
+                batch.push(record);
+            }
+            if !batch.is_empty() {
+                write_typed_parquet_batch(
+                    &mut writer,
+                    &batch,
+                    &headers,
+                    &kinds,
+                    &metadata,
+                    &schema,
+                    job,
+                )?;
+            }
+            if scanned_rows != source_rows || second_fingerprint.finish() != fingerprint {
+                return Err(Error::input(
+                    "Table contents changed between typed import passes; retry the operation",
+                ));
+            }
+            let final_metadata = source.metadata().map_err(|error| {
+                Error::input(format!("Could not inspect table source: {error}"))
+            })?;
+            let path_metadata = std::fs::metadata(input)
+                .map_err(|error| Error::input(format!("Could not recheck table path: {error}")))?;
+            if final_metadata.len() != initial_len
+                || path_metadata.len() != initial_len
+                || initial_modified.is_some_and(|modified| {
+                    final_metadata.modified().ok() != Some(modified)
+                        || path_metadata.modified().ok() != Some(modified)
+                })
+            {
+                return Err(Error::input(
+                    "Table source changed during typed import; retry the operation",
+                ));
+            }
+            job.check()?;
+            if let Err(error) = writer.finish() {
+                if writer.inner().exceeded {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "Typed Parquet output exceeds the 512 MiB limit",
+                    ));
+                }
+                return Err(Error::input(error.to_string()));
+            }
+            if writer.inner().exceeded {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "Typed Parquet output exceeds the 512 MiB limit",
+                ));
+            }
+            output_bytes = writer.inner().bytes_written;
+            Ok(())
+        })?;
+        job.progress(source_rows, source_rows);
+        Ok(serde_json::json!({
+            "operation": "stream-import-parquet",
+            "rows": scanned_rows,
+            "columns": headers.len(),
+            "output_bytes": output_bytes,
+            "batch_row_limit": 8_192,
+            "batch_text_bytes": MAX_STREAM_TYPED_BATCH_BYTES,
+            "schema": headers.into_iter().zip(kinds).map(|(name, kind)| (name, format!("{:?}", kind).to_ascii_lowercase())).collect::<BTreeMap<_, _>>(),
+        }))
+    }
+
     /// Summarize one numeric CSV/TSV column in two bounded passes. The first
     /// pass infers its type; the second computes Welford statistics without
     /// retaining rows.
@@ -6481,5 +6860,127 @@ mod tests {
             .unwrap_err();
         assert!(error.message.contains("exact float64 expression range"));
         assert_eq!(typed.columns.len(), 1);
+    }
+    #[test]
+    fn streaming_typed_import_handles_large_delimited_source_and_parquet_roundtrip() {
+        use arrow_array::RecordBatchReader;
+
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("large.csv");
+        let output = directory.path().join("typed.parquet");
+        {
+            let mut source = File::create(&input).unwrap();
+            writeln!(source, "id,active,group,day,payload").unwrap();
+            let payload = "x".repeat(700);
+            for row in 0..30_000u64 {
+                let group = if row % 37 == 0 {
+                    ""
+                } else if row % 2 == 0 {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                writeln!(
+                    source,
+                    "{row},{},{group},2026-01-02,{payload}",
+                    row % 2 == 0
+                )
+                .unwrap();
+            }
+            source.sync_all().unwrap();
+        }
+        assert!(std::fs::metadata(&input).unwrap().len() > MAX_BYTES);
+        let source_before = std::fs::read(&input).unwrap();
+        let report = TypedTable::stream_import_delimited_to_parquet(
+            &input,
+            b',',
+            &output,
+            r#"{"overrides":{"group":"categorical"},"metadata":{"id":{"label":"Record ID","unit":"count"}}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["rows"], 30_000);
+        assert_eq!(report["columns"], 5);
+        assert_eq!(std::fs::read(&input).unwrap(), source_before);
+
+        let file = File::open(&output).unwrap();
+        let mut reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .unwrap()
+                .with_batch_size(2_000)
+                .build()
+                .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).data_type(), &DataType::Boolean);
+        assert!(matches!(
+            schema.field(2).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        assert_eq!(schema.field(3).data_type(), &DataType::Date32);
+        assert_eq!(
+            schema.field(0).metadata().get("localwright.label").unwrap(),
+            "Record ID"
+        );
+        assert_eq!(
+            schema.field(0).metadata().get("localwright.unit").unwrap(),
+            "count"
+        );
+        let mut row_count = 0usize;
+        let mut null_category_count = 0usize;
+        let mut first_category = None;
+        for batch in reader.by_ref() {
+            let batch = batch.unwrap();
+            row_count += batch.num_rows();
+            let dictionary = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .unwrap();
+            null_category_count += dictionary.null_count();
+            if first_category.is_none() {
+                let values = dictionary
+                    .values()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                first_category = Some(values.value(0).to_owned());
+            }
+        }
+        assert_eq!(row_count, 30_000);
+        assert!(null_category_count > 0);
+        assert_eq!(first_category.as_deref(), Some("beta"));
+
+        let output_before = std::fs::read(&output).unwrap();
+        assert!(TypedTable::stream_import_delimited_to_parquet(
+            &input,
+            b',',
+            &output,
+            "",
+            &Job::new(),
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), output_before);
+    }
+
+    #[test]
+    fn streaming_typed_import_rejects_mixed_datetime_semantics_and_cancels() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("mixed-time.csv");
+        std::fs::write(&input, "time\n2026-01-02T03:04:05Z\n2026-01-02T03:04:05\n").unwrap();
+        let output = directory.path().join("mixed.parquet");
+        let error =
+            TypedTable::stream_import_delimited_to_parquet(&input, b',', &output, "", &Job::new())
+                .unwrap_err();
+        assert!(error.message.contains("mixes timezone-aware"));
+        assert!(!output.exists());
+
+        let cancelled = Job::new();
+        cancelled.cancel();
+        let error =
+            TypedTable::stream_import_delimited_to_parquet(&input, b',', &output, "", &cancelled)
+                .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert!(!output.exists());
     }
 }

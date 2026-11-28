@@ -40,6 +40,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"Required JSON schema options: {"overrides":{"score":"float64"},"metadata":{"score":{"label":"Score","unit":"points"}}}. Infers or validates primitive types, nulls and categoricals, then writes a new typed .parquet file."#,
     },
     Operation {
+        id: "stream-import-parquet",
+        label: "Stream typed CSV/TSV to Parquet",
+        hint: r#"Stream a CSV or TSV source through typed Arrow record batches into a new Parquet file. Optional schema JSON supports type overrides and labels/units. Two passes infer/validate types then write bounded batches. Limits: 256 MiB input, 8 MiB per record, 2 million rows, 8 MiB text per batch and 512 MiB output. Preserves nulls and Arrow types, refuses existing outputs, supports cancellation and verifies the input did not change between passes. XLSX/Parquet input, global sorting and arbitrary expressions are not part of this streaming route."#,
+    },
+    Operation {
         id: "filter",
         label: "Filter",
         hint: "Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields.",
@@ -2183,6 +2188,39 @@ fn try_typed_basic_operation(
     output: &Path,
     job: &Job,
 ) -> Result<Option<Outcome>> {
+    if operation == "stream-import-parquet" {
+        if output.as_os_str().is_empty()
+            || !output
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"))
+        {
+            return Err(Error::input("Choose a new .parquet output file"));
+        }
+        let delimiter = match input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("csv") => b',',
+            Some("tsv") => b'\t',
+            _ => {
+                return Err(Error::input(
+                    "Streaming typed import requires CSV or TSV input",
+                ))
+            }
+        };
+        let report = typed::TypedTable::stream_import_delimited_to_parquet(
+            input, delimiter, output, parameter, job,
+        )?;
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            written: Some(output.to_path_buf()),
+            warnings: vec!["CSV/TSV are read twice into bounded typed Arrow batches and written to a new Parquet file. This route preserves the source and refuses overwrite, but is limited to 256 MiB input, 2 million rows, 8 MiB text per batch and 512 MiB output. Other transformations are not thereby out-of-core.".into()],
+            ..Outcome::default()
+        }));
+    }
     if operation == "stream-numeric-summary" {
         if !output.as_os_str().is_empty() {
             return Err(Error::input(
