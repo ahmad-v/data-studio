@@ -2021,7 +2021,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "localwright-core"
 version = "0.1.0"
-source = "git+https://github.com/ahmad-v/localwright?rev=278ba70be05f7f47e774e996dea1ebb7cfcaefa1#278ba70be05f7f47e774e996dea1ebb7cfcaefa1"
+source = "git+https://github.com/ahmad-v/localwright?rev=e0269f926602b2302a580025db7ed9d8ab2f929a#e0269f926602b2302a580025db7ed9d8ab2f929a"
 dependencies = [
  "command-group",
  "serde",
@@ -2035,7 +2035,7 @@ dependencies = [
 [[package]]
 name = "localwright-ui"
 version = "0.1.0"
-source = "git+https://github.com/ahmad-v/localwright?rev=278ba70be05f7f47e774e996dea1ebb7cfcaefa1#278ba70be05f7f47e774e996dea1ebb7cfcaefa1"
+source = "git+https://github.com/ahmad-v/localwright?rev=e0269f926602b2302a580025db7ed9d8ab2f929a#e0269f926602b2302a580025db7ed9d8ab2f929a"
 dependencies = [
  "futures",
  "iced",
