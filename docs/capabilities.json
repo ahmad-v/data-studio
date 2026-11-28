@@ -215,6 +215,15 @@
       "fixture_status": "Linux x86_64 regression suite and independent arithmetic CLI fixture passed"
     },
     {
+      "operation": "error-bar-chart",
+      "description": "Native multi-series estimate and uncertainty interval chart using finite estimate/lower/upper columns; vector SVG or physical-size PDF; uncertainty bounds are supplied by the user, not computed by this renderer",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Two local route fixtures passed for valid rendering, incomplete rows, no-overwrite, original preservation and invalid intervals; hosted Quick, Integration and native matrix pending"
+    },
+    {
       "operation": "line-chart",
       "description": "Monochrome single-series or batlowS qualitative-palette multi-series SVG or physical-size vector PDF line chart with legend, contrast-filtered samples and redundant marker/dash channels; Localwright also bundles sequential batlow/viridis/cividis/plasma/inferno/magma and diverging vik, not selectable by current Data Studio chart operations",
       "status": "implemented-unverified",
