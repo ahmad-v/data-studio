@@ -157,12 +157,12 @@
     },
     {
       "operation": "run-project",
-      "description": "Replay version 1 text projects or version 2 typed pipelines with comparisons, text predicates, type-aware deduplication, bounded numeric expressions, typed constant and index columns, atomic multi-column rename/drop, schema-preserving joins, typed grouped sum/mean, type-checked missing-value fills and Arrow-preserving Parquet output",
+      "description": "Versioned text and typed projects with bounded arithmetic, string and null-aware Boolean expressions; typed filters, joins, aggregation, sorting, missing-value handling and Parquet output",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Legacy Linux x86_64 replay and CLI export passed; typed project fixtures cover delimited columnar import, numeric expressions, text predicates, comparisons, type-aware duplicate removal, null propagation, metadata round-trip, stable sorting, type-preserving rename/join/column additions and removal, grouped sum/mean and aggregation overflow; hosted verification for the newest column-operation increment is pending"
+      "fixture_status": "Existing typed pipeline fixtures plus new end-to-end Boolean project fixture for numeric and categorical predicates, three-valued null semantics, filtered output, null preservation and source preservation; hosted verification pending"
     },
     {
       "operation": "select-sql",
@@ -744,6 +744,24 @@
         "x86_64-unknown-linux-gnu"
       ],
       "fixture_status": "Typed CSV/TSV and supported scalar Parquet route regression added; hosted verification pending"
+    },
+    {
+      "operation": "derive-boolean-column",
+      "description": "Derive a typed nullable Boolean column from bounded numeric, typed-column, null and text predicates",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Native operation and project step share a depth/node-bounded evaluator; test covers numeric comparison, Unicode-insensitive categorical matching and null preservation; hosted verification pending"
+    },
+    {
+      "operation": "filter-expression",
+      "description": "Filter the complete typed dataset using null-aware Boolean expressions; only true rows are retained",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Native operation and project step share three-valued logical semantics; end-to-end test covers AND/OR composition, nulls, output schema and source preservation; hosted verification pending"
     }
   ]
 }

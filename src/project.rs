@@ -1,7 +1,7 @@
 use super::{
     apply_step,
     typed::{
-        ColumnMetadata, ColumnType, NumericExpr, SchemaRequest, StringExpr, TextMatch,
+        BooleanExpr, ColumnMetadata, ColumnType, NumericExpr, SchemaRequest, StringExpr, TextMatch,
         TypedComparison, TypedTable,
     },
     Table,
@@ -49,6 +49,17 @@ pub enum Step {
         label: Option<String>,
         #[serde(default)]
         unit: Option<String>,
+    },
+    DeriveBooleanColumn {
+        name: String,
+        expression: BooleanExpr,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        unit: Option<String>,
+    },
+    FilterExpression {
+        expression: BooleanExpr,
     },
     SelectColumns {
         columns: Vec<String>,
@@ -280,10 +291,14 @@ impl Project {
     pub(crate) fn typed_schema_request(&self) -> Option<SchemaRequest> {
         if self.schema_version >= 2
             || self.typed_schema.is_some()
-            || self
-                .steps
-                .iter()
-                .any(|step| matches!(step, Step::DeriveStringColumn { .. }))
+            || self.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    Step::DeriveStringColumn { .. }
+                        | Step::DeriveBooleanColumn { .. }
+                        | Step::FilterExpression { .. }
+                )
+            })
         {
             Some(self.typed_schema.clone().unwrap_or_default())
         } else {
@@ -347,6 +362,20 @@ impl Project {
                             ColumnMetadata { label, unit },
                             job,
                         ),
+                        Step::DeriveBooleanColumn {
+                            name,
+                            expression,
+                            label,
+                            unit,
+                        } => table.derive_boolean_column(
+                            name,
+                            &expression,
+                            ColumnMetadata { label, unit },
+                            job,
+                        ),
+                        Step::FilterExpression { expression } => {
+                            table.filter_expression(&expression, job)
+                        }
                         Step::FilterContains { column, value } => {
                             table.filter_text(&column, &value, TextMatch::Contains, job)
                         }
