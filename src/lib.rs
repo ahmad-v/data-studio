@@ -33,7 +33,7 @@ pub const OPERATIONS:&[Operation]=&[
  Operation{id:"drop-missing",label:"Drop rows with missing values",hint:"Enter a column name. Removes rows where that column is blank after trimming whitespace."},
  Operation{id:"fill-missing",label:"Fill missing values",hint:"Enter column=value. Replaces blank or whitespace-only cells in the selected column."},
  Operation{id:"rename-column",label:"Rename a column",hint:"Enter old=new. The new name must be unique and nonblank. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs preserve inferred types in previews and Parquet output; CSV/TSV output serializes nulls as empty fields."},
- Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use `derive-string-column`. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support schema-aware filters and numeric expressions, string/categorical `normalize-text`, `replace-literal` and reusable `derive-string-column` expressions, typed constant/index columns, atomic multi-column rename and drop, type-preserving inner joins (`typed-inner-join` with `right_schema`), typed `group-sum`/`group-mean`, and type-preserving missing-value fills. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
+ Operation{id:"run-project",label:"Run data project",hint:r#"Enter the project JSON path. Version 1 projects keep their original text behavior unless they include `typed_schema` or use a typed-expression step. Version 2 projects use the typed pipeline with inferred columns by default; optional `typed_schema` provides overrides and metadata. Typed projects support reusable arithmetic, null-aware Boolean and bounded string expressions, dataset-wide expression filters, typed comparisons, type-preserving joins and grouped aggregation, sorting, missing-value handling and column selection. Boolean filter expressions use SQL-style null semantics and retain only true rows. Typed results are saved to a new .parquet file. Join paths are relative to the project file unless absolute."#},
  Operation{id:"counts",label:"Value counts",hint:"Enter a column name to count exact values, including blanks. Preview shows up to 30 groups."},
  Operation{id:"select-sql",label:"Run a local SQL query",hint:"Enter one SQLite SELECT over the input table. Use explicit numeric casts for imported text."},
  Operation{id:"group-summary",label:"Grouped numeric summary",hint:"Enter group-column,value-column. CSV, TSV, first-sheet XLSX and supported scalar Parquet use typed keys/values; reports counts, missing values, mean, sample SD and range."},
@@ -89,6 +89,8 @@ pub const OPERATIONS:&[Operation]=&[
  Operation{id:"clip-numeric-column",label:"Clip numeric column",hint:r#"Parameter JSON: {"column":"score","name":"bounded","minimum":0,"maximum":100}. Bounds are inclusive, finite, and ordered."#},
  Operation{id:"replace-literal",label:"Replace literal text",hint:r#"Parameter JSON: {"column":"notes","find":"old","replace":"new"}. Replaces all non-overlapping literal matches in one column."#},
  Operation{id:"derive-string-column",label:"Derive string column",hint:r#"Typed expression JSON: {"name":"label","expression":{"op":"concat","values":[{"op":"column","name":"group"},{"op":"literal","value":" / "},{"op":"upper","value":{"op":"column","name":"site"}}]}}. Supports null-aware concat/coalesce, trim, Unicode case conversion, whitespace collapse and bounded literal replacement on String/Categorical columns. New output name; source columns are unchanged."#},
+ Operation{id:"derive-boolean-column",label:"Derive Boolean column",hint:r#"Typed expression JSON: {"name":"eligible","expression":{"op":"compare_numbers","left":{"op":"column","name":"score"},"right":{"op":"literal","value":5.0},"comparison":"gte"}}. Supports numeric and typed-column comparisons, null checks, literal text matching, and/or/not. Null comparisons stay null; source columns are unchanged."#},
+ Operation{id:"filter-expression",label:"Filter with expression",hint:r#"Enter a Boolean expression JSON object, for example {"op":"and","left":{"op":"is_null","column":"score"},"right":{"op":"contains","column":"group","value":"case","case_insensitive":true}}. Dataset-wide; null results are excluded."#},
  Operation{id:"drop-rows-any-missing",label:"Drop rows with any missing cells",hint:"Removes a row when any cell is blank or whitespace-only."},
  Operation{id:"fill-forward",label:"Fill forward",hint:r#"Parameter JSON: {"column":"group"}. Fills blank cells from the nearest preceding nonblank value; leading blanks remain blank."#},
  Operation{id:"fill-backward",label:"Fill backward",hint:r#"Parameter JSON: {"column":"group"}. Fills blank cells from the nearest following nonblank value; trailing blanks remain blank."#},
@@ -427,6 +429,8 @@ fn apply_step(mut table: Table, step: Step, job: &Job) -> Result<Table> {
         | Step::ReverseRows { .. }) => return transform::apply(table, step, job),
         Step::FilterCompare { .. }
         | Step::DeriveStringColumn { .. }
+        | Step::DeriveBooleanColumn { .. }
+        | Step::FilterExpression { .. }
         | Step::DeriveNumericColumn { .. }
         | Step::TypedInnerJoin { .. } => {
             return Err(Error::input(
@@ -523,6 +527,32 @@ fn apply_step(mut table: Table, step: Step, job: &Job) -> Result<Table> {
 }
 
 fn request_step(operation: &str, parameter: &str) -> Result<Option<Step>> {
+    if operation == "derive-boolean-column" {
+        if parameter.len() > 16 * 1024 {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Boolean expression is limited to 16 KiB",
+            ));
+        }
+        let request: typed::BooleanColumnRequest = serde_json::from_str(parameter)?;
+        return Ok(Some(Step::DeriveBooleanColumn {
+            name: request.name,
+            expression: request.expression,
+            label: request.label,
+            unit: request.unit,
+        }));
+    }
+    if operation == "filter-expression" {
+        if parameter.len() > 16 * 1024 {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Boolean expression is limited to 16 KiB",
+            ));
+        }
+        return Ok(Some(Step::FilterExpression {
+            expression: serde_json::from_str(parameter)?,
+        }));
+    }
     if matches!(
         operation,
         "recode-values"
@@ -566,6 +596,8 @@ fn request_step(operation: &str, parameter: &str) -> Result<Option<Step>> {
             | "clip-numeric-column"
             | "replace-literal"
             | "derive-string-column"
+            | "derive-boolean-column"
+            | "filter-expression"
             | "fill-forward"
             | "fill-backward"
     ) {
@@ -1444,6 +1476,8 @@ fn try_typed_basic_operation(
             | "normalize-text"
             | "replace-literal"
             | "derive-string-column"
+            | "derive-boolean-column"
+            | "filter-expression"
             | "deduplicate"
             | "drop-duplicates-by-columns"
             | "sort"
@@ -1583,6 +1617,18 @@ fn try_typed_basic_operation(
                 typed::ColumnMetadata { label, unit },
                 job,
             )?,
+            Step::DeriveBooleanColumn {
+                name,
+                expression,
+                label,
+                unit,
+            } => table.derive_boolean_column(
+                name,
+                &expression,
+                typed::ColumnMetadata { label, unit },
+                job,
+            )?,
+            Step::FilterExpression { expression } => table.filter_expression(&expression, job)?,
             Step::Deduplicate {} => table.deduplicate_rows(None, job)?,
             Step::DropDuplicatesByColumns { columns } => {
                 table.deduplicate_rows(Some(&columns), job)?
@@ -1940,7 +1986,7 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                 preview: preview.chars().take(24000).collect(),
                 written,
                 warnings: vec![format!(
-                    "Applied {steps} typed project steps. Filters and sorts use declared or inferred types; nulls sort last. Numeric expressions create finite float64 columns, propagate nulls, reject non-finite results and require exact conversion of integer inputs. String expressions compose bounded literals, text columns, concatenation, coalescing, trimming, Unicode case changes, whitespace collapse and literal replacement; concatenation propagates nulls and coalesce skips nulls. Typed group-sum/group-mean preserve key type and metadata, group null keys together, omit null values and return null for all-missing groups. Missing-value fills parse replacements against the existing column type and preserve source spellings in previews. Typed pipelines support filter, filter-compare, normalize-text, replace-literal, derive-string-column, derive-numeric-column, rename-column, typed-inner-join, group-sum, group-mean, sort, select-columns, drop-missing, fill-missing, fill-forward, fill-backward, drop-rows-any-missing, head-rows, tail-rows and reverse-rows. Joins require matching key types and null keys do not match. The original source is unchanged. Parquet output retains Arrow types, nulls, categorical dictionaries, labels and units."
+                    "Applied {steps} typed project steps. Filters and sorts use declared or inferred types; nulls sort last. Numeric expressions create finite float64 columns, propagate nulls, reject non-finite results and require exact conversion of integer inputs. Boolean expressions compose null-aware logical operators, numeric and typed-column comparisons, null checks and bounded text matching; null predicates propagate and filters retain only true rows. String expressions compose bounded literals, text columns, concatenation, coalescing, trimming, Unicode case changes, whitespace collapse and literal replacement; concatenation propagates nulls and coalesce skips nulls. Typed group-sum/group-mean preserve key type and metadata, group null keys together, omit null values and return null for all-missing groups. Missing-value fills parse replacements against the existing column type and preserve source spellings in previews. Typed pipelines support filter, filter-compare, filter-expression, derive-boolean-column, normalize-text, replace-literal, derive-string-column, derive-numeric-column, rename-column, typed-inner-join, group-sum, group-mean, sort, select-columns, drop-missing, fill-missing, fill-forward, fill-backward, drop-rows-any-missing, head-rows, tail-rows and reverse-rows. Joins require matching key types and null keys do not match. The original source is unchanged. Parquet output retains Arrow types, nulls, categorical dictionaries, labels and units."
                 )],
                 ..Outcome::default()
             });
@@ -2872,6 +2918,106 @@ mod tests {
         .unwrap_err();
         assert!(error.message.contains("incompatible with column"));
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn typed_boolean_project_expressions_preserve_nulls_and_filter_with_three_valued_logic() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("boolean-expression-input.csv");
+        let project_path = dir.path().join("boolean-expression-project.json");
+        let output = dir.path().join("boolean-expression-result.parquet");
+        let original = "id,score,cohort\n1,4,Case\n2,5,case\n3,,case\n4,7,control\n";
+        std::fs::write(&input, original).unwrap();
+        std::fs::write(
+            &project_path,
+            r#"{
+                "schema_version": 2,
+                "typed_schema": {
+                    "overrides": {"id": "int64", "score": "float64", "cohort": "categorical"}
+                },
+                "steps": [
+                    {
+                        "operation": "derive-boolean-column",
+                        "name": "score_ok",
+                        "expression": {
+                            "op": "compare_numbers",
+                            "left": {"op": "column", "name": "score"},
+                            "right": {"op": "literal", "value": 5.0},
+                            "comparison": "gte"
+                        }
+                    },
+                    {
+                        "operation": "derive-boolean-column",
+                        "name": "cohort_case",
+                        "expression": {
+                            "op": "contains",
+                            "column": "cohort",
+                            "value": "case",
+                            "case_insensitive": true
+                        }
+                    },
+                    {
+                        "operation": "filter-expression",
+                        "expression": {
+                            "op": "or",
+                            "left": {
+                                "op": "and",
+                                "left": {"op": "column", "name": "score_ok"},
+                                "right": {"op": "column", "name": "cohort_case"}
+                            },
+                            "right": {"op": "is_null", "column": "score"}
+                        }
+                    },
+                    {"operation": "select-columns", "columns": ["id", "score_ok", "cohort_case"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let result = handle(
+            Request {
+                operation: "run-project".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: project_path.to_string_lossy().into_owned(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert_eq!(result.written, Some(output.clone()));
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), original);
+
+        let bytes = localwright_core::read_bounded(&output, 16 * 1024 * 1024).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        let batch = reader.build().unwrap().next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.schema().field(1).data_type(), &DataType::Boolean);
+        assert_eq!(batch.schema().field(2).data_type(), &DataType::Boolean);
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[2, 3]);
+        let score_ok = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::BooleanArray>()
+            .unwrap();
+        assert!(score_ok.value(0));
+        assert!(score_ok.is_null(1));
+        let cohort_case = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::BooleanArray>()
+            .unwrap();
+        assert!(cohort_case.value(0));
+        assert!(cohort_case.value(1));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("null-aware logical operators")));
     }
 
     #[test]

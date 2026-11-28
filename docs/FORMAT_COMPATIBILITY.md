@@ -21,7 +21,7 @@ No capability is marked device-verified or released. The merged typed-processing
 | left-join | Exact text key left outer join; duplicate matches expand; blank keys do not match | Linux fixture-tested |
 | right-join | Exact text key right outer join; right row order and unmatched blank-key rows retained | Linux fixture-tested |
 | full-join | Exact text full outer join; unmatched rows from both sides retained | Linux fixture-tested |
-| run-project | Legacy text replay; typed comparisons, bounded numeric expressions, rename, type-preserving inner join, typed group sum/mean, sort, selection, row windows and Parquet output | Linux schema, null, metadata, join, aggregation and failure fixtures added; hosted verification pending |
+| run-project | Legacy text projects plus typed numeric, string and null-aware Boolean expressions, typed filtering, sorting, joins, aggregation and Parquet output | New Boolean project fixture covers nullable Boolean output and three-valued filter semantics; hosted verification pending |
 | select-sql | One read-only SQLite SELECT over the imported text table | Linux fixture and reference CLI-tested |
 | group-summary | Typed CSV/TSV, first-sheet XLSX and supported scalar Parquet keys and numeric columns; missing counts stay distinct; integer counts and floating-point statistics are preserved on Parquet output | Linux regression fixtures passed; hosted checks pending |
 | summary | Numeric column n, missing, mean, sample SD, min/max | implemented-unverified |

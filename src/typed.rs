@@ -308,6 +308,60 @@ pub(crate) enum StringExpr {
     },
 }
 
+/// Bounded, null-aware boolean expressions for typed project pipelines.
+/// Comparisons against a null value evaluate to null; filters retain only true.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum BooleanExpr {
+    Literal {
+        value: bool,
+    },
+    Column {
+        name: String,
+    },
+    IsNull {
+        column: String,
+    },
+    CompareColumns {
+        left: String,
+        right: String,
+        comparison: TypedComparison,
+    },
+    CompareNumbers {
+        left: NumericExpr,
+        right: NumericExpr,
+        comparison: TypedComparison,
+    },
+    Contains {
+        column: String,
+        value: String,
+        #[serde(default)]
+        case_insensitive: bool,
+    },
+    Not {
+        value: Box<Self>,
+    },
+    And {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+    Or {
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BooleanColumnRequest {
+    pub(crate) name: String,
+    pub(crate) expression: BooleanExpr,
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) unit: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Scalar {
     Null,
@@ -874,6 +928,247 @@ fn evaluate_numeric_expression(
         } => evaluate_numeric_unary(value, table, row, |value| {
             Ok(value.clamp(*minimum, *maximum))
         }),
+    }
+}
+
+const MAX_BOOLEAN_EXPRESSION_DEPTH: usize = 16;
+const MAX_BOOLEAN_EXPRESSION_NODES: usize = 64;
+
+fn validate_boolean_expression(
+    expression: &BooleanExpr,
+    table: &TypedTable,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<()> {
+    *nodes += 1;
+    if depth > MAX_BOOLEAN_EXPRESSION_DEPTH || *nodes > MAX_BOOLEAN_EXPRESSION_NODES {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "Boolean expressions are limited to depth 16 and 64 nodes",
+        ));
+    }
+    match expression {
+        BooleanExpr::Column { name } => {
+            let index = table.column_index(name)?;
+            if table.columns[index].kind != ColumnType::Boolean {
+                return Err(Error::input(format!(
+                    "Boolean expression column {name:?} must have Boolean type"
+                )));
+            }
+        }
+        BooleanExpr::IsNull { column } => {
+            table.column_index(column)?;
+        }
+        BooleanExpr::CompareColumns { left, right, .. } => {
+            let left_index = table.column_index(left)?;
+            let right_index = table.column_index(right)?;
+            let left_kind = table.columns[left_index].kind;
+            let right_kind = table.columns[right_index].kind;
+            let text_pair = matches!(left_kind, ColumnType::String | ColumnType::Categorical)
+                && matches!(right_kind, ColumnType::String | ColumnType::Categorical);
+            if left_kind != right_kind && !text_pair {
+                return Err(Error::input(format!(
+                    "Boolean comparison columns {left:?} and {right:?} have incompatible types"
+                )));
+            }
+            validate_datetime_ordering(&table.columns[left_index])?;
+            validate_datetime_ordering(&table.columns[right_index])?;
+        }
+        BooleanExpr::CompareNumbers { left, right, .. } => {
+            let mut numeric_nodes = 0;
+            validate_numeric_expression(left, table, 1, &mut numeric_nodes)?;
+            validate_numeric_expression(right, table, 1, &mut numeric_nodes)?;
+            *nodes = (*nodes).saturating_add(numeric_nodes);
+            if *nodes > MAX_BOOLEAN_EXPRESSION_NODES {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "Boolean expressions are limited to depth 16 and 64 nodes",
+                ));
+            }
+        }
+        BooleanExpr::Contains { column, value, .. } => {
+            if value.len() > MAX_STRING_EXPRESSION_CELL_BYTES {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "Boolean text predicates are limited to 1 MiB",
+                ));
+            }
+            let index = table.column_index(column)?;
+            if !matches!(
+                table.columns[index].kind,
+                ColumnType::String | ColumnType::Categorical
+            ) {
+                return Err(Error::input(format!(
+                    "Boolean contains column {column:?} must be string or categorical"
+                )));
+            }
+        }
+        BooleanExpr::Not { value } => {
+            validate_boolean_expression(value, table, depth + 1, nodes)?;
+        }
+        BooleanExpr::And { left, right } | BooleanExpr::Or { left, right } => {
+            validate_boolean_expression(left, table, depth + 1, nodes)?;
+            validate_boolean_expression(right, table, depth + 1, nodes)?;
+        }
+        BooleanExpr::Literal { .. } => {}
+    }
+    Ok(())
+}
+
+fn compare_columns(
+    left_column: &Column,
+    left: &Scalar,
+    right_column: &Column,
+    right: &Scalar,
+) -> Result<std::cmp::Ordering> {
+    let text_value = |column: &Column, value: &Scalar| -> Result<Scalar> {
+        match value {
+            Scalar::Categorical(index) => column
+                .categories
+                .get(*index as usize)
+                .cloned()
+                .map(Scalar::String)
+                .ok_or_else(|| Error::input("Typed categorical index is outside its dictionary")),
+            Scalar::String(value) => Ok(Scalar::String(value.clone())),
+            _ => Err(Error::input("Expected a text-compatible typed value")),
+        }
+    };
+    if matches!(
+        left_column.kind,
+        ColumnType::String | ColumnType::Categorical
+    ) && matches!(
+        right_column.kind,
+        ColumnType::String | ColumnType::Categorical
+    ) {
+        return compare_scalar(
+            left_column,
+            &text_value(left_column, left)?,
+            &text_value(right_column, right)?,
+        );
+    }
+    compare_scalar(left_column, left, right)
+}
+
+fn comparison_matches(ordering: std::cmp::Ordering, comparison: TypedComparison) -> bool {
+    use std::cmp::Ordering;
+    match comparison {
+        TypedComparison::Eq => ordering == Ordering::Equal,
+        TypedComparison::Ne => ordering != Ordering::Equal,
+        TypedComparison::Lt => ordering == Ordering::Less,
+        TypedComparison::Lte => ordering != Ordering::Greater,
+        TypedComparison::Gt => ordering == Ordering::Greater,
+        TypedComparison::Gte => ordering != Ordering::Less,
+    }
+}
+
+fn evaluate_boolean_expression(
+    expression: &BooleanExpr,
+    table: &TypedTable,
+    row: usize,
+) -> Result<Option<bool>> {
+    match expression {
+        BooleanExpr::Literal { value } => Ok(Some(*value)),
+        BooleanExpr::Column { name } => {
+            let index = table.column_index(name)?;
+            match &table.columns[index].values[row] {
+                Scalar::Boolean(value) => Ok(Some(*value)),
+                Scalar::Null => Ok(None),
+                _ => Err(Error::input("Boolean expression column changed type")),
+            }
+        }
+        BooleanExpr::IsNull { column } => {
+            let index = table.column_index(column)?;
+            Ok(Some(matches!(
+                &table.columns[index].values[row],
+                Scalar::Null
+            )))
+        }
+        BooleanExpr::CompareColumns {
+            left,
+            right,
+            comparison,
+        } => {
+            let left_index = table.column_index(left)?;
+            let right_index = table.column_index(right)?;
+            let left_value = &table.columns[left_index].values[row];
+            let right_value = &table.columns[right_index].values[row];
+            if matches!(left_value, Scalar::Null) || matches!(right_value, Scalar::Null) {
+                Ok(None)
+            } else {
+                let ordering = compare_columns(
+                    &table.columns[left_index],
+                    left_value,
+                    &table.columns[right_index],
+                    right_value,
+                )?;
+                Ok(Some(comparison_matches(ordering, *comparison)))
+            }
+        }
+        BooleanExpr::CompareNumbers {
+            left,
+            right,
+            comparison,
+        } => {
+            let left_value = evaluate_numeric_expression(left, table, row)?;
+            let right_value = evaluate_numeric_expression(right, table, row)?;
+            match (left_value, right_value) {
+                (Some(left), Some(right)) => {
+                    let ordering = if left == right {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        left.total_cmp(&right)
+                    };
+                    Ok(Some(comparison_matches(ordering, *comparison)))
+                }
+                _ => Ok(None),
+            }
+        }
+        BooleanExpr::Contains {
+            column,
+            value,
+            case_insensitive,
+        } => {
+            let index = table.column_index(column)?;
+            let column = &table.columns[index];
+            let cell = match &column.values[row] {
+                Scalar::Null => return Ok(None),
+                Scalar::String(value) => value.as_str(),
+                Scalar::Categorical(index) => column
+                    .categories
+                    .get(*index as usize)
+                    .map(String::as_str)
+                    .ok_or_else(|| {
+                        Error::input("Typed categorical index is outside its dictionary")
+                    })?,
+                _ => return Err(Error::input("Boolean contains column is not textual")),
+            };
+            if *case_insensitive {
+                Ok(Some(cell.to_lowercase().contains(&value.to_lowercase())))
+            } else {
+                Ok(Some(cell.contains(value)))
+            }
+        }
+        BooleanExpr::Not { value } => {
+            Ok(evaluate_boolean_expression(value, table, row)?.map(|value| !value))
+        }
+        BooleanExpr::And { left, right } => {
+            let left = evaluate_boolean_expression(left, table, row)?;
+            let right = evaluate_boolean_expression(right, table, row)?;
+            Ok(match (left, right) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            })
+        }
+        BooleanExpr::Or { left, right } => {
+            let left = evaluate_boolean_expression(left, table, row)?;
+            let right = evaluate_boolean_expression(right, table, row)?;
+            Ok(match (left, right) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            })
+        }
     }
 }
 
@@ -2207,6 +2502,70 @@ impl TypedTable {
             metadata,
         });
         Ok(())
+    }
+
+    pub(crate) fn derive_boolean_column(
+        &mut self,
+        name: String,
+        expression: &BooleanExpr,
+        metadata: ColumnMetadata,
+        job: &Job,
+    ) -> Result<()> {
+        validate_column_name(&name)?;
+        if self.columns.iter().any(|column| column.name == name) {
+            return Err(Error::input("Derived column name must be unique"));
+        }
+        if self.columns.len() >= MAX_COLS
+            || self
+                .rows
+                .saturating_mul(self.columns.len().saturating_add(1))
+                > MAX_CELLS
+        {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Derived column would exceed the typed table limits",
+            ));
+        }
+        validate_metadata(&metadata)?;
+        let mut nodes = 0;
+        validate_boolean_expression(expression, self, 1, &mut nodes)?;
+        let mut values = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            job.check()?;
+            let value = evaluate_boolean_expression(expression, self, row).map_err(|error| {
+                Error::new(
+                    error.kind,
+                    format!(
+                        "Boolean expression failed on row {}: {}",
+                        row + 1,
+                        error.message
+                    ),
+                )
+            })?;
+            values.push(value.map_or(Scalar::Null, Scalar::Boolean));
+        }
+        self.columns.push(Column {
+            name,
+            kind: ColumnType::Boolean,
+            values,
+            raw_text: vec![None; self.rows],
+            categories: Vec::new(),
+            metadata,
+        });
+        Ok(())
+    }
+
+    /// Filter all rows using a typed, null-aware boolean expression. Unknown
+    /// (null) predicates are excluded, matching standard SQL WHERE semantics.
+    pub(crate) fn filter_expression(&mut self, expression: &BooleanExpr, job: &Job) -> Result<()> {
+        let mut nodes = 0;
+        validate_boolean_expression(expression, self, 1, &mut nodes)?;
+        let mut keep = Vec::with_capacity(self.rows);
+        for row in 0..self.rows {
+            job.check()?;
+            keep.push(evaluate_boolean_expression(expression, self, row)? == Some(true));
+        }
+        self.retain_rows(&keep, job)
     }
 
     pub(crate) fn derive_string_column(

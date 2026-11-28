@@ -72,7 +72,7 @@ Create a UTF-8 JSON file with schema version 1 or 2 and up to 32 ordered steps. 
 }
 ```
 
-Use `mask-column` with a `column` field to include a fixed mask step. The optional top-level `worksheet` selects an exact XLSX sheet name. Set the table as Input and the project path as Parameter, or use `--cli run-project input.csv result.tsv project.json`. An empty output path previews the result. An invalid step reports its number and leaves the output absent. Keep project files local if filter values contain sensitive information. Projects without `typed_schema` use the existing text-table pipeline.
+Use `mask-column` with a `column` field to include a fixed mask step. The optional top-level `worksheet` selects an exact XLSX sheet name. Set the table as Input and the project path as Parameter, or use `--cli run-project input.csv result.tsv project.json`. An empty output path previews the result. An invalid step reports its number and leaves the output absent. Keep project files local if filter values contain sensitive information. Projects without `typed_schema` use the existing text-table pipeline unless a typed-expression step is present; version 2 projects infer their schema by default.
 
 Version 1 projects can opt into typed execution by including `typed_schema`. New projects can use version 2 to infer the input schema automatically. Save typed results as Parquet to keep physical types and nulls:
 
@@ -92,7 +92,32 @@ Version 1 projects can opt into typed execution by including `typed_schema`. New
 }
 ```
 
-The typed subset supports `filter`, `filter-compare`, `normalize-text`, `replace-literal`, `filter-number-greater`, `filter-number-greater-equal`, `filter-number-less`, `filter-number-less-equal`, `filter-number-between`, the bounded numeric column operations (`add-numeric-columns`, `subtract-numeric-columns`, `multiply-numeric-columns`, `divide-numeric-columns`, `percent-change-column`, `absolute-value-column`, `square-root-column`, `log10-column`, `round-numeric-column`, and `clip-numeric-column`), `derive-numeric-column`, `rename-column`, `typed-inner-join`, `group-sum`, `group-mean`, `sort`, `select-columns`, `drop-missing`, `drop-rows-any-missing`, `head-rows`, `tail-rows` and `reverse-rows`. Numeric column operations are compiled to the same bounded expression evaluator used by `derive-numeric-column`; nulls propagate, invalid domains, division by zero and non-finite values fail with a row-specific error, and integer inputs must be exactly representable before conversion. Numeric filters compare against parsed typed values and exclude nulls. `filter-compare` accepts `eq`, `ne`, `lt`, `lte`, `gt` and `gte`. Null equals a missing literal only with `eq`; other comparisons exclude null rows. Sorts use typed ordering with nulls last and preserve input order for ties. Categorical values sort by their text labels. Renaming preserves type and metadata. A typed inner join reads a second supported table input and requires `right_path`, `left_key`, `right_key` and `right_schema`; relative paths resolve from the project JSON file. The right key must have the same declared/inferred type as the left key, null keys never match, categorical keys compare by label, duplicate keys expand to all matching pairs, and right-side non-key columns get a `right.` prefix. `group-sum` and `group-mean` take `group_column` and `value_column`, output the key and a `sum_<value_column>` or `mean_<value_column>` float64 column, and preserve key type and metadata plus the value unit. Null keys form one group; null numeric values are skipped; groups with no numeric values have a null aggregate. Integer inputs outside the exact float64 range and non-finite aggregate results fail. Groups retain first-seen order. Incompatible or colliding columns fail before output is written. An incompatible filter or mixed timezone-aware and naive datetime sort fails the project without writing a partial output.
+The typed subset supports `filter`, `filter-compare`, `normalize-text`, `replace-literal`, `filter-number-greater`, `filter-number-greater-equal`, `filter-number-less`, `filter-number-less-equal`, `filter-number-between`, the bounded numeric column operations (`add-numeric-columns`, `subtract-numeric-columns`, `multiply-numeric-columns`, `divide-numeric-columns`, `percent-change-column`, `absolute-value-column`, `square-root-column`, `log10-column`, `round-numeric-column`, and `clip-numeric-column`), `derive-numeric-column`, `derive-boolean-column`, `filter-expression`, `rename-column`, `typed-inner-join`, `group-sum`, `group-mean`, `sort`, `select-columns`, `drop-missing`, `drop-rows-any-missing`, `head-rows`, `tail-rows` and `reverse-rows`. Numeric column operations are compiled to the same bounded expression evaluator used by `derive-numeric-column`; nulls propagate, invalid domains, division by zero and non-finite values fail with a row-specific error, and integer inputs must be exactly representable before conversion. Numeric filters compare against parsed typed values and exclude nulls. `filter-compare` accepts `eq`, `ne`, `lt`, `lte`, `gt` and `gte`. Null equals a missing literal only with `eq`; other comparisons exclude null rows. Sorts use typed ordering with nulls last and preserve input order for ties. Categorical values sort by their text labels. Renaming preserves type and metadata. A typed inner join reads a second supported table input and requires `right_path`, `left_key`, `right_key` and `right_schema`; relative paths resolve from the project JSON file. The right key must have the same declared/inferred type as the left key, null keys never match, categorical keys compare by label, duplicate keys expand to all matching pairs, and right-side non-key columns get a `right.` prefix. `group-sum` and `group-mean` take `group_column` and `value_column`, output the key and a `sum_<value_column>` or `mean_<value_column>` float64 column, and preserve key type and metadata plus the value unit. Null keys form one group; null numeric values are skipped; groups with no numeric values have a null aggregate. Integer inputs outside the exact float64 range and non-finite aggregate results fail. Groups retain first-seen order. Incompatible or colliding columns fail before output is written. An incompatible filter or mixed timezone-aware and naive datetime sort fails the project without writing a partial output.
+
+Typed projects can also derive Boolean columns with `derive-boolean-column` or filter the complete transformed dataset with `filter-expression`. Boolean expression objects support `literal`, Boolean `column`, `is_null`, typed `compare_columns`, bounded arithmetic `compare_numbers`, string/categorical `contains`, `not`, `and` and `or`. Numeric operands use the same finite, precision-checked arithmetic expressions described below. Text matching is literal, and optional case folding is Unicode-aware. Expressions are capped at depth 16 and 64 total nodes. Comparisons with nulls produce null; `and`/`or` use three-valued logic, and a filter retains only rows whose result is true. Example:
+
+```json
+{
+  "schema_version": 2,
+  "steps": [
+    {
+      "operation": "derive-boolean-column",
+      "name": "eligible",
+      "expression": {
+        "op": "and",
+        "left": {
+          "op": "compare_numbers",
+          "left": {"op": "column", "name": "score"},
+          "right": {"op": "literal", "value": 5.0},
+          "comparison": "gte"
+        },
+        "right": {"op": "contains", "column": "group", "value": "case", "case_insensitive": true}
+      }
+    },
+    {"operation": "filter-expression", "expression": {"op": "column", "name": "eligible"}}
+  ]
+}
+```
 
 Typed `run-project` results also open in the GUI Table tab as a bounded preview of at most 30 rows. Header sorting and search apply only to those displayed preview rows. Add typed filter/sort project steps to transform the full result. The preview payload cannot distinguish null from empty text in nullable string columns; the Table tab identifies that ambiguity.
 
