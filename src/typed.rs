@@ -3102,6 +3102,7 @@ impl TypedTable {
             "total_rows": self.rows,
             "row_offset": row_offset,
             "displayed_rows": displayed_rows,
+            "page_size": limit,
             "truncated": row_end < self.rows,
             "headers": self.columns.iter().map(|column| &column.name).collect::<Vec<_>>(),
             "schema": schema,

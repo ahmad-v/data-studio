@@ -3,8 +3,10 @@
 #[cfg(feature = "gui")]
 fn table_workspace_from_result(
     payload: &str,
-) -> std::result::Result<Option<localwright_ui::TableWorkspace>, String> {
-    use localwright_ui::{CellValue, TableColumnInfo, TableModel, TableWorkspace};
+) -> std::result::Result<Option<localwright_ui::QueryTableWorkspace>, String> {
+    use localwright_ui::{
+        CellValue, DatasetPage, QueryTableWorkspace, TableColumnInfo, TableModel, TableWorkspace,
+    };
     use serde_json::Value;
 
     if payload.len() > 4 * 1024 * 1024 {
@@ -18,7 +20,12 @@ fn table_workspace_from_result(
         return Ok(None);
     };
     if report["workspace_version"].as_u64() != Some(1) {
-        return typed_project_preview_workspace(&report);
+        return typed_project_preview_workspace(&report).map(|workspace| {
+            workspace.map(|workspace| QueryTableWorkspace {
+                workspace,
+                dataset_page: None,
+            })
+        });
     }
     let headers = report["headers"]
         .as_array()
@@ -132,6 +139,12 @@ fn table_workspace_from_result(
     let truncated = report["truncated"]
         .as_bool()
         .ok_or_else(|| "table payload has no truncation flag".to_owned())?;
+    let page_size = usize::try_from(
+        report["page_size"]
+            .as_u64()
+            .ok_or_else(|| "table payload has no page size".to_owned())?,
+    )
+    .map_err(|_| "table page size exceeds the platform size".to_owned())?;
     let row_offset = usize::try_from(report["row_offset"].as_u64().unwrap_or(0))
         .map_err(|_| "table row offset exceeds the platform size".to_owned())?;
     if displayed_rows != rows.len()
@@ -139,6 +152,7 @@ fn table_workspace_from_result(
         || row_offset > total_rows
         || row_offset.saturating_add(displayed_rows) > total_rows
         || truncated != (row_offset.saturating_add(displayed_rows) < total_rows)
+        || !(1..=100).contains(&page_size)
     {
         return Err("table payload row counts do not match its data".into());
     }
@@ -179,11 +193,18 @@ fn table_workspace_from_result(
     let summary = format!(
         "Showing {range} across {column_count} columns{dataset_scope}. Table selection indices are relative to this page. Cell text is capped at 256 characters; source data is unchanged."
     );
-    Ok(Some(TableWorkspace {
-        title: "Typed data table".into(),
-        summary,
-        schema,
-        table,
+    Ok(Some(QueryTableWorkspace {
+        workspace: TableWorkspace {
+            title: "Typed data table".into(),
+            summary,
+            schema,
+            table,
+        },
+        dataset_page: Some(DatasetPage {
+            total_rows,
+            offset: row_offset,
+            page_size,
+        }),
     }))
 }
 
@@ -408,6 +429,7 @@ mod tests {
             "workspace_version": 1,
             "total_rows": 2,
             "displayed_rows": 2,
+            "page_size": 100,
             "truncated": false,
             "headers": ["score", "note"],
             "schema": [
@@ -420,15 +442,19 @@ mod tests {
         let table = table_workspace_from_result(&report)
             .unwrap()
             .expect("typed workspace payload");
-        assert_eq!(table.table.row_count(), 2);
-        assert_eq!(table.schema[0].label.as_deref(), Some("Score"));
-        assert_eq!(table.schema[0].unit.as_deref(), Some("points"));
-        assert_eq!(table.table.value_at(0, 0), Some(&CellValue::Float(1.25)));
+        assert_eq!(table.workspace.table.row_count(), 2);
+        assert_eq!(table.workspace.schema[0].label.as_deref(), Some("Score"));
+        assert_eq!(table.workspace.schema[0].unit.as_deref(), Some("points"));
+        assert_eq!(
+            table.workspace.table.value_at(0, 0),
+            Some(&CellValue::Float(1.25))
+        );
         assert!(matches!(
-            table.table.value_at(0, 1),
+            table.workspace.table.value_at(0, 1),
             Some(CellValue::Text(value)) if value.is_empty()
         ));
-        assert_eq!(table.table.value_at(1, 1), Some(&CellValue::Null));
+        assert_eq!(table.workspace.table.value_at(1, 1), Some(&CellValue::Null));
+        assert_eq!(table.dataset_page.map(|page| page.page_size), Some(100));
     }
 
     #[test]
@@ -439,6 +465,7 @@ mod tests {
             "total_rows": 50,
             "row_offset": 20,
             "displayed_rows": 2,
+            "page_size": 10,
             "truncated": true,
             "dataset_filtered": true,
             "dataset_sort_column": "score",
@@ -453,16 +480,20 @@ mod tests {
         let table = table_workspace_from_result(&report)
             .unwrap()
             .expect("typed workspace payload");
-        assert!(table.summary.contains("rows 21–22 of 50"));
+        assert!(table.workspace.summary.contains("rows 21–22 of 50"));
         assert!(table
+            .workspace
             .summary
             .contains("filters applied to all 60 input rows"));
         assert!(table
+            .workspace
             .summary
             .contains("dataset sorted descending by \"score\" before paging"));
         assert!(table
+            .workspace
             .summary
             .contains("header sorting/search applies to this page"));
+        assert_eq!(table.dataset_page.map(|page| page.offset), Some(20));
     }
 
     #[test]
@@ -493,20 +524,33 @@ mod tests {
         let workspace = table_workspace_from_result(&report)
             .unwrap()
             .expect("typed project table preview");
-        assert_eq!(workspace.table.row_count(), 30);
-        assert_eq!(workspace.schema[0].label.as_deref(), Some("Count"));
-        assert_eq!(workspace.table.value_at(0, 0), Some(&CellValue::Integer(0)));
+        assert_eq!(workspace.workspace.table.row_count(), 30);
         assert_eq!(
-            workspace.table.value_at(0, 1),
+            workspace.workspace.schema[0].label.as_deref(),
+            Some("Count")
+        );
+        assert_eq!(
+            workspace.workspace.table.value_at(0, 0),
+            Some(&CellValue::Integer(0))
+        );
+        assert_eq!(
+            workspace.workspace.table.value_at(0, 1),
             Some(&CellValue::Text("sample-0".into()))
         );
-        assert_eq!(workspace.table.value_at(1, 0), Some(&CellValue::Null));
-        assert_eq!(workspace.table.value_at(1, 1), Some(&CellValue::Null));
-        assert!(workspace.summary.contains("rows 1–30 of 40"));
+        assert_eq!(
+            workspace.workspace.table.value_at(1, 0),
+            Some(&CellValue::Null)
+        );
+        assert_eq!(
+            workspace.workspace.table.value_at(1, 1),
+            Some(&CellValue::Null)
+        );
+        assert!(workspace.workspace.summary.contains("rows 1–30 of 40"));
         assert!(workspace
+            .workspace
             .summary
             .contains("sorting and search affect these displayed rows only"));
-        assert!(workspace.summary.contains(
+        assert!(workspace.workspace.summary.contains(
             "Blank cells in nullable string columns may represent either null or empty text"
         ));
     }
@@ -554,7 +598,7 @@ fn main() {
         return;
     }
     #[cfg(feature = "gui")]
-    if let Err(e) = localwright_ui::run_with_saved_appearance_and_table_workspace(
+    if let Err(e) = localwright_ui::run_with_saved_appearance_and_query_table_workspace(
         "Data Studio",
         "data-studio",
         data_studio::OPERATIONS,
