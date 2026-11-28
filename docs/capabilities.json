@@ -86,6 +86,15 @@
       "fixture_status": "Large-file projection fixture checks typed conjunctions, null equality, formula mitigation, source preservation and output counts; cancellation and no-clobber fixtures plus exact output-byte limit unit test added; hosted check pending"
     },
     {
+      "operation": "stream-numeric-summary",
+      "description": "CSV/TSV only: infer one numeric column, then stream Welford row/null counts, mean, sample variance/SD and range; bounded to 256 MiB input, 8 MiB records and 2 million rows; supports cancellation and progress",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Large-file independent-reference fixture above the materialized limit, invalid-type and cancellation tests added; hosted Check and Integration pending"
+    },
+    {
       "operation": "export-typed-parquet",
       "description": "Write typed Arrow/Parquet scalar columns, categorical dictionaries, nulls, labels and units from validated inferred or explicit schema",
       "status": "implemented-unverified",

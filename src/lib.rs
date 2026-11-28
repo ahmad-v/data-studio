@@ -123,6 +123,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: "Enter group-column,value-column. CSV/TSV are scanned in two bounded passes (256 MiB input maximum) and retain only capped group aggregates; XLSX and Parquet use the existing materialized typed path. Reports counts, missing values, mean, sample SD and range. This streaming operation does not make other processing out-of-core.",
     },
     Operation {
+        id: "stream-numeric-summary",
+        label: "Streaming numeric summary",
+        hint: "Enter one numeric column name. CSV/TSV are scanned twice (maximum 256 MiB, 8 MiB record and 2 million rows) with typed schema inference and Welford mean/sample variance. Reports row, missing, n, min, max, mean, sample variance and SD. Supports cooperative cancellation and row progress; no output file is written. This scoped operation does not make other processing out-of-core.",
+    },
+    Operation {
         id: "summary",
         label: "Summary",
         hint: "Parameter: column name. Finite numeric values only; blanks excluded, invalid values rejected.",
@@ -1809,6 +1814,30 @@ fn try_typed_basic_operation(
     output: &Path,
     job: &Job,
 ) -> Result<Option<Outcome>> {
+    if operation == "stream-numeric-summary" {
+        if !output.as_os_str().is_empty() {
+            return Err(Error::input(
+                "Streaming numeric summaries return a report without writing an output file",
+            ));
+        }
+        let input_kind = input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let delimiter = match input_kind.as_deref() {
+            Some("csv") => b',',
+            Some("tsv") => b'\t',
+            _ => return Err(Error::input("Streaming summaries require CSV or TSV input")),
+        };
+        let report = typed::TypedTable::stream_numeric_summary_delimited_path(
+            input, delimiter, parameter, job,
+        )?;
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            warnings: vec!["This report streams one inferred numeric column through two bounded CSV/TSV passes. XLSX, Parquet, quantiles and other analyses retain their existing materialized routes.".into()],
+            ..Outcome::default()
+        }));
+    }
     if operation == "stream-filter-export" {
         let input_kind = input
             .extension()
@@ -3063,6 +3092,90 @@ mod tests {
             ((b_sum_squares - b_sum * b_sum / b_count as f64) / (b_count - 1) as f64).sqrt();
         assert!((result.rows[2][4].parse::<f64>().unwrap() - b_expected_sd).abs() < 1e-12);
         assert_eq!(std::fs::metadata(input).unwrap().len(), input_len);
+    }
+
+    #[test]
+    fn streaming_numeric_summary_matches_independent_reference_above_import_limit() {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("large-numeric.csv");
+        let payload = "x".repeat(1_024);
+        let mut file = std::fs::File::create(&input).unwrap();
+        writeln!(file, "value,payload").unwrap();
+        let (mut n, mut missing, mut sum, mut sum_squares) = (0_u64, 0_u64, 0_f64, 0_f64);
+        for row in 0..18_000_i64 {
+            if row % 13 == 0 {
+                writeln!(file, ",{payload}").unwrap();
+                missing += 1;
+            } else {
+                let value = row % 97 - 48;
+                writeln!(file, "{value},{payload}").unwrap();
+                n += 1;
+                sum += value as f64;
+                sum_squares += (value * value) as f64;
+            }
+        }
+        file.flush().unwrap();
+        drop(file);
+        let original_len = std::fs::metadata(&input).unwrap().len();
+        assert!(original_len > MAX_BYTES);
+        let job = Job::new();
+        let outcome = handle(
+            Request {
+                operation: "stream-numeric-summary".into(),
+                parameter: "value".into(),
+                input: input.clone(),
+                ..Request::default()
+            },
+            job.clone(),
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&outcome.preview).unwrap();
+        let expected_mean = sum / n as f64;
+        let expected_variance = (sum_squares - sum * sum / n as f64) / (n - 1) as f64;
+        assert_eq!(report["rows"], 18_000);
+        assert_eq!(report["n"], n);
+        assert_eq!(report["missing"], missing);
+        assert!((report["mean"].as_f64().unwrap() - expected_mean).abs() < 1e-12);
+        assert!((report["sample_variance"].as_f64().unwrap() - expected_variance).abs() < 1e-10);
+        assert!((report["sample_sd"].as_f64().unwrap() - expected_variance.sqrt()).abs() < 1e-12);
+        assert_eq!(report["min"].as_f64(), Some(-48.0));
+        assert_eq!(report["max"].as_f64(), Some(48.0));
+        assert_eq!(std::fs::metadata(&input).unwrap().len(), original_len);
+        assert_eq!(job.fraction(), Some(1.0));
+    }
+
+    #[test]
+    fn streaming_numeric_summary_rejects_nonnumeric_and_honors_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("values.tsv");
+        std::fs::write(&input, "value\n1\nnot-a-number\n").unwrap();
+        let invalid = handle(
+            Request {
+                operation: "stream-numeric-summary".into(),
+                parameter: "value".into(),
+                input: input.clone(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(invalid.message.contains("numeric type"));
+
+        let cancelled = Job::new();
+        cancelled.cancel();
+        let error = handle(
+            Request {
+                operation: "stream-numeric-summary".into(),
+                parameter: "value".into(),
+                input,
+                ..Request::default()
+            },
+            cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
     }
 
     #[test]
