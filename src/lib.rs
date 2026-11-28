@@ -435,7 +435,8 @@ fn apply_step(mut table: Table, step: Step, job: &Job) -> Result<Table> {
         | Step::TypedInnerJoin { .. }
         | Step::TypedLeftJoin { .. }
         | Step::TypedRightJoin { .. }
-        | Step::TypedFullJoin { .. } => {
+        | Step::TypedFullJoin { .. }
+        | Step::GroupSummary { .. } => {
             return Err(Error::input(
                 "Typed project steps require a project with typed_schema",
             ))
