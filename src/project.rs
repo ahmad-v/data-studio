@@ -309,9 +309,9 @@ impl Project {
         Ok(project)
     }
 
-    /// Version 1 projects retain their historical text semantics unless they
-    /// explicitly declare a typed schema. Version 2 projects use inferred typed
-    /// columns by default, with optional overrides and metadata.
+    /// Version 1 projects retain historical text semantics unless they declare
+    /// a typed schema or contain a typed-only step. Version 2 projects infer
+    /// typed columns by default, with optional overrides and metadata.
     pub(crate) fn typed_schema_request(&self) -> Option<SchemaRequest> {
         if self.schema_version >= 2
             || self.typed_schema.is_some()
