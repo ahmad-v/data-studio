@@ -69,12 +69,12 @@
     },
     {
       "operation": "inspect-table",
-      "description": "Native typed table with dataset-wide filtering/sorting, bounded page loading, first/previous/next/last navigation and 25/50/100 row sizes; filtering and sorting apply before each page is selected",
+      "description": "Native typed table with dataset-wide filters and bounded page navigation; unsorted CSV/TSV requests use two-pass typed query evaluation and retain one page, while global sorting, XLSX and Parquet remain in-memory bounded paths",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Backend paging and UI provider tests cover filtered/sorted page boundaries, null-last descending order, bounded size and offset; shared page controls integrated, hosted Check/Integration pending"
+      "fixture_status": "Provider regression tests cover filtered/sorted page boundaries and navigation controls; typed query fixture compares two-pass CSV output to materialized results across filters, dates, categoricals, nulls and page slicing. Local headless suite passed; hosted verification pending"
     },
     {
       "operation": "export-typed-parquet",
