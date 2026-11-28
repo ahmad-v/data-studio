@@ -2997,7 +2997,7 @@ mod tests {
         let ids = batch
             .column(0)
             .as_any()
-            .downcast_ref::<Int64Array>()
+            .downcast_ref::<arrow_array::Int64Array>()
             .unwrap();
         assert_eq!(ids.values(), &[2, 3]);
         let score_ok = batch
