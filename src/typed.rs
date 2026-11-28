@@ -1514,7 +1514,7 @@ impl TypedTable {
                 for cell in record.iter() {
                     cell.hash(&mut fingerprint);
                 }
-                if rows % 1_024 == 0 {
+                if rows.is_multiple_of(1_024) {
                     job.progress(rows, 0);
                 }
             }
@@ -1631,7 +1631,7 @@ impl TypedTable {
                 if !mean.is_finite() || !m2.is_finite() {
                     return Err(Error::input("Numerical overflow in streaming summary"));
                 }
-                if (row_index + 1) % 1_024 == 0 {
+                if (row_index + 1).is_multiple_of(1_024) {
                     job.progress(row_index as u64 + 1, source_rows);
                 }
             }
