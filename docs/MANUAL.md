@@ -74,7 +74,7 @@ Each filter uses an inferred Boolean, Int64, UInt64, finite Float64, date, time,
 
 ## Stream a numeric summary
 
-Use `stream-numeric-summary` with one column name as the parameter to report row count, observations, missing values, mean, sample variance, sample standard deviation, minimum and maximum from a CSV or TSV file. The operation infers the selected column's type, then scans it again using Welford's online algorithm. Only inferred Int64, UInt64 and finite Float64 columns are accepted; null cells are counted separately, and integers outside the exact Float64 range are rejected. It supports cancellation and row progress, writes no output file, and is bounded to 256 MiB, 8 MiB per record and 2 million rows. This single-column summary path does not make other statistical operations out-of-core.
+Use `stream-numeric-summary` with one column name as the parameter to report row count, observations, missing values, mean, sample variance, sample standard deviation, minimum and maximum from CSV, TSV or Parquet. Delimited inputs use two-pass type inference; Parquet reads only the selected Int64, UInt64 or Float64 field through 8,192-row projected batches. Parquet is bounded to 2 GiB input, 512 MiB declared decoded bytes for the selected column and 8,192 row groups. Only finite values and integers within the exact Float64 range are accepted; nulls are counted separately. The operation supports cancellation and row progress and writes no output file. CSV/TSV retains its 256 MiB, 8 MiB per record and 2 million row limits. This single-column summary route does not make other statistical operations out-of-core.
 
 ## Save and replay a table project
 

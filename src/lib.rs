@@ -6,12 +6,14 @@ mod statistics;
 mod transform;
 mod typed;
 mod xlsx_safety;
-use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
+use arrow_array::{
+    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+};
 use arrow_schema::{DataType, Field, Schema};
 use calamine::{Reader, Xlsx};
 use localwright_core::*;
 use parquet::{
-    arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter},
+    arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter, ProjectionMask},
     basic::Compression,
 };
 use project::{Project, Step};
@@ -125,7 +127,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "stream-numeric-summary",
         label: "Streaming numeric summary",
-        hint: "Enter one numeric column name. CSV/TSV are scanned twice (maximum 256 MiB, 8 MiB record and 2 million rows) with typed schema inference and Welford mean/sample variance. Reports row, missing, n, min, max, mean, sample variance and SD. Supports cooperative cancellation and row progress; no output file is written. This scoped operation does not make other processing out-of-core.",
+        hint: "Enter one numeric column name. CSV/TSV are scanned twice (maximum 256 MiB, 8 MiB record and 2 million rows) with typed schema inference; Parquet reads only the selected Int64/UInt64/Float64 column in batches (maximum 2 GiB and 8,192 row groups). Both use Welford mean/sample variance and report row, missing, n, min, max, mean, sample variance and SD. Supports cooperative cancellation and row progress; no output file is written. This scoped operation does not make other processing out-of-core.",
     },
     Operation {
         id: "summary",
@@ -1649,6 +1651,236 @@ fn numeric_value(value: &str) -> Result<Option<f64>> {
     Ok(Some(number))
 }
 
+/// Summarize one numeric Parquet column through bounded, projected Arrow batches.
+/// Only Int64, UInt64 and Float64 are accepted so integer-to-float conversion
+/// follows the same exactness limit as the in-memory typed statistics routes.
+fn stream_parquet_numeric_summary(
+    path: &Path,
+    column_name: &str,
+    job: &Job,
+) -> Result<serde_json::Value> {
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    const MAX_SELECTED_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_ROW_GROUPS: usize = 8_192;
+    const BATCH_ROWS: usize = 8_192;
+    const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_991;
+
+    if column_name.trim().is_empty() || column_name.chars().count() > 256 {
+        return Err(Error::input(
+            "Choose a column name of at most 256 characters",
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| Error::input(format!("Could not open Parquet source: {error}")))?;
+    let initial_metadata = file
+        .metadata()
+        .map_err(|error| Error::input(format!("Could not inspect Parquet source: {error}")))?;
+    if !initial_metadata.is_file() {
+        return Err(Error::input("Parquet source must be a regular file"));
+    }
+    if initial_metadata.len() > MAX_FILE_BYTES {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "Streaming Parquet summaries are limited to 2 GiB of source data",
+        ));
+    }
+    let initial_len = initial_metadata.len();
+    let initial_modified = initial_metadata.modified().ok();
+    job.check()?;
+
+    let reader_file = file
+        .try_clone()
+        .map_err(|error| Error::input(format!("Could not reopen Parquet source: {error}")))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader_file).map_err(err)?;
+    let schema = builder.schema();
+    if schema.fields().is_empty() || schema.fields().len() > MAX_COLS {
+        return Err(Error::input("Invalid Parquet column count"));
+    }
+    if schema
+        .fields()
+        .iter()
+        .any(|field| !supported_parquet_type(field.data_type()))
+    {
+        return Err(Error::input(
+            "Streaming Parquet summaries require a flat scalar schema",
+        ));
+    }
+    let mut names = std::collections::HashSet::new();
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.name().is_empty() || !names.insert(field.name()))
+    {
+        return Err(Error::input(
+            "Parquet column names must be unique and nonempty",
+        ));
+    }
+    let index = schema
+        .fields()
+        .iter()
+        .position(|field| field.name() == column_name)
+        .ok_or_else(|| Error::input(format!("Unknown numeric column: {column_name:?}")))?;
+    let data_type = schema.field(index).data_type().clone();
+    if !matches!(
+        data_type,
+        DataType::Int64 | DataType::UInt64 | DataType::Float64
+    ) {
+        return Err(Error::input(
+            "Streaming Parquet summaries require an Int64, UInt64 or Float64 column",
+        ));
+    }
+    if builder.metadata().num_row_groups() > MAX_ROW_GROUPS {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "Streaming Parquet summary exceeds the 8,192 row-group limit",
+        ));
+    }
+    let mut selected_decoded_bytes = 0u64;
+    for group in builder.metadata().row_groups() {
+        job.check()?;
+        let column = group
+            .columns()
+            .get(index)
+            .ok_or_else(|| Error::input("Invalid Parquet column metadata"))?;
+        selected_decoded_bytes = selected_decoded_bytes
+            .checked_add(
+                u64::try_from(column.uncompressed_size())
+                    .map_err(|_| Error::input("Invalid Parquet column size"))?,
+            )
+            .filter(|bytes| *bytes <= MAX_SELECTED_DECODED_BYTES)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "Selected Parquet column exceeds the 512 MiB decoded-size limit",
+                )
+            })?;
+    }
+    let expected_rows = u64::try_from(builder.metadata().file_metadata().num_rows())
+        .map_err(|_| Error::input("Invalid Parquet row count"))?;
+    let projection = ProjectionMask::roots(builder.parquet_schema(), [index]);
+    let mut reader = builder
+        .with_projection(projection)
+        .with_batch_size(BATCH_ROWS)
+        .build()
+        .map_err(err)?;
+
+    let (mut rows, mut observations, mut missing) = (0u64, 0u64, 0u64);
+    let (mut mean, mut m2) = (0.0f64, 0.0f64);
+    let (mut minimum, mut maximum) = (f64::INFINITY, f64::NEG_INFINITY);
+    for batch in reader.by_ref() {
+        job.check()?;
+        let batch = batch.map_err(err)?;
+        let array = batch.column(0);
+        for row in 0..batch.num_rows() {
+            job.check()?;
+            rows = rows
+                .checked_add(1)
+                .filter(|count| *count <= expected_rows)
+                .ok_or_else(|| Error::input("Parquet row count exceeds file metadata"))?;
+            if array.is_null(row) {
+                missing = missing
+                    .checked_add(1)
+                    .ok_or_else(|| Error::input("Missing-value count overflow"))?;
+                continue;
+            }
+            let value = match &data_type {
+                DataType::Int64 => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or_else(|| Error::input("Parquet Int64 column type mismatch"))?;
+                    let value = values.value(row);
+                    if value.unsigned_abs() > MAX_EXACT_INTEGER {
+                        return Err(Error::input(format!(
+                            "Integer in column {column_name:?} exceeds the exact float64 statistics range"
+                        )));
+                    }
+                    value as f64
+                }
+                DataType::UInt64 => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .ok_or_else(|| Error::input("Parquet UInt64 column type mismatch"))?;
+                    let value = values.value(row);
+                    if value > MAX_EXACT_INTEGER {
+                        return Err(Error::input(format!(
+                            "Integer in column {column_name:?} exceeds the exact float64 statistics range"
+                        )));
+                    }
+                    value as f64
+                }
+                DataType::Float64 => {
+                    let values = array
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .ok_or_else(|| Error::input("Parquet Float64 column type mismatch"))?;
+                    let value = values.value(row);
+                    if !value.is_finite() {
+                        return Err(Error::input("Parquet numeric values must be finite"));
+                    }
+                    value
+                }
+                _ => unreachable!("validated numeric Parquet type"),
+            };
+            observations = observations
+                .checked_add(1)
+                .ok_or_else(|| Error::input("Observation count overflow"))?;
+            let delta = value - mean;
+            mean += delta / observations as f64;
+            m2 += delta * (value - mean);
+            if !mean.is_finite() || !m2.is_finite() {
+                return Err(Error::input(
+                    "Numerical overflow in streaming Parquet summary",
+                ));
+            }
+            minimum = minimum.min(value);
+            maximum = maximum.max(value);
+        }
+        job.progress(rows, expected_rows);
+    }
+    if rows != expected_rows {
+        return Err(Error::input(
+            "Parquet row count does not match file metadata",
+        ));
+    }
+    drop(reader);
+    let final_metadata = file
+        .metadata()
+        .map_err(|error| Error::input(format!("Could not recheck Parquet source: {error}")))?;
+    let current_path_metadata = std::fs::metadata(path)
+        .map_err(|error| Error::input(format!("Could not recheck Parquet path: {error}")))?;
+    if final_metadata.len() != initial_len
+        || initial_modified.is_some_and(|modified| final_metadata.modified().ok() != Some(modified))
+        || current_path_metadata.len() != initial_len
+        || initial_modified
+            .is_some_and(|modified| current_path_metadata.modified().ok() != Some(modified))
+    {
+        return Err(Error::input(
+            "Parquet source changed during summary; retry the operation",
+        ));
+    }
+    if observations == 0 {
+        return Err(Error::input("No finite numeric observations"));
+    }
+    let variance = (observations > 1).then(|| (m2 / (observations - 1) as f64).max(0.0));
+    job.progress(rows, expected_rows);
+    Ok(serde_json::json!({
+        "column": column_name,
+        "rows": rows,
+        "n": observations,
+        "missing": missing,
+        "mean": mean,
+        "sample_variance": variance,
+        "sample_sd": variance.map(f64::sqrt),
+        "min": minimum,
+        "max": maximum,
+        "method": "Projected Parquet record batches; Welford, sample denominator n-1",
+        "batch_rows": BATCH_ROWS,
+        "projected_columns": 1,
+    }))
+}
+
 fn numeric_values(table: &Table, index: usize, job: &Job) -> Result<Vec<f64>> {
     let mut values = Vec::new();
     for row in &table.rows {
@@ -1961,17 +2193,23 @@ fn try_typed_basic_operation(
             .extension()
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase);
-        let delimiter = match input_kind.as_deref() {
-            Some("csv") => b',',
-            Some("tsv") => b'\t',
-            _ => return Err(Error::input("Streaming summaries require CSV or TSV input")),
+        let report = match input_kind.as_deref() {
+            Some("csv") => typed::TypedTable::stream_numeric_summary_delimited_path(
+                input, b',', parameter, job,
+            )?,
+            Some("tsv") => typed::TypedTable::stream_numeric_summary_delimited_path(
+                input, b'\t', parameter, job,
+            )?,
+            Some("parquet") => stream_parquet_numeric_summary(input, parameter, job)?,
+            _ => {
+                return Err(Error::input(
+                    "Streaming summaries require CSV, TSV or Parquet input",
+                ));
+            }
         };
-        let report = typed::TypedTable::stream_numeric_summary_delimited_path(
-            input, delimiter, parameter, job,
-        )?;
         return Ok(Some(Outcome {
             preview: serde_json::to_string_pretty(&report)?,
-            warnings: vec!["This report streams one inferred numeric column through two bounded CSV/TSV passes. XLSX, Parquet, quantiles and other analyses retain their existing materialized routes.".into()],
+            warnings: vec!["This report streams one numeric column: CSV/TSV use two-pass inference and Parquet uses a projected record-batch reader. Other table operations and formats retain their existing materialized routes; this does not make the workspace generally out-of-core.".into()],
             ..Outcome::default()
         }));
     }
@@ -3358,6 +3596,121 @@ mod tests {
             Request {
                 operation: "stream-numeric-summary".into(),
                 parameter: "value".into(),
+                input,
+                ..Request::default()
+            },
+            cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn streaming_parquet_summary_projects_one_column_from_large_file() {
+        use arrow_array::Int64Array;
+
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("large.parquet");
+        let rows = 18_000usize;
+        let values = (0..rows)
+            .map(|row| (row % 13 != 0).then_some(row as i64 - 9_000))
+            .collect::<Vec<_>>();
+        let payloads = (0..rows)
+            .map(|row| format!("{row:08}-{}", "p".repeat(1_024)))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("measure", DataType::Int64, true),
+            Field::new("large_unselected_text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(values.clone())),
+                Arc::new(StringArray::from_iter_values(
+                    payloads.iter().map(String::as_str),
+                )),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(&input).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let input_len = std::fs::metadata(&input).unwrap().len();
+        assert!(input_len > MAX_BYTES);
+
+        let selected = values.iter().flatten().map(|value| *value as f64);
+        let selected = selected.collect::<Vec<_>>();
+        let expected_mean = selected.iter().sum::<f64>() / selected.len() as f64;
+        let expected_variance = selected
+            .iter()
+            .map(|value| (value - expected_mean).powi(2))
+            .sum::<f64>()
+            / (selected.len() - 1) as f64;
+        let job = Job::new();
+        let outcome = handle(
+            Request {
+                operation: "stream-numeric-summary".into(),
+                parameter: "measure".into(),
+                input: input.clone(),
+                ..Request::default()
+            },
+            job.clone(),
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&outcome.preview).unwrap();
+        assert_eq!(report["rows"], rows);
+        assert_eq!(report["n"], selected.len());
+        assert_eq!(report["missing"], rows - selected.len());
+        assert_eq!(report["projected_columns"], 1);
+        assert!((report["mean"].as_f64().unwrap() - expected_mean).abs() < 1e-10);
+        assert!(
+            (report["sample_variance"].as_f64().unwrap() - expected_variance).abs()
+                < expected_variance * 1e-10
+        );
+        assert_eq!(std::fs::metadata(&input).unwrap().len(), input_len);
+        assert_eq!(job.fraction(), Some(1.0));
+        assert!(outcome.warnings[0].contains("Parquet uses a projected record-batch reader"));
+    }
+
+    #[test]
+    fn streaming_parquet_summary_rejects_unsafe_integer_precision_and_cancellation() {
+        use arrow_array::UInt64Array;
+
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("wide-integer.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "measure",
+            DataType::UInt64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![9_007_199_254_740_992_u64]))],
+        )
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&input).unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let error = handle(
+            Request {
+                operation: "stream-numeric-summary".into(),
+                parameter: "measure".into(),
+                input: input.clone(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("exact float64 statistics range"));
+
+        let cancelled = Job::new();
+        cancelled.cancel();
+        let error = handle(
+            Request {
+                operation: "stream-numeric-summary".into(),
+                parameter: "measure".into(),
                 input,
                 ..Request::default()
             },
