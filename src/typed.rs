@@ -1422,9 +1422,13 @@ impl TypedTable {
         job.check()?;
 
         let (headers, group_column_index, value_index, group_kind, value_kind) = {
-            let mut reader = csv::ReaderBuilder::new()
-                .delimiter(delimiter)
-                .from_reader(BoundedReader::new(&mut source, MAX_GROUP_SUMMARY_STREAM_BYTES));
+            let mut reader =
+                csv::ReaderBuilder::new()
+                    .delimiter(delimiter)
+                    .from_reader(BoundedReader::new(
+                        &mut source,
+                        MAX_GROUP_SUMMARY_STREAM_BYTES,
+                    ));
             let headers = reader
                 .headers()
                 .map_err(|error| Error::input(error.to_string()))?
@@ -1519,9 +1523,13 @@ impl TypedTable {
         let mut groups = Vec::<Summary>::new();
         let mut retained_group_text_bytes = 0usize;
         {
-            let mut reader = csv::ReaderBuilder::new()
-                .delimiter(delimiter)
-                .from_reader(BoundedReader::new(&mut source, MAX_GROUP_SUMMARY_STREAM_BYTES));
+            let mut reader =
+                csv::ReaderBuilder::new()
+                    .delimiter(delimiter)
+                    .from_reader(BoundedReader::new(
+                        &mut source,
+                        MAX_GROUP_SUMMARY_STREAM_BYTES,
+                    ));
             for (row_index, record) in reader.records().enumerate() {
                 job.check()?;
                 let record = record.map_err(|error| Error::input(error.to_string()))?;
@@ -1552,8 +1560,8 @@ impl TypedTable {
                     ))
                 })?;
                 group_schema.categories = std::mem::take(&mut group_categories);
-                let typed_key = typed_join_key(&group_schema, &key_value)?
-                    .unwrap_or_else(|| "n:".to_owned());
+                let typed_key =
+                    typed_join_key(&group_schema, &key_value)?.unwrap_or_else(|| "n:".to_owned());
                 group_categories = std::mem::take(&mut group_schema.categories);
                 let group_state_index = if let Some(index) = lookup.get(&typed_key) {
                     *index
@@ -1567,14 +1575,13 @@ impl TypedTable {
                     let raw_text = preserved_raw_text(&record[group_column_index], &key_value);
                     let key_text_bytes = match &key_value {
                         Scalar::String(value) => value.len(),
-                        Scalar::Categorical(id) => group_categories
-                            .get(*id as usize)
-                            .map_or(0, String::len),
+                        Scalar::Categorical(id) => {
+                            group_categories.get(*id as usize).map_or(0, String::len)
+                        }
                         _ => 0,
                     };
-                    let text_bytes = key_text_bytes
-                        + raw_text.as_ref().map_or(0, String::len)
-                        + typed_key.len();
+                    let text_bytes =
+                        key_text_bytes + raw_text.as_ref().map_or(0, String::len) + typed_key.len();
                     retained_group_text_bytes = retained_group_text_bytes
                         .checked_add(text_bytes)
                         .filter(|bytes| *bytes <= MAX_WORKSPACE_CATEGORY_BYTES)
@@ -1651,15 +1658,14 @@ impl TypedTable {
         order.sort_by(|left, right| {
             let label = |index: usize| {
                 let group = &groups[index];
-                scalar_text(
-                    &group.key,
-                    &group_categories,
-                    group.raw_text.as_deref(),
-                )
+                scalar_text(&group.key, &group_categories, group.raw_text.as_deref())
             };
             label(*left).cmp(&label(*right))
         });
-        let groups = order.iter().map(|index| &groups[*index]).collect::<Vec<_>>();
+        let groups = order
+            .iter()
+            .map(|index| &groups[*index])
+            .collect::<Vec<_>>();
         let group_output = Column {
             name: "group".into(),
             kind: group_kind,

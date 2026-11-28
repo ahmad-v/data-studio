@@ -1558,8 +1558,8 @@ fn try_typed_basic_operation(
     } else {
         None
     };
-    let stream_summary = summary_request.is_some()
-        && matches!(input_kind.as_deref(), Some("csv" | "tsv"));
+    let stream_summary =
+        summary_request.is_some() && matches!(input_kind.as_deref(), Some("csv" | "tsv"));
     let mut table = if stream_summary {
         let (group, value) = summary_request.expect("streamed summary has a parsed column pair");
         typed::TypedTable::group_summary_delimited_path(
@@ -2651,17 +2651,15 @@ mod tests {
         assert_eq!(result.rows[1][1], a_count.to_string());
         assert_eq!(result.rows[1][2], a_missing.to_string());
         assert!((result.rows[1][3].parse::<f64>().unwrap() - a_sum / a_count as f64).abs() < 1e-12);
-        let a_expected_sd = ((a_sum_squares - a_sum * a_sum / a_count as f64)
-            / (a_count - 1) as f64)
-            .sqrt();
+        let a_expected_sd =
+            ((a_sum_squares - a_sum * a_sum / a_count as f64) / (a_count - 1) as f64).sqrt();
         assert!((result.rows[1][4].parse::<f64>().unwrap() - a_expected_sd).abs() < 1e-12);
         assert_eq!(result.rows[2][0], "B");
         assert_eq!(result.rows[2][1], b_count.to_string());
         assert_eq!(result.rows[2][2], b_missing.to_string());
         assert!((result.rows[2][3].parse::<f64>().unwrap() - b_sum / b_count as f64).abs() < 1e-12);
-        let b_expected_sd = ((b_sum_squares - b_sum * b_sum / b_count as f64)
-            / (b_count - 1) as f64)
-            .sqrt();
+        let b_expected_sd =
+            ((b_sum_squares - b_sum * b_sum / b_count as f64) / (b_count - 1) as f64).sqrt();
         assert!((result.rows[2][4].parse::<f64>().unwrap() - b_expected_sd).abs() < 1e-12);
         assert_eq!(std::fs::metadata(input).unwrap().len(), input_len);
     }
