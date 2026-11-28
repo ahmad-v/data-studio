@@ -73,14 +73,14 @@ def main() -> int:
         source, output = root / "large.tsv", root / "result.csv"
         with source.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-            writer.writerow(("id", "score", "payload"))
+            writer.writerow(("id", "score", "bucket", "payload"))
             for row in range(args.rows):
                 seed = row + 0x517C_C1B7
                 payload_chars = []
                 for _ in range(args.payload_chars):
                     seed = (seed * 6_364_136_223_846_793_005 + 1) & 0xFFFF_FFFF_FFFF_FFFF
                     payload_chars.append(chr(ord("a") + ((seed >> 32) % 26)))
-                writer.writerow((row, row / 4, "".join(payload_chars)))
+                writer.writerow((row, row / 4, row % 16, "".join(payload_chars)))
         input_bytes = source.stat().st_size
         if input_bytes <= 16 * 1024 * 1024 or input_bytes > 256 * 1024 * 1024:
             parser.error("fixture must exceed 16 MiB and remain within the 256 MiB delimited bound")
@@ -105,22 +105,70 @@ def main() -> int:
             raise SystemExit("streamed query output does not match the independent generated-row reference")
         if result["typed_stage_rows"] != args.rows or result["output_rows"] != len(expected_ids):
             raise SystemExit("streamed query report has unexpected row counts")
+
+        grouped_output = root / "grouped.csv"
+        grouped_settings = json.dumps(
+            {
+                "columns": [],
+                "group_by": ["bucket"],
+                "aggregations": [
+                    {"name": "rows", "column": "id", "function": "count"},
+                    {"name": "score_sum", "column": "score", "function": "sum"},
+                ],
+                "schema": {
+                    "overrides": {
+                        "id": "int64",
+                        "score": "float64",
+                        "bucket": "int64",
+                        "payload": "string",
+                    }
+                },
+            },
+            separators=(",", ":"),
+        )
+        grouped_result = run(
+            binary, "stream-typed-query", source, grouped_output, grouped_settings
+        )
+        with grouped_output.open("r", encoding="utf-8", newline="") as stream:
+            grouped_rows = list(csv.DictReader(stream))
+        actual_groups = {
+            int(row["bucket"]): (int(row["rows"]), float(row["score_sum"]))
+            for row in grouped_rows
+        }
+        expected_groups = {
+            bucket: (
+                len(range(bucket, args.rows, 16)),
+                sum(row / 4 for row in range(bucket, args.rows, 16)),
+            )
+            for bucket in range(min(16, args.rows))
+        }
+        if actual_groups.keys() != expected_groups.keys():
+            raise SystemExit("streamed grouped output has unexpected keys")
+        for bucket, (expected_count, expected_sum) in expected_groups.items():
+            actual_count, actual_sum = actual_groups[bucket]
+            if actual_count != expected_count or abs(actual_sum - expected_sum) > 1e-8:
+                raise SystemExit("streamed grouped output differs from the independent reference")
+        if grouped_result["input_rows"] != args.rows or grouped_result["output_rows"] != len(expected_groups):
+            raise SystemExit("streamed grouped query report has unexpected row counts")
         if before != sha256(source):
             raise SystemExit("streamed query modified its input")
         if peak_rss_kib > args.max_rss_kib:
             raise SystemExit(f"peak RSS {peak_rss_kib} KiB exceeds budget {args.max_rss_kib} KiB")
         print(json.dumps({
-            "benchmark": "stream-typed-query",
+            "benchmark": "stream-typed-query-and-grouped-aggregation",
             "rows": args.rows,
             "input_bytes": input_bytes,
             "output_rows": len(rows),
             "output_bytes": output.stat().st_size,
+            "grouped_output_rows": len(grouped_rows),
+            "grouped_output_bytes": grouped_output.stat().st_size,
             "source_unchanged": True,
             "peak_rss_kib": peak_rss_kib,
             "rss_budget_kib": args.max_rss_kib,
             "measurement_method": "resource.getrusage(RUSAGE_CHILDREN).ru_maxrss",
             "platform": platform.platform(),
             "operation_report": result,
+            "grouped_operation_report": grouped_result,
         }, indent=2))
     return 0
 
