@@ -35,7 +35,22 @@ def run(binary: Path, operation: str, source: Path, output: Path, parameter: str
         text=True,
         capture_output=True,
     )
-    return json.loads(completed.stdout)
+    try:
+        outcome = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"{operation} returned invalid CLI JSON: {error}") from error
+    if not isinstance(outcome, dict):
+        raise RuntimeError(f"{operation} CLI response must be a JSON object")
+    preview = outcome.get("preview")
+    if not isinstance(preview, str):
+        raise RuntimeError(f"{operation} CLI response is missing its string preview report")
+    try:
+        report = json.loads(preview)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"{operation} preview contains invalid report JSON: {error}") from error
+    if not isinstance(report, dict):
+        raise RuntimeError(f"{operation} preview report must be a JSON object")
+    return report
 
 
 def main() -> int:
