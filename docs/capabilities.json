@@ -96,10 +96,12 @@
     },
     {
       "operation": "stream-typed-query",
-      "description": "CSV/TSV typed input is streamed into a temporary typed Parquet stage, or Parquet is read directly. Projection/filter mode supports up to eight typed predicates (AND by default or OR with filter_logic=any) and 32 nullable add/sub/mul/div expressions. Grouped mode supports up to eight Boolean/Int64/UInt64/Float64/UTF-8/categorical keys and 32 incremental count/sum/mean aggregates with null-aware semantics, Neumaier-compensated sums and Welford means. Aggregate cardinality is limited to 100,000 groups / estimated 64 MiB state; accounting charges encoded and retained keys plus aggregation/output overhead, but is not an OS memory sandbox and grouped state does not spill to disk. Both modes stream bounded output batches to Parquet/CSV/TSV and preserve input data. Delimited source limit 256 MiB, 8 MiB per record and 2 million rows; Parquet source limit 2 GiB, 512 MiB projected decoded bytes and 8,192 row groups; intermediate and final output each limited to 512 MiB.",
+      "description": "CSV/TSV sources are typed and staged through temporary Parquet; Parquet is queried directly. Projection/filter mode supports up to eight typed predicates (AND/OR), up to 32 arithmetic and typed string row expressions, and Parquet/CSV/TSV output. String expressions support literals, UTF-8/categorical columns, concat with null propagation, null-skipping coalesce, trim, Unicode lower/upper, whitespace collapse and literal replacement; expression trees are bounded to 128 nodes/16 levels and generated cells to 1 MiB. Grouped mode supports up to eight keys and 32 incremental count/sum/mean aggregations, bounded to 100,000 groups and estimated 64 MiB state. Limits include 256 MiB delimited input, 8 MiB/record, 2 million rows, 2 GiB Parquet input, 512 MiB projected decoded bytes and 512 MiB output. This is bounded batch processing, not an OS memory sandbox or unlimited out-of-core engine.",
       "status": "implemented-unverified",
-      "targets": ["x86_64-unknown-linux-gnu"],
-      "fixture_status": "The grouped mode adds end-to-end Parquet/CSV fixtures for typed group keys, null groups, null-skipping count/sum/mean, global aggregation, cancellation and source preservation, plus a large generated CSV reference benchmark in Integration. Verification is pending on this branch."
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "This change adds end-to-end CSV/TSV-to-CSV and CSV/TSV-to-Parquet fixtures for Unicode case mapping, trimming, concat null propagation, coalesce, categorical inputs, malformed references, >1 MiB cells, and no-overwrite. Hosted Check/Integration/native evidence pending."
     },
     {
       "operation": "stream-numeric-summary",
