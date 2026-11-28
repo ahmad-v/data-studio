@@ -1672,7 +1672,8 @@ fn stream_parquet_numeric_summary(
     }
     let file = std::fs::File::open(path)
         .map_err(|error| Error::input(format!("Could not open Parquet source: {error}")))?;
-    let initial_metadata = std::fs::metadata(path)
+    let initial_metadata = file
+        .metadata()
         .map_err(|error| Error::input(format!("Could not inspect Parquet source: {error}")))?;
     if !initial_metadata.is_file() {
         return Err(Error::input("Parquet source must be a regular file"));
@@ -1687,7 +1688,10 @@ fn stream_parquet_numeric_summary(
     let initial_modified = initial_metadata.modified().ok();
     job.check()?;
 
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(err)?;
+    let reader_file = file
+        .try_clone()
+        .map_err(|error| Error::input(format!("Could not reopen Parquet source: {error}")))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader_file).map_err(err)?;
     let schema = builder.schema();
     if schema.fields().is_empty() || schema.fields().len() > MAX_COLS {
         return Err(Error::input("Invalid Parquet column count"));
@@ -1841,10 +1845,16 @@ fn stream_parquet_numeric_summary(
         ));
     }
     drop(reader);
-    let final_metadata = std::fs::metadata(path)
+    let final_metadata = file
+        .metadata()
         .map_err(|error| Error::input(format!("Could not recheck Parquet source: {error}")))?;
+    let current_path_metadata = std::fs::metadata(path)
+        .map_err(|error| Error::input(format!("Could not recheck Parquet path: {error}")))?;
     if final_metadata.len() != initial_len
         || initial_modified.is_some_and(|modified| final_metadata.modified().ok() != Some(modified))
+        || current_path_metadata.len() != initial_len
+        || initial_modified
+            .is_some_and(|modified| current_path_metadata.modified().ok() != Some(modified))
     {
         return Err(Error::input(
             "Parquet source changed during summary; retry the operation",
