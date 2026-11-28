@@ -97,6 +97,7 @@ pub const OPERATIONS:&[Operation]=&[
  Operation{id:"correlation",label:"Pearson correlation",hint:"Enter x-column,y-column. Blank pairs excluded; numeric values must be finite."},
  Operation{id:"linear-regression",label:"Simple linear regression",hint:"Enter predictor,response. Fits an intercept and slope to finite numeric complete pairs."},
  Operation{id:"line-chart",label:"Line chart",hint:r#"Enter x-column,y-column or JSON {"x":"time","y":"signal","title":"…","x_axis":"…","y_axis":"…","width_mm":210,"height_mm":148}. Multi-series JSON: {"x":"time","series":["control","treatment"],"palette":"batlowS",…}. The current Data Studio renderer accepts qualitative batlowS only; Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Multi-series figures use distinct markers and line patterns. Writes a new vector .svg or .pdf; PDF sizes are in millimeters."#},
+ Operation{id:"error-bar-chart",label:"Uncertainty / error-bar chart",hint:r#"Parameter JSON: {"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"ci_low","upper":"ci_high"}],"palette":"batlowS","title":"Response","x_axis":"Dose (mg)","y_axis":"Mean response","width_mm":210,"height_mm":148}. Bounds must be finite and contain each estimate; missing rows are skipped. Writes new SVG or physical-size vector PDF."#},
  Operation{id:"scatter",label:"Scatter plot",hint:r#"Enter x-column,y-column or JSON with x, y, title, x_axis, y_axis, width_mm and height_mm. Multi-series JSON accepts x, series, palette and labels as in line-chart; palette is qualitative batlowS only. Localwright also bundles sequential and diverging maps that are not exposed by this chart yet. Uses distinct markers. Writes a new vector .svg or .pdf."#},
  Operation{id:"export",label:"Export",hint:"Export to .csv, .tsv or .parquet as text. For XLSX, enter a worksheet name or leave blank for the first sheet."}];
 #[derive(Debug)]
@@ -763,6 +764,171 @@ struct FigureParameters {
     width_mm: Option<f64>,
     /// Physical PDF height; ignored for SVG exports.
     height_mm: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorBarSeriesParameters {
+    label: String,
+    estimate: String,
+    lower: String,
+    upper: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ErrorBarFigureParameters {
+    x: String,
+    series: Vec<ErrorBarSeriesParameters>,
+    palette: Option<String>,
+    title: Option<String>,
+    x_axis: Option<String>,
+    y_axis: Option<String>,
+    width_mm: Option<f64>,
+    height_mm: Option<f64>,
+}
+
+fn error_bar_figure_dimensions(
+    request: &ErrorBarFigureParameters,
+) -> localwright_core::figure::FigureDimensions {
+    localwright_core::figure::FigureDimensions::new(
+        request.width_mm.unwrap_or(210.0),
+        request.height_mm.unwrap_or(148.0),
+    )
+}
+
+fn export_error_bar_figure(
+    table: &Table,
+    request: &ErrorBarFigureParameters,
+    output: &Path,
+    job: &Job,
+) -> Result<usize> {
+    use localwright_core::{
+        figure::{ErrorBarPoint, ErrorBarSeries, FigureLabels, Marker},
+        palettes::{palette, PaletteKind},
+    };
+
+    if request.series.is_empty() || request.series.len() > 12 {
+        return Err(Error::input(
+            "Uncertainty figures require 1–12 named series",
+        ));
+    }
+    let label_set = request
+        .series
+        .iter()
+        .map(|series| &series.label)
+        .collect::<std::collections::HashSet<_>>();
+    if label_set.len() != request.series.len() {
+        return Err(Error::input("Uncertainty series labels must be unique"));
+    }
+    let x_index = column(table, &request.x)?;
+    let columns = request
+        .series
+        .iter()
+        .map(|series| {
+            Ok((
+                column(table, &series.estimate)?,
+                column(table, &series.lower)?,
+                column(table, &series.upper)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let palette_name = request.palette.as_deref().unwrap_or("batlowS");
+    let colors = palette(palette_name)
+        .ok_or_else(|| Error::input(format!("Unknown scientific palette {palette_name:?}")))?;
+    if colors.kind() != PaletteKind::Qualitative {
+        return Err(Error::input(
+            "Error-bar figures require a qualitative palette",
+        ));
+    }
+    let mut points = vec![Vec::new(); request.series.len()];
+    let mut point_count = 0usize;
+    for (row_index, row) in table.rows.iter().enumerate() {
+        job.check()?;
+        let Some(x) = numeric_value(&row[x_index])? else {
+            continue;
+        };
+        for (index, (estimate_column, lower_column, upper_column)) in
+            columns.iter().copied().enumerate()
+        {
+            let (Some(estimate), Some(lower), Some(upper)) = (
+                numeric_value(&row[estimate_column])?,
+                numeric_value(&row[lower_column])?,
+                numeric_value(&row[upper_column])?,
+            ) else {
+                continue;
+            };
+            if lower > estimate || estimate > upper {
+                return Err(Error::input(format!(
+                    "Uncertainty bounds do not contain the estimate in row {} for series {:?}",
+                    row_index + 2,
+                    request.series[index].label
+                )));
+            }
+            point_count += 1;
+            if point_count > 10_000 {
+                return Err(Error::input(
+                    "Error-bar figure exceeds 10,000 complete points",
+                ));
+            }
+            points[index].push(ErrorBarPoint {
+                x,
+                estimate,
+                lower,
+                upper,
+            });
+        }
+    }
+    let markers = [
+        Marker::Circle,
+        Marker::Square,
+        Marker::Triangle,
+        Marker::Diamond,
+        Marker::Cross,
+    ];
+    let figures = request
+        .series
+        .iter()
+        .zip(&points)
+        .enumerate()
+        .map(|(index, (series, data))| {
+            Ok(ErrorBarSeries::new(
+                &series.label,
+                data,
+                colors.series_style_on_white(
+                    index,
+                    markers[index % markers.len()],
+                    index % 2 == 1,
+                )?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let labels = FigureLabels {
+        title: request
+            .title
+            .as_deref()
+            .unwrap_or("Estimate with uncertainty intervals"),
+        x_axis: request.x_axis.as_deref().unwrap_or(&table.headers[x_index]),
+        y_axis: request
+            .y_axis
+            .as_deref()
+            .unwrap_or("Estimate and uncertainty"),
+    };
+    if output.extension().and_then(|extension| extension.to_str()) == Some("pdf") {
+        job.check()?;
+        let pdf = localwright_core::figure::error_bar_series_pdf(
+            &figures,
+            error_bar_figure_dimensions(request),
+            labels,
+        )?;
+        write_bytes(output, &pdf)?;
+    } else {
+        let svg =
+            localwright_core::figure::error_bar_series_svg_labeled(&figures, 1000, 640, labels)?;
+        job.check()?;
+        write_bytes(output, svg.as_bytes())?;
+    }
+    Ok(point_count)
 }
 
 fn figure_dimensions(
@@ -1819,6 +1985,24 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
         "linear-regression" => {
             let (x, y) = column_pair(&t, &r.parameter)?;
             linear_regression(&t, x, y, &j)?
+        }
+        "error-bar-chart" => {
+            if !r.parameter.trim_start().starts_with('{') {
+                return Err(Error::input("Error-bar chart requires JSON parameters"));
+            }
+            if !matches!(
+                r.output
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some("svg" | "pdf")
+            ) {
+                return Err(Error::input("Expected .svg or .pdf"));
+            }
+            let request: ErrorBarFigureParameters = serde_json::from_str(&r.parameter)
+                .map_err(|error| Error::input(format!("Invalid error-bar figure JSON: {error}")))?;
+            let count = export_error_bar_figure(&t, &request, &r.output, &j)?;
+            written = Some(r.output);
+            format!("{count} estimate and uncertainty intervals plotted; incomplete rows skipped")
         }
         "scatter" | "line-chart" => {
             let request = if r.parameter.trim_start().starts_with('{') {
@@ -3955,6 +4139,66 @@ mod tests {
         assert!(scatter_svg.contains("treatment"));
         assert!(scatter_svg.contains(expected_first));
         assert!(scatter_svg.contains(expected_second));
+    }
+
+    #[test]
+    fn uncertainty_chart_renders_complete_intervals_and_preserves_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("uncertainty.csv");
+        let output = dir.path().join("uncertainty.svg");
+        let source = "dose,mean,lower,upper\n0,1,0.5,1.5\n1,2,1.5,2.5\n2,,,\n";
+        std::fs::write(&input, source).unwrap();
+        let result = handle(
+            Request {
+                operation: "error-bar-chart".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: r#"{"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"lower","upper":"upper"}],"palette":"batlowS","title":"Estimate","x_axis":"Dose","y_axis":"Mean and 95% CI"}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert!(result
+            .preview
+            .contains("2 estimate and uncertainty intervals"));
+        let chart = std::fs::read_to_string(&output).unwrap();
+        assert!(chart.contains("vertical bars show supplied lower and upper bounds"));
+        assert!(chart.contains("Mean and 95% CI"));
+        assert_eq!(chart.matches("stroke-width=\"1.5\"").count(), 2);
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), source);
+        assert!(handle(
+            Request {
+                operation: "error-bar-chart".into(),
+                input,
+                output,
+                parameter: r#"{"x":"dose","series":[{"label":"Treatment","estimate":"mean","lower":"lower","upper":"upper"}]}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn uncertainty_chart_rejects_inverted_bounds_without_creating_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("invalid-uncertainty.csv");
+        let output = dir.path().join("invalid-uncertainty.svg");
+        std::fs::write(&input, "x,mean,lower,upper\n0,1,1.5,0.5\n1,2,1,3\n").unwrap();
+        let error = handle(
+            Request {
+                operation: "error-bar-chart".into(),
+                input,
+                output: output.clone(),
+                parameter: r#"{"x":"x","series":[{"label":"Series","estimate":"mean","lower":"lower","upper":"upper"}]}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("do not contain the estimate"));
+        assert!(!output.exists());
     }
 
     #[test]

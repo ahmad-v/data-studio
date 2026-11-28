@@ -88,6 +88,7 @@ Alpha source is on GitHub. The initial Rust integration checks ran on Linux x86_
 | correlation | Pearson coefficient on complete numeric pairs | Linux fixture-tested |
 | line-chart | Labeled vector SVG or PDF lines in table order; palette samples have at least 3:1 contrast against white, with accessible marker and dash styles; legacy and JSON parameters; multi-series support | Linux figure fixtures passed; PDF single/multi export, dimension bounds and no-overwrite test passed locally |
 | scatter | Labeled scatter SVG or PDF; palette samples have at least 3:1 contrast against white, with accessible marker styles; legacy and JSON parameters; multi-series support | Linux figure fixtures passed; PDF single/multi export, dimension bounds and no-overwrite test passed locally |
+| error-bar-chart | Shared-axis SVG/vector PDF from finite estimate and lower/upper columns; bounds must contain estimates; incomplete rows are skipped; palette and marker distinguish series | Two native route tests passed locally, covering rendering, no-overwrite, source preservation, incomplete rows and invalid intervals; hosted integration and five-target verification pending |
 
 ## Known gaps
 
