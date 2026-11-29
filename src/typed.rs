@@ -8600,6 +8600,10 @@ impl TypedTable {
                 })
                 .collect::<Vec<_>>()),
         );
+        // Materialized workspace sorting does not spill to disk. Keep the
+        // report shape consistent with the delimited external-sort route.
+        object.insert("external_sort_run_count".into(), serde_json::json!(0));
+        object.insert("external_sort_spool_bytes".into(), serde_json::json!(0));
         Ok(report)
     }
 
