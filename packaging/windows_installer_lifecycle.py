@@ -124,6 +124,9 @@ def exercise_family(kind: str, older: Path, newer: Path, app: str, target: str,
     if json.loads(settings.read_text(encoding="utf-8")) != preferences or sentinel.read_text(encoding="utf-8") != "preserve-me\n":
         raise RuntimeError("application launch did not preserve user settings and data")
 
+    installed_payload_bytes = sum(
+        path.stat().st_size for path in executable.parent.rglob("*") if path.is_file()
+    )
     if kind == "msi":
         install_msi(newer, install_dir, evidence / "msi-upgrade-v2.log", env)
         installed_version = msi_property_from_registry(new_code)
@@ -142,6 +145,7 @@ def exercise_family(kind: str, older: Path, newer: Path, app: str, target: str,
         "new_package_architecture": second_arch, "upgrade_versions": [first_version, second_version],
         "installed_executable": str(executable), "representative_operation": operation,
         "gui_visible_window": "passed", "upgrade": "versioned 0.1.0 to 0.1.1 passed",
+        "installed_payload_bytes": installed_payload_bytes,
         "uninstall": "application payload removed", "user_data_preserved": True,
         "offline_smoke": (
             "passed with per-executable outbound firewall block"
