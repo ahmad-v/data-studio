@@ -54,3 +54,13 @@ cleaned. It is an observed Linux x64 benchmark, not an OS resource sandbox or a
 claim of generalized out-of-core joins/sorting. CI runs it in the Integration
 workflow; preserve that output as the actual evidence for each verified code
 head.
+
+Local Linux x86_64 measurement on 2026-11-30 for code head `09709a9`: 240,000
+rows, 2,280,012-byte CSV and 2,734,033-byte Parquet input; 120,001 groups;
+1 MiB configured group-state budget; 88 spill runs; 35,285,405 serialized spill
+bytes and 43,470,848 observed peak temporary-file bytes; 44,004 KiB sampled
+peak child RSS; 4.887 seconds; 2,400,081-byte output. All aggregate values
+matched the independent reference, the source hash was unchanged, and the
+private scratch directory was empty after completion. This is a single local
+development measurement; hosted Integration and other-platform behavior remain
+separate verification.
