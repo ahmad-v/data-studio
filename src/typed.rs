@@ -5795,7 +5795,8 @@ impl TypedTable {
             .with_batch_size(stream_join_batch_size(probe, request.memory_budget_bytes))
             .build()
             .map_err(|error| Error::input(format!("Could not decode typed join probe: {error}")))?;
-        let (output_rows, output_bytes) = write_new(output, |file| {
+        let mut output_metrics = None;
+        write_new(output, |file| {
             let limited = OutputLimitWriter {
                 file,
                 bytes_written: 0,
@@ -5945,8 +5946,11 @@ impl TypedTable {
                     "Typed join exceeded its combined temporary-storage budget",
                 ));
             }
-            output_sink.finish(job)
+            output_metrics = Some(output_sink.finish(job)?);
+            Ok(())
         })?;
+        let (output_rows, output_bytes) = output_metrics
+            .ok_or_else(|| Error::input("Typed join did not finalize its output metrics"))?;
         let temporary_bytes = staged_bytes.saturating_add(spool.peak_database_bytes);
         job.progress(input_rows, input_rows);
         Ok(serde_json::json!({
