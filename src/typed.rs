@@ -2444,9 +2444,7 @@ impl StreamAggregateAccumulator {
                             Error::new(ErrorKind::Limit, "Grouped Int64 sum overflowed")
                         })?;
                     }
-                    _ => {
-                        return Err(Error::input("Grouped sum input type changed while reading"))
-                    }
+                    _ => return Err(Error::input("Grouped sum input type changed while reading")),
                 },
                 Scalar::UInt64(incoming) => match value {
                     None => *value = Some(Scalar::UInt64(incoming)),
@@ -2455,9 +2453,7 @@ impl StreamAggregateAccumulator {
                             Error::new(ErrorKind::Limit, "Grouped UInt64 sum overflowed")
                         })?;
                     }
-                    _ => {
-                        return Err(Error::input("Grouped sum input type changed while reading"))
-                    }
+                    _ => return Err(Error::input("Grouped sum input type changed while reading")),
                 },
                 Scalar::Float64(incoming) if incoming.is_finite() => {
                     if value.is_none() {
@@ -10696,8 +10692,8 @@ mod tests {
         )
         .unwrap();
 
-        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
-            .unwrap();
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap()).unwrap();
         assert_eq!(reader.schema().field(1).data_type(), &DataType::UInt64);
         let batch = reader.build().unwrap().next().unwrap().unwrap();
         let groups = batch
@@ -10740,8 +10736,8 @@ mod tests {
             &Job::new(),
         )
         .unwrap();
-        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&signed_output).unwrap())
-            .unwrap();
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&signed_output).unwrap()).unwrap();
         assert_eq!(reader.schema().field(1).data_type(), &DataType::Int64);
         let batch = reader.build().unwrap().next().unwrap().unwrap();
         let groups = batch
@@ -10771,11 +10767,7 @@ mod tests {
             let source_csv = directory.path().join(format!("{name}.csv"));
             let source_parquet = directory.path().join(format!("{name}.parquet"));
             let output = directory.path().join(format!("{name}-overflow.parquet"));
-            std::fs::write(
-                &source_csv,
-                format!("group,value\nA,{first}\nA,{second}\n"),
-            )
-            .unwrap();
+            std::fs::write(&source_csv, format!("group,value\nA,{first}\nA,{second}\n")).unwrap();
             TypedTable::stream_import_delimited_to_parquet(
                 &source_csv,
                 b',',
