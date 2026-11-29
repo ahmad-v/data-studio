@@ -10306,23 +10306,53 @@ mod tests {
         let output = directory.path().join("ordered-groups-result.parquet");
         std::fs::write(
             &source_csv,
-            "group,word,enabled,category\nA,pear,true,zeta\nA,apple,false,alpha\nA,mango,true,beta\nB,z,true,omega\nB,a,false,delta\nC,,,\n",
+            concat!(
+                "group,word,enabled,category\n",
+                "A,pear,true,zeta\n",
+                "A,apple,false,alpha\n",
+                "A,mango,true,beta\n",
+                "B,z,true,omega\n",
+                "B,a,false,delta\n",
+                "C,,,\n",
+            ),
         )
         .unwrap();
+        let schema = json!({
+            "overrides": {
+                "group": "string",
+                "word": "string",
+                "enabled": "boolean",
+                "category": "categorical",
+            }
+        })
+        .to_string();
         TypedTable::stream_import_delimited_to_parquet(
             &source_csv,
             b',',
             &source_parquet,
-            r#"{"overrides":{"group":"string","word":"string","enabled":"boolean","category":"categorical"}}"#,
+            &schema,
             &Job::new(),
         )
         .unwrap();
 
+        let query = json!({
+            "columns": [],
+            "group_by": ["group"],
+            "aggregations": [
+                {"name": "first_word", "column": "word", "function": "min"},
+                {"name": "last_word", "column": "word", "function": "max"},
+                {"name": "least_enabled", "column": "enabled", "function": "min"},
+                {"name": "most_enabled", "column": "enabled", "function": "max"},
+                {"name": "first_category", "column": "category", "function": "min"},
+                {"name": "last_category", "column": "category", "function": "max"},
+            ]
+        })
+        .to_string();
         let report = TypedTable::stream_typed_query_to_output(
             &source_parquet,
             &output,
             b',',
-            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"first_word","column":"word","function":"min"},{"name":"last_word","column":"word","function":"max"},{"name":"least_enabled","column":"enabled","function":"min"},{"name":"most_enabled","column":"enabled","function":"max"},{"name":"first_category","column":"category","function":"min"},{"name":"last_category","column":"category","function":"max"}]}"#,
+            &query,
             &Job::new(),
         )
         .unwrap();
