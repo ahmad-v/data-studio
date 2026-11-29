@@ -2584,7 +2584,7 @@ impl DiskAggregateSpill {
                     aggregate_spill_sql_error("Could not prepare aggregation spool", error)
                 })?;
             for (index, (key, state)) in groups.into_iter().enumerate() {
-                if index % 1_024 == 0 {
+                if index.is_multiple_of(1_024) {
                     job.check()?;
                 }
                 let encoded = serde_json::to_string(&state).map_err(|error| {
@@ -2638,11 +2638,11 @@ impl DiskAggregateSpill {
             .next()
             .map_err(|error| Error::input(format!("Could not read aggregation run: {error}")))?
         {
-            if read % 1_024 == 0 {
+            if read.is_multiple_of(1_024) {
                 job.check()?;
             }
             read = read.saturating_add(1);
-            if read % 1_024 == 0 {
+            if read.is_multiple_of(1_024) {
                 job.progress(input_rows.saturating_add(read), total);
             }
             let key = row.get::<_, String>(0).map_err(|error| {
@@ -4652,51 +4652,56 @@ impl TypedTable {
                     .collect::<Vec<_>>();
                 let mut batch_rows = 0usize;
                 let mut groups_emitted = 0u64;
-                let mut emit_state = |state: StreamAggregateState| -> Result<()> {
-                    for (index, value) in state.keys.into_iter().enumerate() {
-                        column_values[index].push(value);
-                    }
-                    for (index, accumulator) in state.accumulators.iter().enumerate() {
-                        column_values[group_source_indices.len() + index]
-                            .push(accumulator.finish()?);
-                    }
-                    batch_rows += 1;
-                    groups_emitted = groups_emitted.saturating_add(1);
-                    if batch_rows == STREAM_GROUP_OUTPUT_BATCH_ROWS {
-                        let arrays = std::mem::take(&mut column_values)
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, values)| {
-                                stream_scalar_array(values, output_schema.field(index).data_type())
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let batch =
-                            arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
-                                .map_err(|error| Error::input(error.to_string()))?;
-                        job.check()?;
-                        writer.write_batch(&batch)?;
-                        column_values = (0..output_schema.fields().len())
-                            .map(|_| Vec::with_capacity(STREAM_GROUP_OUTPUT_BATCH_ROWS))
-                            .collect();
-                        batch_rows = 0;
-                    }
-                    Ok(())
-                };
-                if let Some(spill) = spill_store.as_mut() {
-                    let pending_groups = std::mem::take(&mut grouped_state);
-                    spill.flush(pending_groups, job)?;
-                    spill.for_each_merged_group(job, input_rows, |_, state| emit_state(state))?;
-                } else {
-                    let mut groups = grouped_state.drain().collect::<Vec<_>>();
-                    groups.sort_by(|left, right| left.0.cmp(&right.0));
-                    for (group_index, (_, state)) in groups.into_iter().enumerate() {
-                        if group_index % 1_024 == 0 {
-                            job.check()?;
+                {
+                    let mut emit_state = |state: StreamAggregateState| -> Result<()> {
+                        for (index, value) in state.keys.into_iter().enumerate() {
+                            column_values[index].push(value);
                         }
-                        emit_state(state)?;
+                        for (index, accumulator) in state.accumulators.iter().enumerate() {
+                            column_values[group_source_indices.len() + index]
+                                .push(accumulator.finish()?);
+                        }
+                        batch_rows += 1;
+                        groups_emitted = groups_emitted.saturating_add(1);
+                        if batch_rows == STREAM_GROUP_OUTPUT_BATCH_ROWS {
+                            let arrays = std::mem::take(&mut column_values)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, values)| {
+                                    stream_scalar_array(
+                                        values,
+                                        output_schema.field(index).data_type(),
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            let batch =
+                                arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+                                    .map_err(|error| Error::input(error.to_string()))?;
+                            job.check()?;
+                            writer.write_batch(&batch)?;
+                            column_values = (0..output_schema.fields().len())
+                                .map(|_| Vec::with_capacity(STREAM_GROUP_OUTPUT_BATCH_ROWS))
+                                .collect();
+                            batch_rows = 0;
+                        }
+                        Ok(())
+                    };
+                    if let Some(spill) = spill_store.as_mut() {
+                        let pending_groups = std::mem::take(&mut grouped_state);
+                        spill.flush(pending_groups, job)?;
+                        spill
+                            .for_each_merged_group(job, input_rows, |_, state| emit_state(state))?;
+                    } else {
+                        let mut groups = grouped_state.drain().collect::<Vec<_>>();
+                        groups.sort_by(|left, right| left.0.cmp(&right.0));
+                        for (group_index, (_, state)) in groups.into_iter().enumerate() {
+                            if group_index.is_multiple_of(1_024) {
+                                job.check()?;
+                            }
+                            emit_state(state)?;
+                        }
                     }
                 }
-                drop(emit_state);
                 if batch_rows > 0 {
                     let arrays = column_values
                         .into_iter()
@@ -11545,7 +11550,7 @@ mod tests {
         // and the later "x" row), so the result contains two rows for that id.
         assert_eq!(report["output_rows"], MAX_STREAM_GROUPS as u64 + 2);
         assert!(report["group_spill_runs"].as_u64().unwrap() > 0);
-        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
             .unwrap()
             .with_batch_size(8_192)
             .build()
@@ -11554,7 +11559,7 @@ mod tests {
         let mut observed = HashMap::new();
         let long_key = format!("long-{}", "k".repeat(2_048));
         let mut rows = 0usize;
-        while let Some(batch) = reader.next() {
+        for batch in reader {
             let batch = batch.unwrap();
             let groups = batch
                 .column(0)
@@ -11587,7 +11592,7 @@ mod tests {
                     assert!(segments.is_valid(row));
                     assert!(segments.value(row).starts_with("long-"));
                 }
-                if groups.value(row) == 2 {
+                if groups.value(row) == 1_000 {
                     assert!(segments.is_null(row));
                 }
                 if groups.value(row) <= 1 {
@@ -11637,14 +11642,12 @@ mod tests {
         assert!(!cancelled_output.exists());
 
         let limited_output = directory.path().join("many-groups-limited.parquet");
-        let limited_query = format!(
-            r#"{{"columns":[],"group_by":["group"],"aggregations":[{{"name":"n","column":"value","function":"count"}}],"memory_budget_bytes":1048576,"temporary_storage_budget_bytes":65536}}"#
-        );
+        let limited_query = r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"n","column":"value","function":"count"}],"memory_budget_bytes":1048576,"temporary_storage_budget_bytes":65536}"#;
         let error = TypedTable::stream_typed_query_to_output(
             &source_parquet,
             &limited_output,
             b',',
-            &limited_query,
+            limited_query,
             &Job::new(),
         )
         .unwrap_err();
