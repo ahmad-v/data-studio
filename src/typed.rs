@@ -33,6 +33,7 @@ const MAX_STREAM_EXPORT_ROWS: u64 = 2_000_000;
 const MAX_STREAM_EXPORT_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_TYPED_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_TYPED_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_STREAM_STRING_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STREAM_GROUPS: usize = 100_000;
 const MAX_STREAM_GROUPED_STATE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -440,7 +441,7 @@ pub(crate) enum NumericExpr {
 
 /// Bounded string expression for typed pipelines. Null input semantics are
 /// explicit: concatenation propagates nulls, while `coalesce` skips them.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum StringExpr {
     Literal {
@@ -1673,6 +1674,9 @@ struct StreamTypedQueryRequest {
     filter_logic: StreamFilterLogic,
     #[serde(default)]
     expressions: Vec<StreamArithmeticExpression>,
+    /// Composable bounded string expressions evaluated directly on batches.
+    #[serde(default)]
+    string_expressions: Vec<StreamStringExpression>,
     #[serde(default)]
     group_by: Vec<String>,
     #[serde(default)]
@@ -1915,6 +1919,13 @@ struct StreamArithmeticExpression {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamStringExpression {
+    name: String,
+    expression: StringExpr,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum StreamArithmeticOperand {
     Column(String),
@@ -1940,6 +1951,366 @@ struct StreamArithmeticExpressionPlan {
     left: ResolvedArithmeticOperand,
     right: ResolvedArithmeticOperand,
     source: String,
+}
+
+struct StreamStringExpressionPlan {
+    name: String,
+    expression: ResolvedStreamStringExpr,
+    source: String,
+}
+
+enum ResolvedStreamStringExpr {
+    Literal(String),
+    Column {
+        index: usize,
+    },
+    Concat(Vec<Self>),
+    Coalesce(Vec<Self>),
+    Trim(Box<Self>),
+    Lower(Box<Self>),
+    Upper(Box<Self>),
+    CollapseWhitespace(Box<Self>),
+    ReplaceLiteral {
+        value: Box<Self>,
+        find: String,
+        replace: String,
+    },
+}
+
+impl ResolvedStreamStringExpr {
+    fn evaluate(
+        &self,
+        batch: &arrow_array::RecordBatch,
+        row: usize,
+        byte_limit: usize,
+    ) -> Result<Option<String>> {
+        let checked = |value: String| {
+            if value.len() <= byte_limit {
+                Ok(Some(value))
+            } else {
+                Err(Error::new(
+                    ErrorKind::Limit,
+                    "Streaming string expression cell exceeds the 1 MiB limit",
+                ))
+            }
+        };
+        match self {
+            Self::Literal(value) => checked(value.clone()),
+            Self::Column { index } => {
+                let array = batch.column(*index);
+                if array.is_null(row) {
+                    return Ok(None);
+                }
+                let text = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| Error::input("Streaming string input is not UTF-8"))?
+                    .value(row);
+                if text.len() > byte_limit {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "Streaming string source cell exceeds the 1 MiB limit",
+                    ));
+                }
+                Ok(Some(text.to_owned()))
+            }
+            Self::Concat(values) => {
+                let mut output = String::new();
+                for expression in values {
+                    let Some(value) = expression.evaluate(batch, row, byte_limit)? else {
+                        return Ok(None);
+                    };
+                    let size = output
+                        .len()
+                        .checked_add(value.len())
+                        .filter(|size| *size <= byte_limit)
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "Streaming string expression cell exceeds the 1 MiB limit",
+                            )
+                        })?;
+                    output.reserve(size.saturating_sub(output.len()));
+                    output.push_str(&value);
+                }
+                Ok(Some(output))
+            }
+            Self::Coalesce(values) => {
+                for expression in values {
+                    if let Some(value) = expression.evaluate(batch, row, byte_limit)? {
+                        return Ok(Some(value));
+                    }
+                }
+                Ok(None)
+            }
+            Self::Trim(value) => value
+                .evaluate(batch, row, byte_limit)?
+                .map(|text| checked(text.trim().to_owned()))
+                .transpose()
+                .map(Option::flatten),
+            Self::Lower(value) => value
+                .evaluate(batch, row, byte_limit)?
+                .map(|text| bounded_case_transform(&text, false, byte_limit))
+                .transpose(),
+            Self::Upper(value) => value
+                .evaluate(batch, row, byte_limit)?
+                .map(|text| bounded_case_transform(&text, true, byte_limit))
+                .transpose(),
+            Self::CollapseWhitespace(value) => value
+                .evaluate(batch, row, byte_limit)?
+                .map(|text| {
+                    let mut output = String::new();
+                    for (index, part) in text.split_whitespace().enumerate() {
+                        if index > 0 {
+                            push_bounded(&mut output, " ", byte_limit)?;
+                        }
+                        push_bounded(&mut output, part, byte_limit)?;
+                    }
+                    Ok(Some(output))
+                })
+                .transpose()
+                .map(Option::flatten),
+            Self::ReplaceLiteral {
+                value,
+                find,
+                replace,
+            } => value
+                .evaluate(batch, row, byte_limit)?
+                .map(|text| {
+                    let mut output = String::new();
+                    let mut remaining = text.as_str();
+                    while let Some(position) = remaining.find(find) {
+                        push_bounded(&mut output, &remaining[..position], byte_limit)?;
+                        push_bounded(&mut output, replace, byte_limit)?;
+                        remaining = &remaining[position + find.len()..];
+                    }
+                    push_bounded(&mut output, remaining, byte_limit)?;
+                    Ok(Some(output))
+                })
+                .transpose()
+                .map(Option::flatten),
+        }
+    }
+}
+
+fn push_bounded(output: &mut String, value: &str, byte_limit: usize) -> Result<()> {
+    let size = output
+        .len()
+        .checked_add(value.len())
+        .filter(|size| *size <= byte_limit)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "Streaming string expression cell exceeds the 1 MiB limit",
+            )
+        })?;
+    output.reserve(size.saturating_sub(output.len()));
+    output.push_str(value);
+    Ok(())
+}
+
+fn bounded_case_transform(value: &str, uppercase: bool, byte_limit: usize) -> Result<String> {
+    let mut output = String::new();
+    for character in value.chars() {
+        if uppercase {
+            for mapped in character.to_uppercase() {
+                let mut encoded = [0; 4];
+                push_bounded(&mut output, mapped.encode_utf8(&mut encoded), byte_limit)?;
+            }
+        } else {
+            for mapped in character.to_lowercase() {
+                let mut encoded = [0; 4];
+                push_bounded(&mut output, mapped.encode_utf8(&mut encoded), byte_limit)?;
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn resolve_stream_string_expression(
+    expression: &StringExpr,
+    schema: &Schema,
+    needed: &mut Vec<usize>,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<ResolvedStreamStringExpr> {
+    *nodes = nodes
+        .checked_add(1)
+        .filter(|count| *count <= MAX_STRING_EXPRESSION_NODES)
+        .ok_or_else(|| Error::input("String expression exceeds the 128-node limit"))?;
+    if depth > MAX_STRING_EXPRESSION_DEPTH {
+        return Err(Error::input(
+            "String expression exceeds the 16-level depth limit",
+        ));
+    }
+    Ok(match expression {
+        StringExpr::Literal { value } => {
+            if value.len() > MAX_STRING_EXPRESSION_LITERAL_BYTES {
+                return Err(Error::input("String expression literal exceeds 16 KiB"));
+            }
+            ResolvedStreamStringExpr::Literal(value.clone())
+        }
+        StringExpr::Column { name } => {
+            let index = schema
+                .index_of(name)
+                .map_err(|_| Error::input(format!("Unknown string expression column: {name:?}")))?;
+            match schema.field(index).data_type() {
+                DataType::Utf8 => {}
+                DataType::Dictionary(_, value) if value.as_ref() == &DataType::Utf8 => {}
+                _ => {
+                    return Err(Error::input(format!(
+                        "String expression column {name:?} must be UTF-8 or categorical"
+                    )))
+                }
+            }
+            if !needed.contains(&index) {
+                needed.push(index);
+            }
+            ResolvedStreamStringExpr::Column { index }
+        }
+        StringExpr::Concat { values } | StringExpr::Coalesce { values } => {
+            if !(2..=32).contains(&values.len()) {
+                return Err(Error::input(
+                    "String expression concat/coalesce requires 2–32 operands",
+                ));
+            }
+            let resolved = values
+                .iter()
+                .map(|value| {
+                    resolve_stream_string_expression(value, schema, needed, depth + 1, nodes)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if matches!(expression, StringExpr::Concat { .. }) {
+                ResolvedStreamStringExpr::Concat(resolved)
+            } else {
+                ResolvedStreamStringExpr::Coalesce(resolved)
+            }
+        }
+        StringExpr::Trim { value } => ResolvedStreamStringExpr::Trim(Box::new(
+            resolve_stream_string_expression(value, schema, needed, depth + 1, nodes)?,
+        )),
+        StringExpr::Lower { value } => ResolvedStreamStringExpr::Lower(Box::new(
+            resolve_stream_string_expression(value, schema, needed, depth + 1, nodes)?,
+        )),
+        StringExpr::Upper { value } => ResolvedStreamStringExpr::Upper(Box::new(
+            resolve_stream_string_expression(value, schema, needed, depth + 1, nodes)?,
+        )),
+        StringExpr::CollapseWhitespace { value } => {
+            ResolvedStreamStringExpr::CollapseWhitespace(Box::new(
+                resolve_stream_string_expression(value, schema, needed, depth + 1, nodes)?,
+            ))
+        }
+        StringExpr::ReplaceLiteral {
+            value,
+            find,
+            replace,
+        } => {
+            if find.is_empty()
+                || find.chars().count() > 1024
+                || replace.len() > MAX_STRING_EXPRESSION_LITERAL_BYTES
+            {
+                return Err(Error::input("String replacement needs a nonempty search (up to 1,024 characters) and replacement up to 16 KiB"));
+            }
+            ResolvedStreamStringExpr::ReplaceLiteral {
+                value: Box::new(resolve_stream_string_expression(
+                    value,
+                    schema,
+                    needed,
+                    depth + 1,
+                    nodes,
+                )?),
+                find: find.clone(),
+                replace: replace.clone(),
+            }
+        }
+    })
+}
+
+fn remap_stream_string_expression(
+    expression: ResolvedStreamStringExpr,
+    source_columns: &[usize],
+) -> Result<ResolvedStreamStringExpr> {
+    Ok(match expression {
+        ResolvedStreamStringExpr::Literal(value) => ResolvedStreamStringExpr::Literal(value),
+        ResolvedStreamStringExpr::Column { index } => ResolvedStreamStringExpr::Column {
+            index: source_columns
+                .iter()
+                .position(|source| *source == index)
+                .ok_or_else(|| {
+                    Error::input("String input is unavailable in projected record batch")
+                })?,
+        },
+        ResolvedStreamStringExpr::Concat(values) => ResolvedStreamStringExpr::Concat(
+            values
+                .into_iter()
+                .map(|value| remap_stream_string_expression(value, source_columns))
+                .collect::<Result<_>>()?,
+        ),
+        ResolvedStreamStringExpr::Coalesce(values) => ResolvedStreamStringExpr::Coalesce(
+            values
+                .into_iter()
+                .map(|value| remap_stream_string_expression(value, source_columns))
+                .collect::<Result<_>>()?,
+        ),
+        ResolvedStreamStringExpr::Trim(value) => ResolvedStreamStringExpr::Trim(Box::new(
+            remap_stream_string_expression(*value, source_columns)?,
+        )),
+        ResolvedStreamStringExpr::Lower(value) => ResolvedStreamStringExpr::Lower(Box::new(
+            remap_stream_string_expression(*value, source_columns)?,
+        )),
+        ResolvedStreamStringExpr::Upper(value) => ResolvedStreamStringExpr::Upper(Box::new(
+            remap_stream_string_expression(*value, source_columns)?,
+        )),
+        ResolvedStreamStringExpr::CollapseWhitespace(value) => {
+            ResolvedStreamStringExpr::CollapseWhitespace(Box::new(remap_stream_string_expression(
+                *value,
+                source_columns,
+            )?))
+        }
+        ResolvedStreamStringExpr::ReplaceLiteral {
+            value,
+            find,
+            replace,
+        } => ResolvedStreamStringExpr::ReplaceLiteral {
+            value: Box::new(remap_stream_string_expression(*value, source_columns)?),
+            find,
+            replace,
+        },
+    })
+}
+
+/// Cast categorical dictionary columns to UTF-8 only for expression evaluation;
+/// the projected source columns retain their original Arrow types.
+fn utf8_expression_batch(batch: &arrow_array::RecordBatch) -> Result<arrow_array::RecordBatch> {
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut arrays = Vec::with_capacity(batch.num_columns());
+    for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
+        if matches!(array.data_type(), DataType::Dictionary(_, value) if value.as_ref() == &DataType::Utf8)
+        {
+            let mut metadata = field.metadata().clone();
+            metadata.insert("localwright.logical_type".into(), "categorical".into());
+            fields.push(
+                Field::new(field.name(), DataType::Utf8, field.is_nullable())
+                    .with_metadata(metadata),
+            );
+            arrays.push(arrow_cast::cast(array, &DataType::Utf8).map_err(|error| {
+                Error::input(format!(
+                    "Could not decode categorical string expression input: {error}"
+                ))
+            })?);
+        } else {
+            fields.push(field.as_ref().clone());
+            arrays.push(array.clone());
+        }
+    }
+    arrow_array::RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            batch.schema().metadata().clone(),
+        )),
+        arrays,
+    )
+    .map_err(|error| Error::input(error.to_string()))
 }
 
 fn remap_arithmetic_operand(
@@ -2085,18 +2456,24 @@ impl TypedTable {
             ));
         }
         const MAX_STREAM_EXPRESSIONS: usize = 32;
+        const MAX_STREAM_STRING_EXPRESSIONS: usize = 32;
+        const MAX_STREAM_ROW_EXPRESSIONS: usize = 32;
         let grouped = !request.aggregations.is_empty();
-        if (request.columns.len() + request.expressions.len() == 0 && !grouped)
-            || request.columns.len() + request.expressions.len() > MAX_COLS
+        let row_expression_count = request.expressions.len() + request.string_expressions.len();
+        if (request.columns.len() + row_expression_count == 0 && !grouped)
+            || request.columns.len() + row_expression_count > MAX_COLS
             || request.expressions.len() > MAX_STREAM_EXPRESSIONS
+            || request.string_expressions.len() > MAX_STREAM_STRING_EXPRESSIONS
+            || row_expression_count > MAX_STREAM_ROW_EXPRESSIONS
         {
             return Err(Error::input(format!(
-                "Select at least one output and no more than {MAX_COLS} columns, including at most {MAX_STREAM_EXPRESSIONS} expressions"
+                "Select at least one output and no more than {MAX_COLS} columns, including at most {MAX_STREAM_ROW_EXPRESSIONS} total row expressions"
             )));
         }
         if grouped
             && (!request.columns.is_empty()
                 || !request.expressions.is_empty()
+                || !request.string_expressions.is_empty()
                 || request.group_by.len() > 8
                 || request.aggregations.len() > 32)
         {
@@ -2112,11 +2489,9 @@ impl TypedTable {
         let filter_logic = request.filter_logic;
         let mut requested_filters = request.filter.into_iter().collect::<Vec<_>>();
         requested_filters.extend(request.filters);
-        if (requested_filters.is_empty() && !grouped)
-            || requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS
-        {
+        if requested_filters.len() > MAX_WORKSPACE_QUERY_FILTERS {
             return Err(Error::input(format!(
-                "Choose between 1 and {MAX_WORKSPACE_QUERY_FILTERS} typed filters (or omit filters for a grouped aggregation)"
+                "Choose no more than {MAX_WORKSPACE_QUERY_FILTERS} typed filters"
             )));
         }
         let metadata = std::fs::metadata(input)
@@ -2157,6 +2532,7 @@ impl TypedTable {
         let mut output_column_names = Vec::with_capacity(
             request.columns.len()
                 + request.expressions.len()
+                + request.string_expressions.len()
                 + request.group_by.len()
                 + request.aggregations.len(),
         );
@@ -2262,6 +2638,32 @@ impl TypedTable {
                     "{}({:?},{:?})",
                     expression.op, expression.left, expression.right
                 ),
+            });
+            output_column_names.push(expression.name.clone());
+        }
+        let mut string_expression_sources = Vec::with_capacity(request.string_expressions.len());
+        for expression in &request.string_expressions {
+            validate_column_name(&expression.name)?;
+            if source_schema.index_of(&expression.name).is_ok()
+                || !output_names.insert(expression.name.clone())
+            {
+                return Err(Error::input(format!(
+                    "String expression output column {:?} conflicts with another column",
+                    expression.name
+                )));
+            }
+            let mut nodes = 0;
+            let resolved = resolve_stream_string_expression(
+                &expression.expression,
+                &source_schema,
+                &mut needed,
+                1,
+                &mut nodes,
+            )?;
+            string_expression_sources.push(StreamStringExpressionPlan {
+                name: expression.name.clone(),
+                expression: resolved,
+                source: serde_json::to_string(&expression.expression)?,
             });
             output_column_names.push(expression.name.clone());
         }
@@ -2381,6 +2783,16 @@ impl TypedTable {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let string_expressions = string_expression_sources
+            .into_iter()
+            .map(|plan| {
+                Ok(StreamStringExpressionPlan {
+                    name: plan.name,
+                    expression: remap_stream_string_expression(plan.expression, &needed)?,
+                    source: plan.source,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let predicates = predicate_sources
             .into_iter()
             .map(
@@ -2476,6 +2888,13 @@ impl TypedTable {
             output_fields.push(
                 Field::new(&expression.name, DataType::Float64, true).with_metadata(metadata),
             );
+        }
+        for expression in &string_expressions {
+            let mut metadata = std::collections::HashMap::new();
+            metadata.insert("localwright.logical_type".into(), "string".into());
+            metadata.insert("localwright.expression".into(), expression.source.clone());
+            output_fields
+                .push(Field::new(&expression.name, DataType::Utf8, true).with_metadata(metadata));
         }
         if grouped {
             for aggregation in &request.aggregations {
@@ -2713,6 +3132,36 @@ impl TypedTable {
                     }
                     output_arrays.push(Arc::new(Float64Array::from(values)) as ArrayRef);
                 }
+                if !string_expressions.is_empty() {
+                    let expression_batch = utf8_expression_batch(&filtered)?;
+                    let mut string_batch_bytes = 0usize;
+                    for expression in &string_expressions {
+                        let mut values = Vec::with_capacity(filtered.num_rows());
+                        for row in 0..filtered.num_rows() {
+                            if row % 1_024 == 0 {
+                                job.check()?;
+                            }
+                            let value = expression.expression.evaluate(
+                                &expression_batch,
+                                row,
+                                MAX_STRING_EXPRESSION_CELL_BYTES,
+                            )?;
+                            if let Some(text) = &value {
+                                string_batch_bytes = string_batch_bytes
+                                    .checked_add(text.len())
+                                    .filter(|bytes| *bytes <= MAX_STREAM_STRING_BATCH_BYTES)
+                                    .ok_or_else(|| {
+                                        Error::new(
+                                            ErrorKind::Limit,
+                                            "Streaming string expression batch exceeds the 32 MiB generated-text budget",
+                                        )
+                                    })?;
+                            }
+                            values.push(value);
+                        }
+                        output_arrays.push(Arc::new(StringArray::from(values)) as ArrayRef);
+                    }
+                }
                 let projected =
                     arrow_array::RecordBatch::try_new(output_schema.clone(), output_arrays)
                         .map_err(|error| Error::input(error.to_string()))?;
@@ -2778,6 +3227,7 @@ impl TypedTable {
             "output_bytes":output_bytes,
             "projected_columns":output_column_names,
             "expressions":expressions.iter().map(|expression| expression.source.clone()).collect::<Vec<_>>(),
+            "string_expressions":string_expressions.iter().map(|expression| expression.source.clone()).collect::<Vec<_>>(),
             "predicate_columns":predicates.iter().map(|predicate| predicate.column.name.clone()).collect::<Vec<_>>(),
             "filter_logic": match filter_logic {
                 StreamFilterLogic::All => "all",
@@ -8879,5 +9329,171 @@ mod tests {
         assert_eq!(&rows[0][0], "23998");
         assert_eq!(&rows[1][0], "23999");
         assert_eq!(&rows[0][2], "'=SUM(A1:A2)");
+    }
+
+    #[test]
+    fn streaming_string_expressions_preserve_nulls_categories_and_csv_reference_values() {
+        use arrow_array::RecordBatchReader;
+
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("strings.tsv");
+        let output = directory.path().join("strings.csv");
+        std::fs::write(&input, "note\tid\tcategory\n  Hello   WORLD  \t1\talpha\nStraße\t2\tbeta\n\t3\talpha\n  Ada Lovelace  \t4\tbeta\n").unwrap();
+        let request = r#"{
+          "columns":["category"],
+          "string_expressions":[
+            {"name":"category_upper","expression":{"op":"upper","value":{"op":"column","name":"category"}}},
+            {"name":"normalized","expression":{"op":"lower","value":{"op":"trim","value":{"op":"column","name":"note"}}}},
+            {"name":"wrapped","expression":{"op":"concat","values":[{"op":"literal","value":"["},{"op":"column","name":"note"},{"op":"literal","value":"]"}]}},
+            {"name":"fallback","expression":{"op":"coalesce","values":[{"op":"column","name":"note"},{"op":"literal","value":"(missing)"}]}}
+          ],
+          "schema":{"overrides":{"category":"categorical","note":"string"}}
+        }"#;
+        let report = TypedTable::stream_delimited_query_to_output(
+            &input,
+            b'\t',
+            &output,
+            b',',
+            request,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["output_rows"], 4);
+        assert_eq!(report["string_expressions"].as_array().unwrap().len(), 4);
+        let mut csv_reader = csv::Reader::from_path(&output).unwrap();
+        assert_eq!(
+            csv_reader.headers().unwrap().iter().collect::<Vec<_>>(),
+            [
+                "category",
+                "category_upper",
+                "normalized",
+                "wrapped",
+                "fallback"
+            ]
+        );
+        let rows = csv_reader
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        // Independent hand-authored reference values also exercise Unicode case mapping.
+        assert_eq!(&rows[0][1], "ALPHA");
+        assert_eq!(&rows[0][2], "hello   world");
+        assert_eq!(&rows[0][3], "[  Hello   WORLD  ]");
+        assert_eq!(&rows[1][1], "BETA");
+        assert_eq!(&rows[1][2], "straße");
+        assert_eq!(&rows[1][3], "[Straße]");
+        assert_eq!(&rows[2][2], "");
+        assert_eq!(&rows[2][3], ""); // concat propagates null instead of turning it into empty text
+        assert_eq!(&rows[2][4], "(missing)");
+        assert_eq!(&rows[3][2], "ada lovelace");
+
+        let parquet = directory.path().join("strings.parquet");
+        TypedTable::stream_delimited_query_to_output(
+            &input,
+            b'\t',
+            &parquet,
+            b',',
+            request,
+            &Job::new(),
+        )
+        .unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(parquet).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let schema = reader.schema();
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get("localwright.logical_type")
+                .map(String::as_str),
+            Some("categorical")
+        );
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.column(2).null_count(), 1);
+    }
+
+    #[test]
+    fn streaming_string_expression_limits_validation_and_no_overwrite_are_enforced() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("oversized.csv");
+        let parquet = directory.path().join("oversized.parquet");
+        let mut file = File::create(&input).unwrap();
+        writeln!(file, "text").unwrap();
+        file.write_all(vec![b'x'; MAX_STRING_EXPRESSION_CELL_BYTES + 1].as_slice())
+            .unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        let query = r#"{"columns":[],"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}],"schema":{"overrides":{"text":"string"}}}"#;
+        let error = TypedTable::stream_delimited_query_to_output(
+            &input,
+            b',',
+            &parquet,
+            b',',
+            query,
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Limit);
+        assert!(!parquet.exists());
+
+        // A batch-wide cap prevents many individually valid 1 MiB cells from
+        // expanding one projected 8,192-row batch without bound.
+        let batch_input = directory.path().join("batch-budget.parquet");
+        let batch_schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let batch_values = (0..33)
+            .map(|_| Some("y".repeat(MAX_STRING_EXPRESSION_CELL_BYTES)))
+            .collect::<Vec<_>>();
+        let batch = arrow_array::RecordBatch::try_new(
+            batch_schema.clone(),
+            vec![Arc::new(StringArray::from(batch_values)) as ArrayRef],
+        )
+        .unwrap();
+        let mut batch_writer =
+            ArrowWriter::try_new(File::create(&batch_input).unwrap(), batch_schema, None).unwrap();
+        batch_writer.write(&batch).unwrap();
+        batch_writer.close().unwrap();
+        let batch_error = TypedTable::stream_typed_query_to_output(
+            &batch_input,
+            &parquet,
+            b',',
+            r#"{"columns":[],"string_expressions":[{"name":"copy","expression":{"op":"column","name":"text"}}]}"#,
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert_eq!(batch_error.kind, ErrorKind::Limit);
+        assert!(batch_error.message.contains("32 MiB generated-text budget"));
+        assert!(!parquet.exists());
+
+        let malformed = r#"{"columns":[],"string_expressions":[{"name":"bad","expression":{"op":"column","name":"absent"}}],"schema":{"overrides":{"text":"string"}}}"#;
+        let error = TypedTable::stream_delimited_query_to_output(
+            &input,
+            b',',
+            &parquet,
+            b',',
+            malformed,
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("Unknown string expression column"));
+        assert!(!parquet.exists());
+
+        let small = directory.path().join("small.csv");
+        std::fs::write(&small, "text\nhello\n").unwrap();
+        std::fs::write(&parquet, b"existing user data").unwrap();
+        let existing = std::fs::read(&parquet).unwrap();
+        let error = TypedTable::stream_delimited_query_to_output(
+            &small,
+            b',',
+            &parquet,
+            b',',
+            query,
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Collision);
+        assert_eq!(std::fs::read(&parquet).unwrap(), existing);
     }
 }
