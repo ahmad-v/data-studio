@@ -465,6 +465,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"Enter x-column,y-column or JSON with x, y, title, x_axis, y_axis, x_scale, y_scale, tick_count, tick_format, show_legend, width_mm and height_mm. Axis scales are linear or log10; log axes require positive data. Multi-series JSON accepts the same axis fields with x, series and an optional qualitative palette. The native form accepts this JSON in Parameter; keep it with the dataset to reproduce the figure settings. Writes a new vector .svg or .pdf."#,
     },
     Operation {
+        id: "colored-scatter",
+        label: "Scientific scalar-color scatter",
+        hint: r#"JSON: {"x":"time","y":"response","value":"temperature","palette":"viridis","colorbar_label":"Temperature (°C)","minimum":0,"maximum":100,"x_scale":"linear","y_scale":"linear","width_mm":210,"height_mm":148}. Sequential palette defaults to viridis; diverging palettes require an explicit meaningful center. Optional fixed limits must be supplied together. Missing x/y/value cells are skipped; nonnumeric or nonfinite values fail. Export to a new SVG or vector PDF; PDF dimensions are in millimeters. Figure settings and palettes are reproducible from this JSON."#,
+    },
+    Operation {
         id: "export",
         label: "Export",
         hint: "Export to .csv, .tsv or .parquet as text. For XLSX, enter a worksheet name or leave blank for the first sheet.",
@@ -1190,6 +1195,30 @@ struct FigureParameters {
     show_legend: Option<bool>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColoredScatterParameters {
+    x: String,
+    y: String,
+    value: String,
+    palette: Option<String>,
+    title: Option<String>,
+    x_axis: Option<String>,
+    y_axis: Option<String>,
+    colorbar_label: Option<String>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    center: Option<f64>,
+    x_scale: Option<AxisScaleParameter>,
+    y_scale: Option<AxisScaleParameter>,
+    tick_count: Option<u8>,
+    tick_format: Option<TickFormatParameter>,
+    colorbar_tick_count: Option<u8>,
+    colorbar_tick_format: Option<TickFormatParameter>,
+    width_mm: Option<f64>,
+    height_mm: Option<f64>,
+}
+
 impl FigureParameters {
     fn configured_axes(&self) -> bool {
         self.x_scale.is_some()
@@ -1664,6 +1693,121 @@ fn numeric_value(value: &str) -> Result<Option<f64>> {
         return Err(Error::input("Nonfinite numeric value"));
     }
     Ok(Some(number))
+}
+
+fn export_colored_scatter_figure(
+    table: &Table,
+    request: &ColoredScatterParameters,
+    output: &Path,
+    job: &Job,
+) -> Result<usize> {
+    use localwright_core::{
+        figure::{
+            AxisScale, ColorMappedPoint, ColorMappedScatterConfig, ColorbarConfig,
+            FigureDimensions, FigureLabels, TickFormat,
+        },
+        palettes::palette,
+    };
+
+    let x_index = column(table, &request.x)?;
+    let y_index = column(table, &request.y)?;
+    let value_index = column(table, &request.value)?;
+    let mut points = Vec::new();
+    for row in &table.rows {
+        job.check()?;
+        let (Some(x), Some(y), Some(value)) = (
+            numeric_value(&row[x_index])?,
+            numeric_value(&row[y_index])?,
+            numeric_value(&row[value_index])?,
+        ) else {
+            continue;
+        };
+        if points.len() >= 10_000 {
+            return Err(Error::input("Figure point limit is 10,000 complete cases"));
+        }
+        points.push(ColorMappedPoint { x, y, value });
+    }
+
+    let palette_name = request.palette.as_deref().unwrap_or("viridis");
+    let colors = palette(palette_name)
+        .ok_or_else(|| Error::input(format!("Unknown scientific palette {palette_name:?}")))?;
+    let axis_scale = |scale: Option<AxisScaleParameter>| match scale {
+        Some(AxisScaleParameter::Log10) => AxisScale::Log10,
+        Some(AxisScaleParameter::Linear) | None => AxisScale::Linear,
+    };
+    let tick_format = |format: Option<TickFormatParameter>| match format {
+        Some(TickFormatParameter::Fixed { decimals }) => TickFormat::Fixed { decimals },
+        Some(TickFormatParameter::Scientific { significant_digits }) => {
+            TickFormat::Scientific { significant_digits }
+        }
+        None => TickFormat::Fixed { decimals: 2 },
+    };
+    let axes = ColorMappedScatterConfig {
+        x_scale: axis_scale(request.x_scale),
+        y_scale: axis_scale(request.y_scale),
+        axis_tick_count: request.tick_count.unwrap_or(4),
+        axis_tick_format: tick_format(request.tick_format),
+    };
+    let colorbar = ColorbarConfig {
+        palette: colors,
+        label: request
+            .colorbar_label
+            .as_deref()
+            .unwrap_or(&table.headers[value_index]),
+        minimum: request.minimum,
+        maximum: request.maximum,
+        center: request.center,
+        tick_count: request.colorbar_tick_count.unwrap_or(5),
+        tick_format: tick_format(request.colorbar_tick_format),
+    };
+    let title = request
+        .title
+        .as_deref()
+        .unwrap_or("Scalar-colored scatter plot");
+    let labels = FigureLabels {
+        title,
+        x_axis: request.x_axis.as_deref().unwrap_or(&table.headers[x_index]),
+        y_axis: request.y_axis.as_deref().unwrap_or(&table.headers[y_index]),
+    };
+    let dimensions = FigureDimensions::new(
+        request.width_mm.unwrap_or(210.0),
+        request.height_mm.unwrap_or(148.0),
+    );
+    let extension = output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    job.check()?;
+    match extension.as_deref() {
+        Some("svg") => {
+            let width = css_pixels(dimensions.width_mm)?;
+            let height = css_pixels(dimensions.height_mm)?;
+            let svg = localwright_core::figure::color_mapped_scatter_svg(
+                &points, width, height, labels, axes, colorbar,
+            )?;
+            job.check()?;
+            write_bytes(output, svg.as_bytes())?;
+        }
+        Some("pdf") => {
+            let pdf = localwright_core::figure::color_mapped_scatter_pdf(
+                &points, dimensions, labels, axes, colorbar,
+            )?;
+            job.check()?;
+            write_bytes(output, &pdf)?;
+        }
+        _ => return Err(Error::input("Choose a new .svg or .pdf output")),
+    }
+    Ok(points.len())
+}
+
+fn css_pixels(millimeters: f64) -> Result<u32> {
+    let pixels = (millimeters * 96.0 / 25.4).round();
+    if !pixels.is_finite() || !(200.0..=4000.0).contains(&pixels) {
+        return Err(Error::input(
+            "Figure dimensions must map to 200..=4000 CSS pixels at 96 DPI",
+        ));
+    }
+    Ok(pixels as u32)
 }
 
 /// Summarize one numeric Parquet column through bounded, projected Arrow batches.
@@ -2956,6 +3100,23 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
         "linear-regression" => {
             let (x, y) = column_pair(&t, &r.parameter)?;
             linear_regression(&t, x, y, &j)?
+        }
+        "colored-scatter" => {
+            if !r.parameter.trim_start().starts_with('{') {
+                return Err(Error::input(
+                    "Scientific scalar-color scatter requires JSON parameters",
+                ));
+            }
+            let request: ColoredScatterParameters =
+                serde_json::from_str(&r.parameter).map_err(|error| {
+                    Error::input(format!("Invalid scalar-color figure JSON: {error}"))
+                })?;
+            let count = export_colored_scatter_figure(&t, &request, &r.output, &j)?;
+            written = Some(r.output);
+            format!(
+                "{count} complete cases plotted using the {} scientific palette",
+                request.palette.as_deref().unwrap_or("viridis")
+            )
         }
         "error-bar-chart" => {
             if !r.parameter.trim_start().starts_with('{') {
@@ -5859,6 +6020,86 @@ mod tests {
         assert!(chart.contains("Group &lt;A&gt;"));
         assert!(chart.contains("Time (s)"));
         assert!(chart.contains("Value &lt;m&gt;"));
+    }
+
+    #[test]
+    fn scientific_scalar_color_scatter_exports_accessible_svg_and_physical_pdf() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("measurements.csv");
+        let svg_path = directory.path().join("temperature.svg");
+        let pdf_path = directory.path().join("temperature.pdf");
+        let source = b"time,response,temperature\n1,5,10\n2,10,20\n3,8,30\n,2,40\n4,,50\n";
+        std::fs::write(&input, source).unwrap();
+        let parameter = r#"{"x":"time","y":"response","value":"temperature","palette":"cividis","title":"Response by temperature","x_axis":"Time (s)","y_axis":"Response (units)","colorbar_label":"Temperature (C)","minimum":0,"maximum":50,"x_scale":"log10","tick_count":3,"tick_format":{"format":"scientific","significant_digits":2},"colorbar_tick_count":4,"width_mm":210,"height_mm":148}"#;
+        let result = handle(
+            Request {
+                operation: "colored-scatter".into(),
+                input: input.clone(),
+                output: svg_path.clone(),
+                parameter: parameter.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert!(result.preview.contains("3 complete cases"));
+        let svg = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(svg.contains("cividis palette"));
+        assert!(svg.contains("Temperature (C) colorbar for cividis palette"));
+        assert!(svg.contains("Time (s)"));
+        assert!(svg.contains("Response (units)"));
+        assert!(svg.contains("1.0e0"));
+        assert_eq!(svg.matches("<circle").count(), 3);
+        assert_eq!(std::fs::read(&input).unwrap(), source);
+
+        let pdf_result = handle(
+            Request {
+                operation: "colored-scatter".into(),
+                input: input.clone(),
+                output: pdf_path.clone(),
+                parameter: parameter.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap();
+        assert!(pdf_result.preview.contains("3 complete cases"));
+        assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"));
+        let pdf_before = std::fs::read(&pdf_path).unwrap();
+        assert!(handle(
+            Request {
+                operation: "colored-scatter".into(),
+                input: input.clone(),
+                output: pdf_path.clone(),
+                parameter: parameter.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&pdf_path).unwrap(), pdf_before);
+        assert_eq!(std::fs::read(input).unwrap(), source);
+    }
+
+    #[test]
+    fn scientific_scalar_color_scatter_rejects_invalid_palette_settings_before_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("values.csv");
+        std::fs::write(&input, "x,y,value\n1,2,-1\n2,3,0\n3,4,1\n").unwrap();
+        let output = directory.path().join("diverging.svg");
+        let result = handle(
+            Request {
+                operation: "colored-scatter".into(),
+                input,
+                output: output.clone(),
+                parameter: r#"{"x":"x","y":"y","value":"value","palette":"vik"}"#.into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(result.message.contains("center"));
+        assert!(!output.exists());
     }
 
     #[test]

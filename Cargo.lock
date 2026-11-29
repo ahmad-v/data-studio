@@ -896,8 +896,8 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "arrow-array",
  "arrow-cast",
- "arrow-select",
  "arrow-schema",
+ "arrow-select",
  "bytes",
  "calamine",
  "csv",
@@ -2022,7 +2022,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "localwright-core"
 version = "0.1.0"
-source = "git+https://github.com/ahmad-v/localwright?rev=bfe1291c03a3a72a7f32b7d57f47166346cef98c#bfe1291c03a3a72a7f32b7d57f47166346cef98c"
+source = "git+https://github.com/ahmad-v/localwright?rev=1de898f1ff34a12f1d9585571be704498950b0bd#1de898f1ff34a12f1d9585571be704498950b0bd"
 dependencies = [
  "command-group",
  "serde",
@@ -2036,7 +2036,7 @@ dependencies = [
 [[package]]
 name = "localwright-ui"
 version = "0.1.0"
-source = "git+https://github.com/ahmad-v/localwright?rev=bfe1291c03a3a72a7f32b7d57f47166346cef98c#bfe1291c03a3a72a7f32b7d57f47166346cef98c"
+source = "git+https://github.com/ahmad-v/localwright?rev=1de898f1ff34a12f1d9585571be704498950b0bd#1de898f1ff34a12f1d9585571be704498950b0bd"
 dependencies = [
  "futures",
  "iced",
