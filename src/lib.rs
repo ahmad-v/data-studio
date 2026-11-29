@@ -2811,7 +2811,7 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                 )?;
                 return Ok(Outcome {
                     preview: serde_json::to_string(&report)?,
-                    warnings: vec!["CSV/TSV table queries infer schema, apply filters and dataset-wide sorting before pagination, and retain only the requested page. Sorting uses stable typed external runs with an 8 MiB chunk and a 1 GiB private spool limit; input remains bounded to 256 MiB and this does not make other transformations out-of-core. Header sort and search apply only to the displayed page. The source is unchanged.".into()],
+                    warnings: vec!["CSV/TSV table queries infer schema, apply filters to the complete accepted dataset, and apply dataset-wide sorting before pagination while retaining only the requested page. Sorting uses stable typed external runs with an 8 MiB chunk and a 1 GiB private spool limit; input remains bounded to 256 MiB and this does not make other transformations out-of-core. Header sort and search apply only to the displayed page. The source is unchanged.".into()],
                     ..Outcome::default()
                 });
             }
