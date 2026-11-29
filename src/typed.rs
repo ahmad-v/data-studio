@@ -11541,7 +11541,9 @@ mod tests {
             &Job::new(),
         )
         .unwrap();
-        assert_eq!(report["output_rows"], MAX_STREAM_GROUPS as u64 + 1);
+        // Group 1 deliberately has two segment values (the generated long key
+        // and the later "x" row), so the result contains two rows for that id.
+        assert_eq!(report["output_rows"], MAX_STREAM_GROUPS as u64 + 2);
         assert!(report["group_spill_runs"].as_u64().unwrap() > 0);
         let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
             .unwrap()
@@ -11550,6 +11552,7 @@ mod tests {
             .unwrap();
         let mut seen = std::collections::HashSet::new();
         let mut observed = HashMap::new();
+        let long_key = format!("long-{}", "k".repeat(2_048));
         let mut rows = 0usize;
         while let Some(batch) = reader.next() {
             let batch = batch.unwrap();
@@ -11574,7 +11577,12 @@ mod tests {
                 .downcast_ref::<Int64Array>()
                 .unwrap();
             for row in 0..batch.num_rows() {
-                assert!(seen.insert(groups.value(row)));
+                let segment_key = if segments.is_null(row) {
+                    None
+                } else {
+                    Some(segments.value(row).to_owned())
+                };
+                assert!(seen.insert((groups.value(row), segment_key.clone())));
                 if groups.value(row) == 0 {
                     assert!(segments.is_valid(row));
                     assert!(segments.value(row).starts_with("long-"));
@@ -11583,15 +11591,19 @@ mod tests {
                     assert!(segments.is_null(row));
                 }
                 if groups.value(row) <= 1 {
-                    observed.insert(groups.value(row), (counts.value(row), totals.value(row)));
+                    observed.insert(
+                        (groups.value(row), segment_key),
+                        (counts.value(row), totals.value(row)),
+                    );
                 }
             }
             rows += batch.num_rows();
         }
-        assert_eq!(rows, MAX_STREAM_GROUPS + 1);
-        assert_eq!(seen.len(), MAX_STREAM_GROUPS + 1);
-        assert_eq!(observed[&0], (2, 4));
-        assert_eq!(observed[&1], (2, 3));
+        assert_eq!(rows, MAX_STREAM_GROUPS + 2);
+        assert_eq!(seen.len(), MAX_STREAM_GROUPS + 2);
+        assert_eq!(observed[&(0, Some(long_key.clone()))], (2, 4));
+        assert_eq!(observed[&(1, Some(long_key))], (1, 1));
+        assert_eq!(observed[&(1, Some("x".to_owned()))], (1, 2));
 
         let cancelled_output = directory.path().join("many-groups-cancelled.parquet");
         let cancel_job = Job::new();
