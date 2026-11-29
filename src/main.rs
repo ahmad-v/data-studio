@@ -190,8 +190,12 @@ fn table_workspace_from_result(
             total_rows
         )
     };
+    let stream_scope = report["stream_query_summary"]
+        .as_str()
+        .map(|summary| format!("; {summary}"))
+        .unwrap_or_default();
     let summary = format!(
-        "Showing {range} across {column_count} columns{dataset_scope}. Table selection indices are relative to this page. Cell text is capped at 256 characters; source data is unchanged."
+        "Showing {range} across {column_count} columns{dataset_scope}{stream_scope}. Table selection indices are relative to this page. Cell text is capped at 256 characters; source data is unchanged."
     );
     Ok(Some(QueryTableWorkspace {
         workspace: TableWorkspace {
@@ -206,6 +210,139 @@ fn table_workspace_from_result(
             page_size,
         }),
     }))
+}
+
+/// The streaming operation returns export statistics, while its native table
+/// page comes from the bounded `inspect-table` route on that export. UI-only
+/// offset/limit fields are consumed here because the export operation itself
+/// does not accept them. Pager reruns use a private temporary export to keep
+/// the selected destination unchanged. CLI runs continue to use the library
+/// handler directly.
+#[cfg(feature = "gui")]
+fn gui_data_studio_handler(
+    request: localwright_core::Request,
+    job: localwright_core::Job,
+) -> localwright_core::Result<localwright_core::Outcome> {
+    if request.operation != "stream-typed-query" {
+        return data_studio::handle(request, job);
+    }
+    let Ok(mut parameters) = serde_json::from_str::<serde_json::Value>(&request.parameter) else {
+        return data_studio::handle(request, job);
+    };
+    let Some(parameters) = parameters.as_object_mut() else {
+        return data_studio::handle(request, job);
+    };
+    let page_requested = parameters.contains_key("offset") || parameters.contains_key("limit");
+    let offset = parameters
+        .remove("offset")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| localwright_core::Error::input("Page offset must be an integer"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let page_size = parameters
+        .remove("limit")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .filter(|limit| (1..=100).contains(limit))
+                .ok_or_else(|| localwright_core::Error::input("Page size must be from 1 to 100"))
+        })
+        .transpose()?
+        .unwrap_or(100);
+    let query_parameter = serde_json::to_string(&parameters)?;
+    let output_is_existing_file = request.output.is_file();
+    let output_is_input = request.input == request.output
+        || match (
+            std::fs::canonicalize(&request.input),
+            std::fs::canonicalize(&request.output),
+        ) {
+            (Ok(input), Ok(output)) => input == output,
+            _ => false,
+        };
+    let extension = request
+        .output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if extension.as_deref() == Some("parquet") {
+        let mut outcome = data_studio::handle(request, job)?;
+        outcome.warnings.push(
+            "The Parquet export completed. The native paginated table preview currently supports CSV and TSV query outputs; Parquet results can be opened separately with Inspect typed table within that operation's documented in-memory preview bounds.".into(),
+        );
+        return Ok(outcome);
+    }
+    if output_is_input || !matches!(extension.as_deref(), Some("csv" | "tsv")) {
+        return data_studio::handle(request, job);
+    }
+
+    let scratch = if output_is_existing_file && page_requested {
+        Some(
+            tempfile::Builder::new()
+                .prefix("data-studio-query-page-")
+                .tempdir()?,
+        )
+    } else {
+        None
+    };
+    let result_path = scratch.as_ref().map_or_else(
+        || request.output.clone(),
+        |directory| {
+            directory.path().join(format!(
+                "query-result.{}",
+                extension.as_deref().unwrap_or("csv")
+            ))
+        },
+    );
+    let mut query_request = request.clone();
+    query_request.output = result_path.clone();
+    query_request.parameter = query_parameter;
+    let mut outcome = data_studio::handle(query_request, job.clone())?;
+
+    let page_result = data_studio::handle(
+        localwright_core::Request {
+            operation: "inspect-table".into(),
+            input: result_path,
+            parameter: serde_json::json!({ "offset": offset, "limit": page_size }).to_string(),
+            ..localwright_core::Request::default()
+        },
+        job,
+    );
+    let page_result = match page_result {
+        Ok(result) => result,
+        Err(error) if scratch.is_none() => {
+            outcome.warnings.push(format!(
+                "The streaming export was written, but its native page preview is unavailable within the CSV/TSV table preview limits: {error}"
+            ));
+            return Ok(outcome);
+        }
+        Err(error) => {
+            outcome.written = None;
+            outcome.warnings.push(format!(
+                "The streaming query completed in a private temporary file, but the requested native page preview is unavailable within the CSV/TSV table preview limits: {error}. The existing export was preserved and the temporary result will be removed."
+            ));
+            return Ok(outcome);
+        }
+    };
+    let mut page: serde_json::Value = serde_json::from_str(&page_result.preview)?;
+    let stream: serde_json::Value = serde_json::from_str(&outcome.preview)?;
+    page["stream_query_summary"] = serde_json::json!(format!(
+        "The streaming query processed {} input rows and wrote {} result rows; query filters and expressions are already applied to this exported dataset",
+        stream["input_rows"].as_u64().unwrap_or(0),
+        stream["output_rows"].as_u64().unwrap_or(0),
+    ));
+    outcome.preview = serde_json::to_string_pretty(&page)?;
+    if scratch.is_some() {
+        outcome.written = None;
+        outcome.warnings.push(
+            "The existing export was preserved. This page request reran the streaming query into a private temporary result, displayed the requested CSV/TSV page, then removed the temporary result. Choose a new output path to save changed query results.".into(),
+        );
+    }
+    Ok(outcome)
 }
 
 /// Typed projects expose only a 30-row preview in their result payload. Present
@@ -585,6 +722,82 @@ mod tests {
         );
         assert!(table_workspace_from_result(r#"{"workspace_version":1}"#).is_err());
     }
+
+    #[test]
+    fn streaming_query_table_paging_preserves_export_and_displays_dataset_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("source.csv");
+        let output = directory.path().join("result.csv");
+        std::fs::write(&input, "value\n1\n2\n3\n").unwrap();
+
+        let query = serde_json::json!({
+            "columns": ["value"],
+            "filters": [{"column":"value", "comparison":"gte", "value":"1"}]
+        });
+        let initial = gui_data_studio_handler(
+            localwright_core::Request {
+                operation: "stream-typed-query".into(),
+                input: input.clone(),
+                output: output.clone(),
+                parameter: query.to_string(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original_export = std::fs::read(&output).unwrap();
+        assert_eq!(initial.written.as_deref(), Some(output.as_path()));
+        let first_page = table_workspace_from_result(&initial.preview)
+            .unwrap()
+            .expect("streamed CSV export opens in the native table workspace");
+        assert_eq!(first_page.dataset_page.map(|page| page.total_rows), Some(3));
+        assert_eq!(first_page.workspace.table.row_count(), 3);
+        assert!(first_page
+            .workspace
+            .summary
+            .contains("filters and expressions are already applied"));
+
+        let second_page = gui_data_studio_handler(
+            localwright_core::Request {
+                operation: "stream-typed-query".into(),
+                input,
+                output: output.clone(),
+                parameter: serde_json::json!({
+                    "columns": ["value"],
+                    "filters": [{"column":"value", "comparison":"gte", "value":"1"}],
+                    "offset": 1,
+                    "limit": 1
+                })
+                .to_string(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&output).unwrap(), original_export);
+        assert!(second_page.written.is_none());
+        assert!(second_page
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("existing export was preserved")));
+
+        let table = table_workspace_from_result(&second_page.preview)
+            .unwrap()
+            .expect("page rerun returns the requested native table page");
+        assert_eq!(table.dataset_page.map(|page| page.offset), Some(1));
+        assert_eq!(table.dataset_page.map(|page| page.total_rows), Some(3));
+        assert_eq!(table.workspace.table.row_count(), 1);
+        assert!(table.workspace.summary.contains("rows 2–2 of 3"));
+        assert!(table
+            .workspace
+            .summary
+            .contains("filters and expressions are already applied"));
+        assert_eq!(
+            table.workspace.table.value_at(0, 0),
+            Some(&CellValue::Integer(2))
+        );
+    }
 }
 
 fn main() {
@@ -602,7 +815,7 @@ fn main() {
         "Data Studio",
         "data-studio",
         data_studio::OPERATIONS,
-        data_studio::handle,
+        gui_data_studio_handler,
         table_workspace_from_result,
     ) {
         eprintln!("{e}");
