@@ -1702,6 +1702,8 @@ enum StreamAggregateFunction {
     Variance,
     /// Sample standard deviation derived from the Welford sample variance.
     StdDev,
+    Min,
+    Max,
 }
 
 struct StreamAggregatePlan {
@@ -1731,6 +1733,10 @@ enum StreamAggregateAccumulator {
         count: u64,
         standard_deviation: bool,
     },
+    Extremum {
+        value: Option<Scalar>,
+        minimum: bool,
+    },
 }
 
 impl StreamAggregateAccumulator {
@@ -1758,6 +1764,14 @@ impl StreamAggregateAccumulator {
                 count: 0,
                 standard_deviation: true,
             },
+            StreamAggregateFunction::Min => Self::Extremum {
+                value: None,
+                minimum: true,
+            },
+            StreamAggregateFunction::Max => Self::Extremum {
+                value: None,
+                minimum: false,
+            },
         }
     }
 
@@ -1769,6 +1783,37 @@ impl StreamAggregateAccumulator {
                         Error::new(ErrorKind::Limit, "Grouped count exceeds UInt64")
                     })?;
                 }
+            }
+            return Ok(());
+        }
+        if let Self::Extremum { value, minimum } = self {
+            if matches!(&scalar, Scalar::Null) {
+                return Ok(());
+            }
+            if !matches!(
+                &scalar,
+                Scalar::Int64(_) | Scalar::UInt64(_) | Scalar::Float64(_)
+            ) {
+                return Err(Error::input(
+                    "Minimum and maximum require Int64, UInt64 or Float64 input columns",
+                ));
+            }
+            if matches!(&scalar, Scalar::Float64(value) if !value.is_finite()) {
+                return Err(Error::input("Non-finite aggregate input is rejected"));
+            }
+            let replace = match value.as_ref() {
+                None => true,
+                Some(previous) => {
+                    let ordering = compare_numeric_scalars(&scalar, previous)?;
+                    if *minimum {
+                        ordering.is_lt()
+                    } else {
+                        ordering.is_gt()
+                    }
+                }
+            };
+            if replace {
+                *value = Some(scalar);
             }
             return Ok(());
         }
@@ -1787,7 +1832,7 @@ impl StreamAggregateAccumulator {
             }
             _ => {
                 return Err(Error::input(
-                    "Sum, mean, sample variance and sample standard deviation require numeric input columns",
+                    "Numeric aggregations require Int64, UInt64 or Float64 input columns",
                 ))
             }
         };
@@ -1836,6 +1881,7 @@ impl StreamAggregateAccumulator {
                     ));
                 }
             }
+            Self::Extremum { .. } => unreachable!("extrema are handled with typed comparison"),
             Self::Count(_) => unreachable!(),
         }
         Ok(())
@@ -1885,8 +1931,27 @@ impl StreamAggregateAccumulator {
                     ))
                 }
             }
-            Self::Sum { .. } | Self::Mean { .. } | Self::Variance { .. } => Ok(Scalar::Null),
+            Self::Extremum {
+                value: Some(value), ..
+            } => Ok(value.clone()),
+            Self::Sum { .. }
+            | Self::Mean { .. }
+            | Self::Variance { .. }
+            | Self::Extremum { value: None, .. } => Ok(Scalar::Null),
         }
+    }
+}
+
+fn compare_numeric_scalars(left: &Scalar, right: &Scalar) -> Result<std::cmp::Ordering> {
+    match (left, right) {
+        (Scalar::Int64(left), Scalar::Int64(right)) => Ok(left.cmp(right)),
+        (Scalar::UInt64(left), Scalar::UInt64(right)) => Ok(left.cmp(right)),
+        (Scalar::Float64(left), Scalar::Float64(right)) => left
+            .partial_cmp(right)
+            .ok_or_else(|| Error::input("Non-finite aggregate input is rejected")),
+        _ => Err(Error::input(
+            "Minimum and maximum values must have the same numeric type",
+        )),
     }
 }
 
@@ -2811,13 +2876,13 @@ impl TypedTable {
                         "Count supports Boolean, Int64, UInt64, Float64 and UTF-8 columns",
                     ))
                 }
-                "sum" | "mean" | "variance" | "stddev" => {
+                "sum" | "mean" | "variance" | "stddev" | "min" | "max" => {
                     if !matches!(
                         source_type,
                         DataType::Int64 | DataType::UInt64 | DataType::Float64
                     ) {
                         return Err(Error::input(
-                            "Sum, mean, sample variance and sample standard deviation require Int64, UInt64 or Float64 columns",
+                            "Numeric aggregations require Int64, UInt64 or Float64 columns",
                         ));
                     }
                     match aggregation.function.as_str() {
@@ -2825,14 +2890,14 @@ impl TypedTable {
                         "mean" => StreamAggregateFunction::Mean,
                         "variance" => StreamAggregateFunction::Variance,
                         "stddev" => StreamAggregateFunction::StdDev,
+                        "min" => StreamAggregateFunction::Min,
+                        "max" => StreamAggregateFunction::Max,
                         _ => unreachable!("matched supported numeric aggregate"),
                     }
                 }
-                _ => {
-                    return Err(Error::input(
-                        "Aggregation function must be count, sum, mean, variance or stddev",
-                    ))
-                }
+                _ => return Err(Error::input(
+                    "Aggregation function must be count, sum, mean, variance, stddev, min or max",
+                )),
             };
             if !needed.contains(&source_index) {
                 needed.push(source_index);
@@ -2968,10 +3033,14 @@ impl TypedTable {
         }
         if grouped {
             for aggregation in &request.aggregations {
-                let data_type = if aggregation.function == "count" {
-                    DataType::Int64
-                } else {
-                    DataType::Float64
+                let data_type = match aggregation.function.as_str() {
+                    "count" => DataType::Int64,
+                    "min" | "max" => source_schema
+                        .field_with_name(&aggregation.column)
+                        .map_err(|_| Error::input("Unknown aggregation column"))?
+                        .data_type()
+                        .clone(),
+                    _ => DataType::Float64,
                 };
                 let mut metadata = std::collections::HashMap::new();
                 metadata.insert(
@@ -8982,7 +9051,7 @@ mod tests {
         let source_csv = directory.path().join("groups.csv");
         let source_parquet = directory.path().join("groups.parquet");
         let output = directory.path().join("groups-result.parquet");
-        std::fs::write(&source_csv, "group,score\nA,1\nA,3\nB,\nB,5\n,7\n").unwrap();
+        std::fs::write(&source_csv, "group,score\nA,1\nA,3\nB,\nB,5\n,7\nC,\n").unwrap();
         TypedTable::stream_import_delimited_to_parquet(
             &source_csv,
             b',',
@@ -8996,13 +9065,13 @@ mod tests {
             &source_parquet,
             &output,
             b',',
-            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"},{"name":"sample_variance","column":"score","function":"variance"},{"name":"sample_sd","column":"score","function":"stddev"}]}"#,
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"},{"name":"sample_variance","column":"score","function":"variance"},{"name":"sample_sd","column":"score","function":"stddev"},{"name":"minimum","column":"score","function":"min"},{"name":"maximum","column":"score","function":"max"}]}"#,
             &Job::new(),
         )
         .unwrap();
-        assert_eq!(report["input_rows"], 5);
-        assert_eq!(report["output_rows"], 3);
-        assert_eq!(report["aggregations"], 5);
+        assert_eq!(report["input_rows"], 6);
+        assert_eq!(report["output_rows"], 4);
+        assert_eq!(report["aggregations"], 7);
         assert_eq!(std::fs::read(&source_parquet).unwrap(), source_before);
 
         let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
@@ -9027,6 +9096,10 @@ mod tests {
         assert!(schema.field(4).is_nullable());
         assert_eq!(schema.field(5).data_type(), &DataType::Float64);
         assert!(schema.field(5).is_nullable());
+        assert_eq!(schema.field(6).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(7).data_type(), &DataType::Float64);
+        assert!(schema.field(6).is_nullable());
+        assert!(schema.field(7).is_nullable());
         assert_eq!(
             schema
                 .field(2)
@@ -9066,6 +9139,16 @@ mod tests {
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
+        let minima = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let maxima = batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         let mut actual = std::collections::HashMap::new();
         for row in 0..batch.num_rows() {
             let key = if groups.is_null(row) {
@@ -9081,20 +9164,34 @@ mod tests {
                     (!means.is_null(row)).then(|| means.value(row)),
                     (!variances.is_null(row)).then(|| variances.value(row)),
                     (!standard_deviations.is_null(row)).then(|| standard_deviations.value(row)),
+                    (!minima.is_null(row)).then(|| minima.value(row)),
+                    (!maxima.is_null(row)).then(|| maxima.value(row)),
                 ),
             );
         }
         assert_eq!(
             actual.get(&Some("A".into())),
-            Some(&(2, Some(4.0), Some(2.0), Some(2.0), Some(2.0_f64.sqrt())))
+            Some(&(
+                2,
+                Some(4.0),
+                Some(2.0),
+                Some(2.0),
+                Some(2.0_f64.sqrt()),
+                Some(1.0),
+                Some(3.0)
+            ))
         );
         assert_eq!(
             actual.get(&Some("B".into())),
-            Some(&(1, Some(5.0), Some(5.0), None, None))
+            Some(&(1, Some(5.0), Some(5.0), None, None, Some(5.0), Some(5.0)))
         );
         assert_eq!(
             actual.get(&None),
-            Some(&(1, Some(7.0), Some(7.0), None, None))
+            Some(&(1, Some(7.0), Some(7.0), None, None, Some(7.0), Some(7.0)))
+        );
+        assert_eq!(
+            actual.get(&Some("C".into())),
+            Some(&(0, None, None, None, None, None, None))
         );
         assert!(reader.next().is_none());
 
@@ -9163,6 +9260,22 @@ mod tests {
             standard_deviation.finish().unwrap(),
             Scalar::Float64(2.5_f64.sqrt())
         );
+        let mut minimum = StreamAggregateAccumulator::new(StreamAggregateFunction::Min);
+        let mut maximum = StreamAggregateAccumulator::new(StreamAggregateFunction::Max);
+        for value in [Scalar::Float64(3.0), Scalar::Null, Scalar::Float64(-4.0)] {
+            minimum.update(value.clone()).unwrap();
+            maximum.update(value).unwrap();
+        }
+        assert_eq!(minimum.finish().unwrap(), Scalar::Float64(-4.0));
+        assert_eq!(maximum.finish().unwrap(), Scalar::Float64(3.0));
+        let mut exact_minimum = StreamAggregateAccumulator::new(StreamAggregateFunction::Min);
+        exact_minimum
+            .update(Scalar::UInt64(9_007_199_254_740_993))
+            .unwrap();
+        assert_eq!(
+            exact_minimum.finish().unwrap(),
+            Scalar::UInt64(9_007_199_254_740_993)
+        );
 
         let mut singleton = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
         singleton.update(Scalar::Null).unwrap();
@@ -9199,6 +9312,51 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn streaming_grouped_extrema_preserve_large_unsigned_integers() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("uint-values.csv");
+        let source_parquet = directory.path().join("uint-values.parquet");
+        let output = directory.path().join("uint-extrema.parquet");
+        std::fs::write(
+            &source_csv,
+            "group,value\nA,9007199254740993\nA,18446744073709551614\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"string","value":"uint64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"minimum","column":"value","function":"min"},{"name":"maximum","column":"value","function":"max"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(output).unwrap()).unwrap();
+        assert_eq!(reader.schema().field(1).data_type(), &DataType::UInt64);
+        assert_eq!(reader.schema().field(2).data_type(), &DataType::UInt64);
+        let batch = reader.build().unwrap().next().unwrap().unwrap();
+        let minimum = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let maximum = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(minimum.value(0), 9_007_199_254_740_993);
+        assert_eq!(maximum.value(0), 18_446_744_073_709_551_614);
     }
 
     #[test]
