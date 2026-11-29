@@ -208,6 +208,54 @@ fn table_workspace_from_result(
     }))
 }
 
+/// Re-running a streaming query from its native result pager must not collide
+/// with the export created by the first run. Keep the original export intact,
+/// route subsequent GUI runs through a private temporary destination, and let
+/// the table provider display only the bounded page included in the report.
+/// CLI runs continue to use `data_studio::handle` directly and retain its
+/// strict no-overwrite behavior.
+#[cfg(feature = "gui")]
+fn gui_data_studio_handler(
+    request: localwright_core::Request,
+    job: localwright_core::Job,
+) -> localwright_core::Result<localwright_core::Outcome> {
+    let output_is_existing_file = request.output.is_file();
+    let output_is_input = request.input == request.output
+        || match (
+            std::fs::canonicalize(&request.input),
+            std::fs::canonicalize(&request.output),
+        ) {
+            (Ok(input), Ok(output)) => input == output,
+            _ => false,
+        };
+    let extension = request
+        .output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    if request.operation != "stream-typed-query"
+        || !output_is_existing_file
+        || output_is_input
+        || !matches!(extension.as_deref(), Some("csv" | "tsv" | "parquet"))
+    {
+        return data_studio::handle(request, job);
+    }
+
+    let scratch = tempfile::Builder::new()
+        .prefix("data-studio-query-page-")
+        .tempdir()?;
+    let mut page_request = request;
+    page_request.output = scratch.path().join(format!("page.{}", extension.unwrap()));
+    let mut outcome = data_studio::handle(page_request, job)?;
+    // The temporary output is only needed to reuse the verified streaming
+    // executor and produce the page report. Do not present it as a saved file.
+    outcome.written = None;
+    outcome.warnings.push(
+        "The existing output was preserved. This GUI query rerun used and removed a private temporary result to display this page; choose a new destination to save changed query results.".into(),
+    );
+    Ok(outcome)
+}
+
 /// Typed projects expose only a 30-row preview in their result payload. Present
 /// those rows in the native table view while making the sample scope explicit.
 #[cfg(feature = "gui")]
@@ -585,6 +633,52 @@ mod tests {
         );
         assert!(table_workspace_from_result(r#"{"workspace_version":1}"#).is_err());
     }
+
+    #[test]
+    fn streaming_query_table_paging_preserves_export_and_displays_dataset_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("source.csv");
+        let output = directory.path().join("result.csv");
+        std::fs::write(&input, "value\n1\n2\n3\n").unwrap();
+        std::fs::write(&output, "previous export\n").unwrap();
+
+        let outcome = gui_data_studio_handler(
+            localwright_core::Request {
+                operation: "stream-typed-query".into(),
+                input,
+                output: output.clone(),
+                parameter: serde_json::json!({
+                    "columns": ["value"],
+                    "filters": [{"column":"value", "comparison":"gte", "value":"1"}],
+                    "offset": 1,
+                    "limit": 1
+                })
+                .to_string(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "previous export\n");
+        assert!(outcome.written.is_none());
+        assert!(outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("existing output was preserved")));
+
+        let table = table_workspace_from_result(&outcome.preview)
+            .unwrap()
+            .expect("streamed page is connected to the native table workspace");
+        assert_eq!(table.dataset_page.map(|page| page.offset), Some(1));
+        assert_eq!(table.dataset_page.map(|page| page.total_rows), Some(3));
+        assert_eq!(table.workspace.table.row_count(), 1);
+        assert!(table.workspace.summary.contains("rows 2–2 of 3"));
+        assert!(table
+            .workspace
+            .summary
+            .contains("filters applied to all 3 input rows"));
+    }
 }
 
 fn main() {
@@ -602,7 +696,7 @@ fn main() {
         "Data Studio",
         "data-studio",
         data_studio::OPERATIONS,
-        data_studio::handle,
+        gui_data_studio_handler,
         table_workspace_from_result,
     ) {
         eprintln!("{e}");
