@@ -3734,14 +3734,12 @@ impl TypedTable {
                 let source_field = source_schema
                     .field_with_name(&aggregation.column)
                     .map_err(|_| Error::input("Unknown aggregation column"))?;
-                let categorical_extremum = matches!(
-                    aggregation.function.as_str(),
-                    "min" | "max"
-                ) && matches!(
-                    source_field.data_type(),
-                    DataType::Dictionary(_, value_type)
-                        if value_type.as_ref() == &DataType::Utf8
-                );
+                let categorical_extremum = matches!(aggregation.function.as_str(), "min" | "max")
+                    && matches!(
+                        source_field.data_type(),
+                        DataType::Dictionary(_, value_type)
+                            if value_type.as_ref() == &DataType::Utf8
+                    );
                 let data_type = match aggregation.function.as_str() {
                     "count" => DataType::Int64,
                     "min" | "max" if categorical_extremum => DataType::Utf8,
@@ -10435,8 +10433,7 @@ mod tests {
                     (!most_enabled.is_null(row)).then(|| most_enabled.value(row)),
                     (!first_categories.is_null(row))
                         .then(|| first_categories.value(row).to_owned()),
-                    (!last_categories.is_null(row))
-                        .then(|| last_categories.value(row).to_owned()),
+                    (!last_categories.is_null(row)).then(|| last_categories.value(row).to_owned()),
                 ),
             );
         }
