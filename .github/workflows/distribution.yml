@@ -83,7 +83,8 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           echo "$USERPROFILE/.dotnet/tools" >> "$GITHUB_PATH"
-          wix extension add --global WixToolset.Bal.wixext/5.0.2
+          wix extension add --global WixToolset.BootstrapperApplications.wixext/5.0.2
+          wix extension list --global
           wix --version
       - name: Build native locked studio executable
         run: cargo build --locked --release --target "$BUILD_TARGET"
