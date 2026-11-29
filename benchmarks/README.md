@@ -71,8 +71,9 @@ Measure the bounded external workspace sorter separately:
 python3 benchmarks/workspace_external_sort_memory.py target/debug/data-studio
 ```
 
-The benchmark generates a 400,000-row CSV larger than the materialization
-limit, performs complete-dataset ordering with three typed keys, and verifies
+The benchmark generates a 120,000-row CSV larger than the materialization
+byte limit while remaining below the typed cell-count limit, performs
+complete-dataset ordering with three typed keys, and verifies
 the first, middle, and last 100-row pages against an independently sorted
 reference. It records sort-run count, encoded spool bytes, sampled child RSS,
 sampled temporary-file usage, runtime and source preservation. The sorter is

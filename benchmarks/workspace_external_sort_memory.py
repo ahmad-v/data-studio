@@ -105,13 +105,13 @@ def run_query(binary: Path, source: Path, scratch: Path, offset: int,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="headless data-studio executable")
-    parser.add_argument("--rows", type=int, default=400_000)
+    parser.add_argument("--rows", type=int, default=120_000)
     parser.add_argument("--max-rss-kib", type=int, default=512 * 1024)
     parser.add_argument("--max-spool-bytes", type=int, default=1024 * 1024 * 1024)
     args = parser.parse_args()
     binary = args.binary.resolve()
-    if not binary.is_file() or not 100_001 <= args.rows <= 2_000_000:
-        parser.error("binary must exist and rows must be 100,001 to 2,000,000")
+    if not binary.is_file() or not 100_001 <= args.rows <= 125_000:
+        parser.error("binary must exist and rows must be 100,001 to 125,000")
     if platform.system() != "Linux" or not Path("/proc/self/status").exists():
         parser.error("peak process RSS measurement currently requires Linux /proc")
 
@@ -124,7 +124,7 @@ def main() -> int:
             writer = csv.writer(stream, lineterminator="\n")
             writer.writerow(("id", "bucket", "rank", "payload"))
             for row in range(args.rows):
-                writer.writerow((row, (row * 17) % 131, row % 19, f"row-{row:09}-" + "x" * 48))
+                writer.writerow((row, (row * 17) % 131, row % 19, f"row-{row:09}-" + "x" * 256))
         source_bytes = source.stat().st_size
         if source_bytes <= 16 * 1024 * 1024 or source_bytes > 256 * 1024 * 1024:
             parser.error("fixture must exceed the 16 MiB materialization limit and stay within 256 MiB")
