@@ -37,3 +37,20 @@ Local Linux x86_64 development measurement on 2026-11-28: 68,000 rows,
 35,795,343-byte CSV, 767,806-byte Parquet, independently checked mean 4.0,
 source unchanged, and 37,880 KiB peak child RSS. This is one local development
 measurement, not native-matrix or package verification.
+
+Exercise spillable typed grouped aggregation separately:
+
+```sh
+python3 benchmarks/stream_grouped_spill_memory.py target/debug/data-studio
+```
+
+This generates 120,000 unique groups plus a 120,000-row skewed group, imports
+them to typed Parquet, and runs count, sum, mean, and sample variance with a
+1 MiB estimated in-memory aggregation budget. It independently checks every
+group and the skewed sample variance, measures the query process RSS from
+`/proc`, samples peak private temporary-file bytes, records spill runs/runtime/
+output size, and verifies that the source is unchanged and temporary files are
+cleaned. It is an observed Linux x64 benchmark, not an OS resource sandbox or a
+claim of generalized out-of-core joins/sorting. CI runs it in the Integration
+workflow; preserve that output as the actual evidence for each verified code
+head.

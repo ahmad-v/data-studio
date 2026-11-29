@@ -63,7 +63,9 @@ jobs:
             exit "$result"
           fi
       - name: Measure bounded large-file typed query
-        run: python3 benchmarks/stream_typed_query_memory.py target/debug/data-studio
+        run: |
+          python3 benchmarks/stream_typed_query_memory.py target/debug/data-studio
+          python3 benchmarks/stream_grouped_spill_memory.py target/debug/data-studio
       - name: Run headless suite and CLI smoke test
         run: |
           cargo test --locked --no-default-features
