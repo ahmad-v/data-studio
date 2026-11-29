@@ -2430,10 +2430,14 @@ impl StreamAggregateAccumulator {
             }
             if !matches!(
                 &scalar,
-                Scalar::Int64(_) | Scalar::UInt64(_) | Scalar::Float64(_)
+                Scalar::Boolean(_)
+                    | Scalar::Int64(_)
+                    | Scalar::UInt64(_)
+                    | Scalar::Float64(_)
+                    | Scalar::String(_)
             ) {
                 return Err(Error::input(
-                    "Minimum and maximum require Int64, UInt64 or Float64 input columns",
+                    "Minimum and maximum require Boolean, Int64, UInt64, Float64 or UTF-8 input columns",
                 ));
             }
             if matches!(&scalar, Scalar::Float64(value) if !value.is_finite()) {
@@ -2442,7 +2446,7 @@ impl StreamAggregateAccumulator {
             let replace = match value.as_ref() {
                 None => true,
                 Some(previous) => {
-                    let ordering = compare_numeric_scalars(&scalar, previous)?;
+                    let ordering = compare_stream_extrema_scalars(&scalar, previous)?;
                     if *minimum {
                         ordering.is_lt()
                     } else {
@@ -2590,6 +2594,14 @@ fn compare_numeric_scalars(left: &Scalar, right: &Scalar) -> Result<std::cmp::Or
         _ => Err(Error::input(
             "Minimum and maximum values must have the same numeric type",
         )),
+    }
+}
+
+fn compare_stream_extrema_scalars(left: &Scalar, right: &Scalar) -> Result<std::cmp::Ordering> {
+    match (left, right) {
+        (Scalar::Boolean(left), Scalar::Boolean(right)) => Ok(left.cmp(right)),
+        (Scalar::String(left), Scalar::String(right)) => Ok(left.cmp(right)),
+        _ => compare_numeric_scalars(left, right),
     }
 }
 
@@ -3537,7 +3549,7 @@ impl TypedTable {
                         "Count supports Boolean, Int64, UInt64, Float64 and UTF-8 columns",
                     ));
                 }
-                "sum" | "mean" | "variance" | "stddev" | "min" | "max" => {
+                "sum" | "mean" | "variance" | "stddev" => {
                     if !matches!(
                         source_type,
                         DataType::Int64 | DataType::UInt64 | DataType::Float64
@@ -3554,6 +3566,29 @@ impl TypedTable {
                         "min" => StreamAggregateFunction::Min,
                         "max" => StreamAggregateFunction::Max,
                         _ => unreachable!("matched supported numeric aggregate"),
+                    }
+                }
+                "min" | "max" => {
+                    if !matches!(
+                        source_type,
+                        DataType::Boolean
+                            | DataType::Int64
+                            | DataType::UInt64
+                            | DataType::Float64
+                            | DataType::Utf8
+                    ) && !matches!(
+                        source_type,
+                        DataType::Dictionary(_, value_type)
+                            if value_type.as_ref() == &DataType::Utf8
+                    ) {
+                        return Err(Error::input(
+                            "Minimum and maximum support Boolean, numeric, UTF-8 and categorical columns",
+                        ));
+                    }
+                    if aggregation.function == "min" {
+                        StreamAggregateFunction::Min
+                    } else {
+                        StreamAggregateFunction::Max
                     }
                 }
                 _ => {
@@ -3696,16 +3731,24 @@ impl TypedTable {
         }
         if grouped {
             for aggregation in &request.aggregations {
+                let source_field = source_schema
+                    .field_with_name(&aggregation.column)
+                    .map_err(|_| Error::input("Unknown aggregation column"))?;
+                let categorical_extremum = matches!(
+                    aggregation.function.as_str(),
+                    "min" | "max"
+                ) && matches!(
+                    source_field.data_type(),
+                    DataType::Dictionary(_, value_type)
+                        if value_type.as_ref() == &DataType::Utf8
+                );
                 let data_type = match aggregation.function.as_str() {
                     "count" => DataType::Int64,
-                    "min" | "max" => source_schema
-                        .field_with_name(&aggregation.column)
-                        .map_err(|_| Error::input("Unknown aggregation column"))?
-                        .data_type()
-                        .clone(),
+                    "min" | "max" if categorical_extremum => DataType::Utf8,
+                    "min" | "max" => source_field.data_type().clone(),
                     _ => DataType::Float64,
                 };
-                let mut metadata = std::collections::HashMap::new();
+                let mut metadata = source_field.metadata().clone();
                 metadata.insert(
                     "localwright.aggregation".into(),
                     aggregation.function.clone(),
@@ -3714,6 +3757,9 @@ impl TypedTable {
                     "localwright.source_column".into(),
                     aggregation.column.clone(),
                 );
+                if categorical_extremum {
+                    metadata.insert("localwright.logical_type".into(), "categorical".into());
+                }
                 output_fields.push(
                     Field::new(
                         &aggregation.name,
@@ -10248,6 +10294,146 @@ mod tests {
         let global_row = global_reader.records().next().unwrap().unwrap();
         assert!((global_row[0].parse::<f64>().unwrap() - 4.0).abs() < 1e-12);
         assert!(global_reader.records().next().is_none());
+    }
+
+    #[test]
+    fn streaming_grouped_min_max_preserve_boolean_and_string_types() {
+        use arrow_array::RecordBatchReader;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("ordered-groups.csv");
+        let source_parquet = directory.path().join("ordered-groups.parquet");
+        let output = directory.path().join("ordered-groups-result.parquet");
+        std::fs::write(
+            &source_csv,
+            "group,word,enabled,category\nA,pear,true,zeta\nA,apple,false,alpha\nA,mango,true,beta\nB,z,true,omega\nB,a,false,delta\nC,,,\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"string","word":"string","enabled":"boolean","category":"categorical"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+
+        let report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"first_word","column":"word","function":"min"},{"name":"last_word","column":"word","function":"max"},{"name":"least_enabled","column":"enabled","function":"min"},{"name":"most_enabled","column":"enabled","function":"max"},{"name":"first_category","column":"category","function":"min"},{"name":"last_category","column":"category","function":"max"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["input_rows"], 6);
+        assert_eq!(report["output_rows"], 3);
+
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(output).unwrap())
+            .unwrap()
+            .with_batch_size(8)
+            .build()
+            .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(3).data_type(), &DataType::Boolean);
+        assert_eq!(schema.field(4).data_type(), &DataType::Boolean);
+        assert_eq!(schema.field(5).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(6).data_type(), &DataType::Utf8);
+        assert_eq!(
+            schema
+                .field(5)
+                .metadata()
+                .get("localwright.logical_type")
+                .map(String::as_str),
+            Some("categorical")
+        );
+        assert_eq!(
+            schema
+                .field(6)
+                .metadata()
+                .get("localwright.logical_type")
+                .map(String::as_str),
+            Some("categorical")
+        );
+
+        let batch = reader.next().unwrap().unwrap();
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let first_words = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let last_words = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let least_enabled = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let most_enabled = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let first_categories = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let last_categories = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let mut actual = std::collections::HashMap::new();
+        for row in 0..batch.num_rows() {
+            actual.insert(
+                groups.value(row).to_owned(),
+                (
+                    (!first_words.is_null(row)).then(|| first_words.value(row).to_owned()),
+                    (!last_words.is_null(row)).then(|| last_words.value(row).to_owned()),
+                    (!least_enabled.is_null(row)).then(|| least_enabled.value(row)),
+                    (!most_enabled.is_null(row)).then(|| most_enabled.value(row)),
+                    (!first_categories.is_null(row))
+                        .then(|| first_categories.value(row).to_owned()),
+                    (!last_categories.is_null(row))
+                        .then(|| last_categories.value(row).to_owned()),
+                ),
+            );
+        }
+        assert_eq!(
+            actual.get("A"),
+            Some(&(
+                Some("apple".into()),
+                Some("pear".into()),
+                Some(false),
+                Some(true),
+                Some("alpha".into()),
+                Some("zeta".into()),
+            ))
+        );
+        assert_eq!(
+            actual.get("B"),
+            Some(&(
+                Some("a".into()),
+                Some("z".into()),
+                Some(false),
+                Some(true),
+                Some("delta".into()),
+                Some("omega".into()),
+            ))
+        );
+        assert_eq!(actual.get("C"), Some(&(None, None, None, None, None, None)));
+        assert!(reader.next().is_none());
     }
 
     #[test]
