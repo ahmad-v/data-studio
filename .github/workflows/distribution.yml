@@ -279,7 +279,16 @@ jobs:
           assert report["sha256"] and report["bytes"] > 0
           PYJSON
               ;;
-            data-studio) grep -q '"rows": 3' "$RUNNER_TEMP/evidence/operation-output.txt" ;;
+            data-studio)
+              python3 - "$RUNNER_TEMP/evidence/operation-output.txt" <<'PYDATA'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as source:
+              response = json.load(source)
+          preview = json.loads(response["preview"])
+          assert preview["rows"] == 3
+          assert preview["distinct_values"] == 2
+          PYDATA
+              ;;
             speech-studio) grep -q '16000 samples, 1.000 seconds' "$RUNNER_TEMP/evidence/operation-output.txt" ;;
           esac
           export LIFECYCLE_STAGE=source-preservation-and-gui-launch
