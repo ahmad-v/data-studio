@@ -8600,10 +8600,6 @@ impl TypedTable {
                 })
                 .collect::<Vec<_>>()),
         );
-        // Materialized workspace sorting does not spill to disk. Keep the
-        // report shape consistent with the delimited external-sort route.
-        object.insert("external_sort_run_count".into(), serde_json::json!(0));
-        object.insert("external_sort_spool_bytes".into(), serde_json::json!(0));
         Ok(report)
     }
 
@@ -9819,6 +9815,13 @@ mod tests {
 
     #[test]
     fn bounded_delimited_query_matches_materialized_typed_results_and_keeps_one_page() {
+        let without_sort_diagnostics = |mut report: serde_json::Value| {
+            if let Some(report) = report.as_object_mut() {
+                report.remove("external_sort_run_count");
+                report.remove("external_sort_spool_bytes");
+            }
+            report
+        };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("typed-stream.csv");
         std::fs::write(
@@ -9861,7 +9864,7 @@ mod tests {
         let reference = materialized
             .workspace_query_report(make_query(), &Job::new())
             .unwrap();
-        assert_eq!(streamed, reference);
+        assert_eq!(without_sort_diagnostics(streamed.clone()), reference);
         assert_eq!(streamed["source_rows"], 5);
         assert_eq!(streamed["total_rows"], 3);
         assert_eq!(streamed["rows"].as_array().unwrap().len(), 1);
@@ -9898,7 +9901,10 @@ mod tests {
                     &Job::new(),
                 )
                 .unwrap();
-        assert_eq!(sorted_streamed, sorted_reference);
+        assert_eq!(
+            without_sort_diagnostics(sorted_streamed.clone()),
+            sorted_reference
+        );
         assert_eq!(sorted_streamed["dataset_sort_column"], "id");
 
         let categorical_query = WorkspaceQuery {
