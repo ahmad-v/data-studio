@@ -101,7 +101,7 @@
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "PR #59 streaming string-expression end-to-end fixtures and PR #60 native CSV/TSV page navigation passed hosted Check/Integration; PR #61 Welford sample variance/stddev passed Check and Integration and merged at 1591b72. This branch adds grouped min/max coverage for numeric nulls, groups with no observations, and Float64 exactness limits; hosted verification pending."
+      "fixture_status": "PR #59 streaming string-expression end-to-end fixtures and PR #60 native CSV/TSV page navigation passed hosted Check/Integration; PR #61 Welford sample variance/stddev passed Check and Integration and merged at 1591b72. This branch adds grouped min/max coverage for numeric nulls, all-null groups, and exact large UInt64 preservation; hosted verification pending."
     },
     {
       "operation": "stream-numeric-summary",
