@@ -1132,7 +1132,7 @@ fn read_sort_scalar(reader: &mut impl Read) -> Result<Scalar> {
                 _ => return Err(Error::input("Private sort run contains an invalid Boolean")),
             }
         }
-        2 | 3 | 4 => {
+        2..=4 => {
             let mut value = [0u8; 8];
             read_exact(reader, &mut value)?;
             match tag[0] {
@@ -1318,14 +1318,23 @@ fn workspace_sort_page_row(
         .collect::<Result<Vec<_>>>()
 }
 
+struct WorkspaceSortKey<'a> {
+    column: &'a Column,
+    categories: &'a [String],
+    column_index: usize,
+    descending: bool,
+}
+
+struct WorkspaceSortPage {
+    record_count: usize,
+    range: std::ops::Range<usize>,
+}
+
 fn write_workspace_sort_run(
     directory: &Path,
     runs: &mut Vec<PathBuf>,
     records: &mut Vec<WorkspaceSortRecord>,
-    sort_column: &Column,
-    category_values: &[String],
-    sort_column_index: usize,
-    descending: bool,
+    key: &WorkspaceSortKey<'_>,
     spool_bytes: &mut u64,
     job: &Job,
 ) -> Result<()> {
@@ -1342,10 +1351,10 @@ fn write_workspace_sort_run(
     let mut comparison_error = None;
     records.sort_unstable_by(|left, right| {
         match workspace_sort_compare(
-            sort_column,
-            category_values,
-            sort_column_index,
-            descending,
+            key.column,
+            key.categories,
+            key.column_index,
+            key.descending,
             left,
             right,
         ) {
@@ -1389,19 +1398,13 @@ fn merge_workspace_sort_runs(
     runs: &[PathBuf],
     columns: &[Column],
     categories: &[Vec<String>],
-    sort_column_index: usize,
-    descending: bool,
-    record_count: usize,
-    page_start: usize,
-    page_end: usize,
+    key: &WorkspaceSortKey<'_>,
+    page: WorkspaceSortPage,
     job: &Job,
 ) -> Result<Vec<Vec<serde_json::Value>>> {
-    let sort_column = columns
-        .get(sort_column_index)
-        .ok_or_else(|| Error::input("External sort column was lost"))?;
     let sort_categories = categories
-        .get(sort_column_index)
-        .ok_or_else(|| Error::input("External sort category dictionary was lost"))?;
+        .get(key.column_index)
+        .ok_or_else(|| Error::input("External sort column was lost"))?;
     let mut readers = runs
         .iter()
         .map(|path| {
@@ -1414,8 +1417,8 @@ fn merge_workspace_sort_runs(
         .iter_mut()
         .map(|reader| read_workspace_sort_record(reader, columns.len()))
         .collect::<Result<Vec<_>>>()?;
-    let mut page = Vec::with_capacity(page_end.saturating_sub(page_start));
-    for position in 0..record_count {
+    let mut page_rows = Vec::with_capacity(page.range.end.saturating_sub(page.range.start));
+    for position in 0..page.record_count {
         if position % 256 == 0 {
             job.check()?;
         }
@@ -1426,10 +1429,10 @@ fn merge_workspace_sort_runs(
                 None => true,
                 Some(best_index) => {
                     workspace_sort_compare(
-                        sort_column,
+                        key.column,
                         sort_categories,
-                        sort_column_index,
-                        descending,
+                        key.column_index,
+                        key.descending,
                         candidate,
                         current[best_index]
                             .as_ref()
@@ -1445,8 +1448,8 @@ fn merge_workspace_sort_runs(
         let record = current[best]
             .take()
             .ok_or_else(|| Error::input("External sort merge state is invalid"))?;
-        if position >= page_start && position < page_end {
-            page.push(workspace_sort_page_row(&record, categories)?);
+        if page.range.contains(&position) {
+            page_rows.push(workspace_sort_page_row(&record, categories)?);
         }
         current[best] = read_workspace_sort_record(&mut readers[best], columns.len())?;
     }
@@ -1455,7 +1458,7 @@ fn merge_workspace_sort_runs(
             "Private sort run contains unexpected extra rows",
         ));
     }
-    Ok(page)
+    Ok(page_rows)
 }
 
 const MAX_NUMERIC_EXPRESSION_DEPTH: usize = 16;
@@ -5591,6 +5594,12 @@ impl TypedTable {
                     missing[index] += usize::from(matches!(value, Scalar::Null));
                 }
                 if let Some((sort_column_index, descending)) = sort_plan {
+                    let sort_key = WorkspaceSortKey {
+                        column: &columns[sort_column_index],
+                        categories: &categories[sort_column_index],
+                        column_index: sort_column_index,
+                        descending,
+                    };
                     let record = WorkspaceSortRecord {
                         row_index: u64::try_from(row_index).map_err(|_| {
                             Error::new(ErrorKind::Limit, "Workspace row index exceeds UInt64")
@@ -5611,10 +5620,7 @@ impl TypedTable {
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
-                            &columns[sort_column_index],
-                            &categories[sort_column_index],
-                            sort_column_index,
-                            descending,
+                            &sort_key,
                             &mut sort_spool_bytes,
                             job,
                         )?;
@@ -5635,10 +5641,7 @@ impl TypedTable {
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
-                            &columns[sort_column_index],
-                            &categories[sort_column_index],
-                            sort_column_index,
-                            descending,
+                            &sort_key,
                             &mut sort_spool_bytes,
                             job,
                         )?;
@@ -5696,6 +5699,12 @@ impl TypedTable {
             ));
         }
         if let Some((sort_column_index, descending)) = sort_plan {
+            let sort_key = WorkspaceSortKey {
+                column: &columns[sort_column_index],
+                categories: &categories[sort_column_index],
+                column_index: sort_column_index,
+                descending,
+            };
             let temporary = sort_workspace
                 .as_ref()
                 .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?;
@@ -5703,10 +5712,7 @@ impl TypedTable {
                 temporary.path(),
                 &mut sort_runs,
                 &mut sort_records,
-                &columns[sort_column_index],
-                &categories[sort_column_index],
-                sort_column_index,
-                descending,
+                &sort_key,
                 &mut sort_spool_bytes,
                 job,
             )?;
@@ -5714,11 +5720,11 @@ impl TypedTable {
                 &sort_runs,
                 &columns,
                 &categories,
-                sort_column_index,
-                descending,
-                matched_rows,
-                query.offset,
-                page_end,
+                &sort_key,
+                WorkspaceSortPage {
+                    record_count: matched_rows,
+                    range: query.offset..page_end,
+                },
                 job,
             )?;
         }
