@@ -1702,6 +1702,8 @@ enum StreamAggregateFunction {
     Variance,
     /// Sample standard deviation derived from the Welford sample variance.
     StdDev,
+    Min,
+    Max,
 }
 
 struct StreamAggregatePlan {
@@ -1731,6 +1733,10 @@ enum StreamAggregateAccumulator {
         count: u64,
         standard_deviation: bool,
     },
+    Extremum {
+        value: Option<f64>,
+        minimum: bool,
+    },
 }
 
 impl StreamAggregateAccumulator {
@@ -1757,6 +1763,14 @@ impl StreamAggregateAccumulator {
                 m2: 0.0,
                 count: 0,
                 standard_deviation: true,
+            },
+            StreamAggregateFunction::Min => Self::Extremum {
+                value: None,
+                minimum: true,
+            },
+            StreamAggregateFunction::Max => Self::Extremum {
+                value: None,
+                minimum: false,
             },
         }
     }
@@ -1787,7 +1801,7 @@ impl StreamAggregateAccumulator {
             }
             _ => {
                 return Err(Error::input(
-                    "Sum, mean, sample variance and sample standard deviation require numeric input columns",
+                    "Numeric aggregations require Int64, UInt64 or Float64 input columns",
                 ))
             }
         };
@@ -1835,6 +1849,16 @@ impl StreamAggregateAccumulator {
                         "Grouped variance produced a non-finite result",
                     ));
                 }
+            }
+            Self::Extremum {
+                value: current,
+                minimum,
+            } => {
+                *current = Some(match *current {
+                    Some(previous) if *minimum => previous.min(value),
+                    Some(previous) => previous.max(value),
+                    None => value,
+                });
             }
             Self::Count(_) => unreachable!(),
         }
@@ -1885,7 +1909,11 @@ impl StreamAggregateAccumulator {
                     ))
                 }
             }
-            Self::Sum { .. } | Self::Mean { .. } | Self::Variance { .. } => Ok(Scalar::Null),
+            Self::Extremum { value: Some(value), .. } => Ok(Scalar::Float64(*value)),
+            Self::Sum { .. }
+            | Self::Mean { .. }
+            | Self::Variance { .. }
+            | Self::Extremum { value: None, .. } => Ok(Scalar::Null),
         }
     }
 }
@@ -2811,13 +2839,13 @@ impl TypedTable {
                         "Count supports Boolean, Int64, UInt64, Float64 and UTF-8 columns",
                     ))
                 }
-                "sum" | "mean" | "variance" | "stddev" => {
+                "sum" | "mean" | "variance" | "stddev" | "min" | "max" => {
                     if !matches!(
                         source_type,
                         DataType::Int64 | DataType::UInt64 | DataType::Float64
                     ) {
                         return Err(Error::input(
-                            "Sum, mean, sample variance and sample standard deviation require Int64, UInt64 or Float64 columns",
+                            "Numeric aggregations require Int64, UInt64 or Float64 columns",
                         ));
                     }
                     match aggregation.function.as_str() {
@@ -2825,12 +2853,14 @@ impl TypedTable {
                         "mean" => StreamAggregateFunction::Mean,
                         "variance" => StreamAggregateFunction::Variance,
                         "stddev" => StreamAggregateFunction::StdDev,
+                        "min" => StreamAggregateFunction::Min,
+                        "max" => StreamAggregateFunction::Max,
                         _ => unreachable!("matched supported numeric aggregate"),
                     }
                 }
                 _ => {
                     return Err(Error::input(
-                        "Aggregation function must be count, sum, mean, variance or stddev",
+                        "Aggregation function must be count, sum, mean, variance, stddev, min or max",
                     ))
                 }
             };
@@ -8982,7 +9012,7 @@ mod tests {
         let source_csv = directory.path().join("groups.csv");
         let source_parquet = directory.path().join("groups.parquet");
         let output = directory.path().join("groups-result.parquet");
-        std::fs::write(&source_csv, "group,score\nA,1\nA,3\nB,\nB,5\n,7\n").unwrap();
+        std::fs::write(&source_csv, "group,score\nA,1\nA,3\nB,\nB,5\n,7\nC,\n").unwrap();
         TypedTable::stream_import_delimited_to_parquet(
             &source_csv,
             b',',
@@ -8996,13 +9026,13 @@ mod tests {
             &source_parquet,
             &output,
             b',',
-            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"},{"name":"sample_variance","column":"score","function":"variance"},{"name":"sample_sd","column":"score","function":"stddev"}]}"#,
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"},{"name":"sample_variance","column":"score","function":"variance"},{"name":"sample_sd","column":"score","function":"stddev"},{"name":"minimum","column":"score","function":"min"},{"name":"maximum","column":"score","function":"max"}]}"#,
             &Job::new(),
         )
         .unwrap();
-        assert_eq!(report["input_rows"], 5);
-        assert_eq!(report["output_rows"], 3);
-        assert_eq!(report["aggregations"], 5);
+        assert_eq!(report["input_rows"], 6);
+        assert_eq!(report["output_rows"], 4);
+        assert_eq!(report["aggregations"], 7);
         assert_eq!(std::fs::read(&source_parquet).unwrap(), source_before);
 
         let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
@@ -9027,6 +9057,10 @@ mod tests {
         assert!(schema.field(4).is_nullable());
         assert_eq!(schema.field(5).data_type(), &DataType::Float64);
         assert!(schema.field(5).is_nullable());
+        assert_eq!(schema.field(6).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(7).data_type(), &DataType::Float64);
+        assert!(schema.field(6).is_nullable());
+        assert!(schema.field(7).is_nullable());
         assert_eq!(
             schema
                 .field(2)
@@ -9066,6 +9100,16 @@ mod tests {
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
+        let minima = batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let maxima = batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         let mut actual = std::collections::HashMap::new();
         for row in 0..batch.num_rows() {
             let key = if groups.is_null(row) {
@@ -9081,20 +9125,34 @@ mod tests {
                     (!means.is_null(row)).then(|| means.value(row)),
                     (!variances.is_null(row)).then(|| variances.value(row)),
                     (!standard_deviations.is_null(row)).then(|| standard_deviations.value(row)),
+                    (!minima.is_null(row)).then(|| minima.value(row)),
+                    (!maxima.is_null(row)).then(|| maxima.value(row)),
                 ),
             );
         }
         assert_eq!(
             actual.get(&Some("A".into())),
-            Some(&(2, Some(4.0), Some(2.0), Some(2.0), Some(2.0_f64.sqrt())))
+            Some(&(
+                2,
+                Some(4.0),
+                Some(2.0),
+                Some(2.0),
+                Some(2.0_f64.sqrt()),
+                Some(1.0),
+                Some(3.0)
+            ))
         );
         assert_eq!(
             actual.get(&Some("B".into())),
-            Some(&(1, Some(5.0), Some(5.0), None, None))
+            Some(&(1, Some(5.0), Some(5.0), None, None, Some(5.0), Some(5.0)))
         );
         assert_eq!(
             actual.get(&None),
-            Some(&(1, Some(7.0), Some(7.0), None, None))
+            Some(&(1, Some(7.0), Some(7.0), None, None, Some(7.0), Some(7.0)))
+        );
+        assert_eq!(
+            actual.get(&Some("C".into())),
+            Some(&(0, None, None, None, None, None, None))
         );
         assert!(reader.next().is_none());
 
@@ -9163,6 +9221,18 @@ mod tests {
             standard_deviation.finish().unwrap(),
             Scalar::Float64(2.5_f64.sqrt())
         );
+        let mut minimum = StreamAggregateAccumulator::new(StreamAggregateFunction::Min);
+        let mut maximum = StreamAggregateAccumulator::new(StreamAggregateFunction::Max);
+        for value in [Scalar::Float64(3.0), Scalar::Null, Scalar::Float64(-4.0)] {
+            minimum.update(value.clone()).unwrap();
+            maximum.update(value).unwrap();
+        }
+        assert_eq!(minimum.finish().unwrap(), Scalar::Float64(-4.0));
+        assert_eq!(maximum.finish().unwrap(), Scalar::Float64(3.0));
+        let mut exact_minimum = StreamAggregateAccumulator::new(StreamAggregateFunction::Min);
+        assert!(exact_minimum
+            .update(Scalar::UInt64(9_007_199_254_740_993))
+            .is_err());
 
         let mut singleton = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
         singleton.update(Scalar::Null).unwrap();
