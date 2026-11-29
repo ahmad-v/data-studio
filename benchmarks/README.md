@@ -64,3 +64,18 @@ matched the independent reference, the source hash was unchanged, and the
 private scratch directory was empty after completion. This is a single local
 development measurement; hosted Integration and other-platform behavior remain
 separate verification.
+
+Measure the bounded external workspace sorter separately:
+
+```sh
+python3 benchmarks/workspace_external_sort_memory.py target/debug/data-studio
+```
+
+The benchmark generates a 400,000-row CSV larger than the materialization
+limit, performs complete-dataset ordering with three typed keys, and verifies
+the first, middle, and last 100-row pages against an independently sorted
+reference. It records sort-run count, encoded spool bytes, sampled child RSS,
+sampled temporary-file usage, runtime and source preservation. The sorter is
+bounded by its existing source, run, chunk and spool limits. This is paginated
+workspace inspection, not an out-of-core transformed-output route or a claim
+of unlimited dataset support. CI executes the benchmark in Integration.

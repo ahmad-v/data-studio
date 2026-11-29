@@ -6508,6 +6508,8 @@ impl TypedTable {
             "dataset_sort_column": query.sort.as_ref().or_else(|| query.sort_keys.first()).map_or(serde_json::Value::Null, |sort| serde_json::json!(sort.column)),
             "dataset_sort_descending": query.sort.as_ref().or_else(|| query.sort_keys.first()).is_some_and(|sort| sort.descending),
             "dataset_sort_keys": query.sort.iter().chain(query.sort_keys.iter()).map(|sort| serde_json::json!({"column": sort.column, "descending": sort.descending})).collect::<Vec<_>>(),
+            "external_sort_run_count": sort_runs.len(),
+            "external_sort_spool_bytes": sort_spool_bytes,
         });
         if serde_json::to_vec(&report)
             .map_err(|error| Error::input(error.to_string()))?
@@ -10007,6 +10009,8 @@ mod tests {
         assert_eq!(report["rows"][1][1], 96);
         assert_eq!(report["dataset_sort_column"], "bucket");
         assert_eq!(report["dataset_sort_keys"].as_array().unwrap().len(), 2);
+        assert!(report["external_sort_run_count"].as_u64().unwrap() > 1);
+        assert!(report["external_sort_spool_bytes"].as_u64().unwrap() > 0);
         assert_eq!(
             report["rows"][0][2].as_str().unwrap().chars().count(),
             MAX_WORKSPACE_TEXT_CHARS + 1
