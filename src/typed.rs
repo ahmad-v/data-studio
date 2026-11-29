@@ -2682,6 +2682,7 @@ impl DiskAggregateSpill {
         job: &Job,
         input_rows: u64,
         mut emit: impl FnMut(String, StreamAggregateState) -> Result<()>,
+        mut after_emit: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut statement = self
             .database
@@ -2726,6 +2727,7 @@ impl DiskAggregateSpill {
                 Some(_) => {
                     let (old_key, old_state) = pending.take().expect("pending state exists");
                     emit(old_key, old_state)?;
+                    after_emit()?;
                     pending = Some((key, state));
                 }
                 None => pending = Some((key, state)),
@@ -2734,6 +2736,7 @@ impl DiskAggregateSpill {
         if let Some((key, state)) = pending {
             job.check()?;
             emit(key, state)?;
+            after_emit()?;
         }
         job.progress(total, total);
         Ok(())
@@ -3871,6 +3874,24 @@ impl TypedTable {
         parameter: &str,
         job: &Job,
     ) -> Result<serde_json::Value> {
+        Self::stream_typed_query_to_output_with_merge_hook(
+            input,
+            output,
+            output_delimiter,
+            parameter,
+            job,
+            None,
+        )
+    }
+
+    fn stream_typed_query_to_output_with_merge_hook(
+        input: &Path,
+        output: &Path,
+        output_delimiter: u8,
+        parameter: &str,
+        job: &Job,
+        mut merge_hook: Option<&mut dyn FnMut() -> Result<()>>,
+    ) -> Result<serde_json::Value> {
         const MAX_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
         const MAX_ROW_GROUPS: usize = 8_192;
@@ -4749,8 +4770,17 @@ impl TypedTable {
                     if let Some(spill) = spill_store.as_mut() {
                         let pending_groups = std::mem::take(&mut grouped_state);
                         spill.flush(pending_groups, job)?;
-                        spill
-                            .for_each_merged_group(job, input_rows, |_, state| emit_state(state))?;
+                        spill.for_each_merged_group(
+                            job,
+                            input_rows,
+                            |_, state| emit_state(state),
+                            || {
+                                if let Some(hook) = merge_hook.as_deref_mut() {
+                                    hook()?;
+                                }
+                                Ok(())
+                            },
+                        )?;
                     } else {
                         let mut groups = grouped_state.drain().collect::<Vec<_>>();
                         groups.sort_by(|left, right| left.0.cmp(&right.0));
@@ -11388,7 +11418,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(spill
-                .for_each_merged_group(&Job::new(), 0, |_, _| Ok(()))
+                .for_each_merged_group(&Job::new(), 0, |_, _| Ok(()), || Ok(()))
                 .is_err());
             assert!(directory_path.exists());
         }
@@ -11746,32 +11776,19 @@ mod tests {
 
         let cancelled_output = directory.path().join("many-groups-cancelled.parquet");
         let cancel_job = Job::new();
-        let cancel_handle = cancel_job.clone();
-        let cancel_thread = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let mut input_complete = false;
-            while std::time::Instant::now() < deadline {
-                if let Some(fraction) = cancel_handle.fraction() {
-                    if fraction >= 1.0 {
-                        input_complete = true;
-                    } else if input_complete {
-                        cancel_handle.cancel();
-                        return true;
-                    }
-                }
-                std::thread::yield_now();
-            }
-            false
-        });
-        let cancelled_result = TypedTable::stream_typed_query_to_output(
+        let cancel_during_merge = cancel_job.clone();
+        let mut cancel_after_merge_emit = || {
+            cancel_during_merge.cancel();
+            cancel_job.check()
+        };
+        let cancelled_result = TypedTable::stream_typed_query_to_output_with_merge_hook(
             &source_parquet,
             &cancelled_output,
             b',',
             r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"n","column":"value","function":"count"}]}"#,
             &cancel_job,
+            Some(&mut cancel_after_merge_emit),
         );
-        let cancellation_observed = cancel_thread.join().unwrap();
-        assert!(cancellation_observed, "merge phase was too brief to cancel");
         assert_eq!(cancelled_result.unwrap_err().kind, ErrorKind::Cancelled);
         assert!(!cancelled_output.exists());
 
