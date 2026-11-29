@@ -32,7 +32,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "inspect-table",
         label: "Inspect typed table",
-        hint: r#"Optional JSON query: {"worksheet":"Data","filters":[{"column":"score","comparison":"gte","value":"10"}],"sort":{"column":"date","descending":true},"offset":0,"limit":100}. `worksheet` is optional for XLSX (leave blank/default for the first sheet); a plain worksheet name remains supported. Up to eight typed filters apply to the complete dataset before page selection. Unsorted CSV/TSV queries stream two passes from disk and retain only schema state, bounded category dictionaries, counters and the selected page (maximum 256 MiB source, 8 MiB record, 32 MiB category text and 100,000 categories). Global sort, XLSX and Parquet use the existing 16 MiB in-memory path; this is a streaming table query, not a general out-of-core transformation engine. Table header sort and search apply only to the displayed page. Optional output is not supported."#,
+        hint: r#"Optional JSON query: {"worksheet":"Data","filters":[{"column":"score","comparison":"gte","value":"10"}],"sort":{"column":"date","descending":true},"offset":0,"limit":100}. `worksheet` is optional for XLSX (leave blank/default for the first sheet); a plain worksheet name remains supported. Up to eight typed filters apply to the complete dataset before page selection. CSV/TSV queries stream two passes from disk and retain schema state, bounded category dictionaries, counters and the requested page. Dataset-wide CSV/TSV sorting uses stable typed external runs (8 MiB memory chunks, 1 GiB private temporary spool). Source limit is 256 MiB, records 8 MiB, categories 32 MiB/100,000 values. XLSX and Parquet table inspection still use the bounded in-memory route. This is bounded query execution, not a general unlimited out-of-core transformation engine. Table header sort and search apply only to the displayed page. Optional output is not supported."#,
     },
     Operation {
         id: "export-typed-parquet",
@@ -2796,7 +2796,7 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
             .extension()
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase);
-        if sheet.is_none() && query.sort.is_none() {
+        if sheet.is_none() {
             if let Some(delimiter) = match input_kind.as_deref() {
                 Some("csv") => Some(b','),
                 Some("tsv") => Some(b'\t'),
@@ -2811,7 +2811,7 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                 )?;
                 return Ok(Outcome {
                     preview: serde_json::to_string(&report)?,
-                    warnings: vec!["CSV/TSV table queries infer the typed schema in one pass, then apply filters over the full dataset while retaining only the requested page. The source byte snapshot remains bounded by the input limit. Queries requiring global sorting use the in-memory typed route; no out-of-core sorting is provided. Header sort and search apply only to the displayed page. The source is unchanged.".into()],
+                    warnings: vec!["CSV/TSV table queries infer schema, apply filters and dataset-wide sorting before pagination, and retain only the requested page. Sorting uses stable typed external runs with an 8 MiB chunk and a 1 GiB private spool limit; input remains bounded to 256 MiB and this does not make other transformations out-of-core. Header sort and search apply only to the displayed page. The source is unchanged.".into()],
                     ..Outcome::default()
                 });
             }

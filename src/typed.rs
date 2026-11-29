@@ -12,8 +12,8 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     hash::{BuildHasher, Hash, Hasher},
-    io::{self, Cursor, Read, Seek, SeekFrom, Write},
-    path::Path,
+    io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -26,6 +26,11 @@ const MAX_WORKSPACE_QUERY_FILTERS: usize = 8;
 const MAX_WORKSPACE_PAGE_ROWS: usize = 100;
 const MAX_WORKSPACE_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WORKSPACE_RECORD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_WORKSPACE_SORT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_WORKSPACE_SORT_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_WORKSPACE_SORT_RUNS: usize = 64;
+const MAX_WORKSPACE_SORT_SCALAR_BYTES: usize = MAX_WORKSPACE_RECORD_BYTES;
+const MAX_WORKSPACE_SORT_ROWS: usize = 2_000_000;
 const MAX_WORKSPACE_CATEGORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKSPACE_CATEGORY_VALUES: usize = 100_000;
 const MAX_GROUP_SUMMARY_STREAM_BYTES: u64 = 256 * 1024 * 1024;
@@ -926,6 +931,498 @@ fn compare_scalar(column: &Column, left: &Scalar, right: &Scalar) -> Result<std:
             )));
         }
     })
+}
+
+#[derive(Debug)]
+struct WorkspaceSortRecord {
+    row_index: u64,
+    values: Vec<Scalar>,
+}
+
+fn compare_workspace_scalar(
+    column: &Column,
+    categories: &[String],
+    left: &Scalar,
+    right: &Scalar,
+) -> Result<std::cmp::Ordering> {
+    Ok(match (left, right) {
+        (Scalar::Categorical(left), Scalar::Categorical(right)) => categories
+            .get(*left as usize)
+            .ok_or_else(|| Error::input("Typed category is outside its dictionary"))?
+            .cmp(
+                categories
+                    .get(*right as usize)
+                    .ok_or_else(|| Error::input("Typed category is outside its dictionary"))?,
+            ),
+        (Scalar::Categorical(left), Scalar::String(right)) => categories
+            .get(*left as usize)
+            .ok_or_else(|| Error::input("Typed category is outside its dictionary"))?
+            .cmp(right),
+        (Scalar::String(left), Scalar::Categorical(right)) => left.cmp(
+            categories
+                .get(*right as usize)
+                .ok_or_else(|| Error::input("Typed category is outside its dictionary"))?,
+        ),
+        _ => compare_scalar(column, left, right)?,
+    })
+}
+
+fn workspace_sort_compare(
+    column: &Column,
+    categories: &[String],
+    column_index: usize,
+    descending: bool,
+    left: &WorkspaceSortRecord,
+    right: &WorkspaceSortRecord,
+) -> Result<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let left_value = left
+        .values
+        .get(column_index)
+        .ok_or_else(|| Error::input("External sort row has a missing column"))?;
+    let right_value = right
+        .values
+        .get(column_index)
+        .ok_or_else(|| Error::input("External sort row has a missing column"))?;
+    let ordering = match (left_value, right_value) {
+        (Scalar::Null, Scalar::Null) => Ordering::Equal,
+        (Scalar::Null, _) => Ordering::Greater,
+        (_, Scalar::Null) => Ordering::Less,
+        _ => compare_workspace_scalar(column, categories, left_value, right_value)?,
+    };
+    let ordering = if descending
+        && !matches!(left_value, Scalar::Null)
+        && !matches!(right_value, Scalar::Null)
+    {
+        ordering.reverse()
+    } else {
+        ordering
+    };
+    Ok(if ordering == Ordering::Equal {
+        left.row_index.cmp(&right.row_index)
+    } else {
+        ordering
+    })
+}
+
+fn workspace_sort_memory_bytes(record: &WorkspaceSortRecord) -> Result<usize> {
+    record.values.iter().try_fold(
+        std::mem::size_of::<WorkspaceSortRecord>()
+            .checked_add(record.values.len().saturating_mul(std::mem::size_of::<Scalar>()))
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort memory estimate overflowed"))?,
+        |total, value| {
+            let text_bytes = match value {
+                Scalar::String(text) => text.len(),
+                _ => 0,
+            };
+            total
+                .checked_add(text_bytes)
+                .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort memory estimate overflowed"))
+        },
+    )
+}
+
+fn workspace_sort_record_encoded_bytes(record: &WorkspaceSortRecord) -> Result<u64> {
+    let mut bytes = 12u64;
+    for value in &record.values {
+        let additional = match value {
+            Scalar::Null => 1,
+            Scalar::Boolean(_) => 2,
+            Scalar::Int64(_) | Scalar::UInt64(_) | Scalar::Float64(_) => 9,
+            Scalar::Date(_) => 7,
+            Scalar::Time(_) => 9,
+            Scalar::DateTime(value) => 16 + u64::from(value.offset_minutes.is_some()) * 2,
+            Scalar::Categorical(_) => 5,
+            Scalar::String(value) => 9u64
+                .checked_add(u64::try_from(value.len()).map_err(|_| {
+                    Error::new(ErrorKind::Limit, "External sort string is too large")
+                })?)
+                .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort row is too large"))?,
+        };
+        bytes = bytes
+            .checked_add(additional)
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort row is too large"))?;
+    }
+    Ok(bytes)
+}
+
+fn invalid_sort_run(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn write_sort_scalar(writer: &mut impl Write, value: &Scalar) -> io::Result<()> {
+    match value {
+        Scalar::Null => writer.write_all(&[0]),
+        Scalar::Boolean(value) => writer.write_all(&[1, u8::from(*value)]),
+        Scalar::Int64(value) => {
+            writer.write_all(&[2])?;
+            writer.write_all(&value.to_le_bytes())
+        }
+        Scalar::UInt64(value) => {
+            writer.write_all(&[3])?;
+            writer.write_all(&value.to_le_bytes())
+        }
+        Scalar::Float64(value) => {
+            writer.write_all(&[4])?;
+            writer.write_all(&value.to_bits().to_le_bytes())
+        }
+        Scalar::Date(value) => {
+            writer.write_all(&[5])?;
+            writer.write_all(&value.year.to_le_bytes())?;
+            writer.write_all(&[value.month, value.day])
+        }
+        Scalar::Time(value) => {
+            writer.write_all(&[6])?;
+            writer.write_all(&value.seconds.to_le_bytes())?;
+            writer.write_all(&value.nanoseconds.to_le_bytes())
+        }
+        Scalar::DateTime(value) => {
+            writer.write_all(&[7])?;
+            writer.write_all(&value.date.year.to_le_bytes())?;
+            writer.write_all(&[value.date.month, value.date.day])?;
+            writer.write_all(&value.time.seconds.to_le_bytes())?;
+            writer.write_all(&value.time.nanoseconds.to_le_bytes())?;
+            match value.offset_minutes {
+                Some(offset) => {
+                    writer.write_all(&[1])?;
+                    writer.write_all(&offset.to_le_bytes())
+                }
+                None => writer.write_all(&[0]),
+            }
+        }
+        Scalar::Categorical(value) => {
+            writer.write_all(&[8])?;
+            writer.write_all(&value.to_le_bytes())
+        }
+        Scalar::String(value) => {
+            let length = u64::try_from(value.len())
+                .map_err(|_| invalid_sort_run("External sort string exceeds its limit"))?;
+            writer.write_all(&[9])?;
+            writer.write_all(&length.to_le_bytes())?;
+            writer.write_all(value.as_bytes())
+        }
+    }
+}
+
+fn read_sort_scalar(reader: &mut impl Read) -> Result<Scalar> {
+    let mut tag = [0u8; 1];
+    reader
+        .read_exact(&mut tag)
+        .map_err(|error| Error::input(format!("Could not read private sort run: {error}")))?;
+    let read_exact = |reader: &mut dyn Read, target: &mut [u8]| {
+        reader
+            .read_exact(target)
+            .map_err(|error| Error::input(format!("Could not read private sort run: {error}")))
+    };
+    Ok(match tag[0] {
+        0 => Scalar::Null,
+        1 => {
+            let mut value = [0u8; 1];
+            read_exact(reader, &mut value)?;
+            match value[0] {
+                0 => Scalar::Boolean(false),
+                1 => Scalar::Boolean(true),
+                _ => return Err(Error::input("Private sort run contains an invalid Boolean")),
+            }
+        }
+        2 | 3 | 4 => {
+            let mut value = [0u8; 8];
+            read_exact(reader, &mut value)?;
+            match tag[0] {
+                2 => Scalar::Int64(i64::from_le_bytes(value)),
+                3 => Scalar::UInt64(u64::from_le_bytes(value)),
+                _ => Scalar::Float64(f64::from_bits(u64::from_le_bytes(value))),
+            }
+        }
+        5 => {
+            let mut year = [0u8; 4];
+            let mut month_day = [0u8; 2];
+            read_exact(reader, &mut year)?;
+            read_exact(reader, &mut month_day)?;
+            Scalar::Date(Date {
+                year: i32::from_le_bytes(year),
+                month: month_day[0],
+                day: month_day[1],
+            })
+        }
+        6 => {
+            let mut seconds = [0u8; 4];
+            let mut nanoseconds = [0u8; 4];
+            read_exact(reader, &mut seconds)?;
+            read_exact(reader, &mut nanoseconds)?;
+            Scalar::Time(Time {
+                seconds: u32::from_le_bytes(seconds),
+                nanoseconds: u32::from_le_bytes(nanoseconds),
+            })
+        }
+        7 => {
+            let mut year = [0u8; 4];
+            let mut month_day = [0u8; 2];
+            let mut seconds = [0u8; 4];
+            let mut nanoseconds = [0u8; 4];
+            let mut has_offset = [0u8; 1];
+            read_exact(reader, &mut year)?;
+            read_exact(reader, &mut month_day)?;
+            read_exact(reader, &mut seconds)?;
+            read_exact(reader, &mut nanoseconds)?;
+            read_exact(reader, &mut has_offset)?;
+            let offset_minutes = match has_offset[0] {
+                0 => None,
+                1 => {
+                    let mut offset = [0u8; 2];
+                    read_exact(reader, &mut offset)?;
+                    Some(i16::from_le_bytes(offset))
+                }
+                _ => return Err(Error::input("Private sort run contains an invalid timezone flag")),
+            };
+            Scalar::DateTime(DateTime {
+                date: Date {
+                    year: i32::from_le_bytes(year),
+                    month: month_day[0],
+                    day: month_day[1],
+                },
+                time: Time {
+                    seconds: u32::from_le_bytes(seconds),
+                    nanoseconds: u32::from_le_bytes(nanoseconds),
+                },
+                offset_minutes,
+            })
+        }
+        8 => {
+            let mut value = [0u8; 4];
+            read_exact(reader, &mut value)?;
+            Scalar::Categorical(u32::from_le_bytes(value))
+        }
+        9 => {
+            let mut length = [0u8; 8];
+            read_exact(reader, &mut length)?;
+            let length = usize::try_from(u64::from_le_bytes(length))
+                .map_err(|_| Error::input("Private sort string is outside platform limits"))?;
+            if length > MAX_WORKSPACE_SORT_SCALAR_BYTES {
+                return Err(Error::new(ErrorKind::Limit, "Private sort string exceeds its limit"));
+            }
+            let mut bytes = vec![0u8; length];
+            read_exact(reader, &mut bytes)?;
+            Scalar::String(String::from_utf8(bytes).map_err(|_| {
+                Error::input("Private sort run contains invalid UTF-8")
+            })?)
+        }
+        _ => return Err(Error::input("Private sort run contains an invalid scalar tag")),
+    })
+}
+
+fn write_workspace_sort_record(writer: &mut impl Write, record: &WorkspaceSortRecord) -> io::Result<()> {
+    let row_index = record.row_index.to_le_bytes();
+    let count = u32::try_from(record.values.len())
+        .map_err(|_| invalid_sort_run("External sort row has too many columns"))?
+        .to_le_bytes();
+    writer.write_all(&row_index)?;
+    writer.write_all(&count)?;
+    for value in &record.values {
+        write_sort_scalar(writer, value)?;
+    }
+    Ok(())
+}
+
+fn read_workspace_sort_record(
+    reader: &mut impl Read,
+    expected_columns: usize,
+) -> Result<Option<WorkspaceSortRecord>> {
+    let mut first = [0u8; 1];
+    if reader
+        .read(&mut first)
+        .map_err(|error| Error::input(format!("Could not read private sort run: {error}")))?
+        == 0
+    {
+        return Ok(None);
+    }
+    let mut remaining = [0u8; 7];
+    reader
+        .read_exact(&mut remaining)
+        .map_err(|error| Error::input(format!("Truncated private sort run: {error}")))?;
+    let mut row_index = [0u8; 8];
+    row_index[0] = first[0];
+    row_index[1..].copy_from_slice(&remaining);
+    let row_index = u64::from_le_bytes(row_index);
+    let mut count = [0u8; 4];
+    reader
+        .read_exact(&mut count)
+        .map_err(|error| Error::input(format!("Truncated private sort run: {error}")))?;
+    let count = usize::try_from(u32::from_le_bytes(count))
+        .map_err(|_| Error::input("Private sort run column count is invalid"))?;
+    if count != expected_columns {
+        return Err(Error::input("Private sort run column count changed"));
+    }
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(read_sort_scalar(reader)?);
+    }
+    Ok(Some(WorkspaceSortRecord { row_index, values }))
+}
+
+fn workspace_sort_page_row(
+    record: &WorkspaceSortRecord,
+    categories: &[Vec<String>],
+) -> Result<Vec<serde_json::Value>> {
+    record
+        .values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            Ok(match value {
+                Scalar::Null => serde_json::Value::Null,
+                Scalar::Boolean(value) => serde_json::json!(value),
+                Scalar::Int64(value) => serde_json::json!(value),
+                Scalar::UInt64(value) => serde_json::json!(value),
+                Scalar::Float64(value) => serde_json::json!(value),
+                Scalar::Date(date) => serde_json::json!(format!(
+                    "{:04}-{:02}-{:02}", date.year, date.month, date.day
+                )),
+                Scalar::Time(time) => serde_json::json!(format_time(*time)),
+                Scalar::DateTime(datetime) => serde_json::json!(format_datetime(*datetime)),
+                Scalar::Categorical(category) => {
+                    let category = categories
+                        .get(index)
+                        .and_then(|values| values.get(*category as usize))
+                        .ok_or_else(|| Error::input("Table page category is outside its dictionary"))?;
+                    serde_json::json!(bounded_workspace_text(category))
+                }
+                Scalar::String(value) => serde_json::json!(bounded_workspace_text(value)),
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+}
+
+fn write_workspace_sort_run(
+    directory: &Path,
+    runs: &mut Vec<PathBuf>,
+    records: &mut Vec<WorkspaceSortRecord>,
+    sort_column: &Column,
+    category_values: &[String],
+    sort_column_index: usize,
+    descending: bool,
+    spool_bytes: &mut u64,
+    job: &Job,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    if runs.len() >= MAX_WORKSPACE_SORT_RUNS {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "External workspace sort exceeded its 64-run limit",
+        ));
+    }
+    job.check()?;
+    let mut comparison_error = None;
+    records.sort_unstable_by(|left, right| {
+        match workspace_sort_compare(
+            sort_column,
+            category_values,
+            sort_column_index,
+            descending,
+            left,
+            right,
+        ) {
+            Ok(ordering) => ordering,
+            Err(error) => {
+                if comparison_error.is_none() {
+                    comparison_error = Some(error);
+                }
+                std::cmp::Ordering::Equal
+            }
+        }
+    });
+    if let Some(error) = comparison_error {
+        return Err(error);
+    }
+    let path = directory.join(format!("run-{:04}.bin", runs.len()));
+    let mut writer = BufWriter::new(File::create(&path)?);
+    for (index, record) in records.iter().enumerate() {
+        if index % 256 == 0 {
+            job.check()?;
+        }
+        *spool_bytes = spool_bytes
+            .checked_add(workspace_sort_record_encoded_bytes(record)?)
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort spool size overflowed"))?;
+        if *spool_bytes > MAX_WORKSPACE_SORT_SPOOL_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "External workspace sort exceeded its 1 GiB temporary spool limit",
+            ));
+        }
+        write_workspace_sort_record(&mut writer, record)
+            .map_err(|error| Error::input(format!("Could not write private sort run: {error}")))?;
+    }
+    writer.flush()?;
+    runs.push(path);
+    records.clear();
+    Ok(())
+}
+
+fn merge_workspace_sort_runs(
+    runs: &[PathBuf],
+    columns: &[Column],
+    categories: &[Vec<String>],
+    sort_column_index: usize,
+    descending: bool,
+    record_count: usize,
+    page_start: usize,
+    page_end: usize,
+    job: &Job,
+) -> Result<Vec<Vec<serde_json::Value>>> {
+    let sort_column = columns
+        .get(sort_column_index)
+        .ok_or_else(|| Error::input("External sort column was lost"))?;
+    let sort_categories = categories
+        .get(sort_column_index)
+        .ok_or_else(|| Error::input("External sort category dictionary was lost"))?;
+    let mut readers = runs
+        .iter()
+        .map(|path| File::open(path).map(BufReader::new).map_err(Into::into))
+        .collect::<Result<Vec<_>>>()?;
+    let mut current = readers
+        .iter_mut()
+        .map(|reader| read_workspace_sort_record(reader, columns.len()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut page = Vec::with_capacity(page_end.saturating_sub(page_start));
+    for position in 0..record_count {
+        if position % 256 == 0 {
+            job.check()?;
+        }
+        let mut best: Option<usize> = None;
+        for (index, candidate) in current.iter().enumerate() {
+            let Some(candidate) = candidate else { continue };
+            let replace = match best {
+                None => true,
+                Some(best_index) => workspace_sort_compare(
+                    sort_column,
+                    sort_categories,
+                    sort_column_index,
+                    descending,
+                    candidate,
+                    current[best_index]
+                        .as_ref()
+                        .ok_or_else(|| Error::input("External sort merge state is invalid"))?,
+                )? == std::cmp::Ordering::Less,
+            };
+            if replace {
+                best = Some(index);
+            }
+        }
+        let best = best.ok_or_else(|| Error::input("Private sort run ended before all rows"))?;
+        let record = current[best]
+            .take()
+            .ok_or_else(|| Error::input("External sort merge state is invalid"))?;
+        if position >= page_start && position < page_end {
+            page.push(workspace_sort_page_row(&record, categories)?);
+        }
+        current[best] = read_workspace_sort_record(&mut readers[best], columns.len())?;
+    }
+    if current.iter().any(Option::is_some) {
+        return Err(Error::input("Private sort run contains unexpected extra rows"));
+    }
+    Ok(page)
 }
 
 const MAX_NUMERIC_EXPRESSION_DEPTH: usize = 16;
@@ -4463,10 +4960,10 @@ impl TypedTable {
         }))
     }
 
-    /// Run a bounded two-pass CSV/TSV table query directly from the input file.
-    /// Converted rows are not materialized: only schema inference, bounded
-    /// categorical dictionaries, row counters and the requested filtered page
-    /// are retained. Global sorting still uses the regular materialized path.
+    /// Run a bounded two-pass CSV/TSV query with optional external typed sorting.
+    /// Unsorted queries retain only the requested page. Sorted queries spill
+    /// stable, typed runs into a private temporary directory and merge only the
+    /// requested page; source, memory-chunk, run-count and spool limits apply.
     /// Summarize a delimited file in two bounded passes without retaining its
     /// rows. Memory use is proportional to the number and size of distinct
     /// group keys, capped by the typed-table group and text limits.
@@ -4804,10 +5301,10 @@ impl TypedTable {
         })
     }
 
-    /// Run a bounded two-pass CSV/TSV table query directly from the input file.
-    /// Converted rows are not materialized: only schema inference, bounded
-    /// categorical dictionaries, row counters and the requested filtered page
-    /// are retained. Global sorting still uses the regular materialized path.
+    /// Run a bounded two-pass CSV/TSV query with optional external typed sorting.
+    /// Unsorted queries retain only the requested page. Sorted queries spill
+    /// stable typed runs to a private directory and merge only the requested
+    /// page, subject to source, chunk, run-count and spool limits.
     pub(crate) fn workspace_delimited_query_report(
         path: &Path,
         delimiter: u8,
@@ -4815,7 +5312,6 @@ impl TypedTable {
         query: WorkspaceQuery,
         job: &Job,
     ) -> Result<serde_json::Value> {
-        debug_assert!(query.sort.is_none());
         let mut source = File::open(path)
             .map_err(|error| Error::input(format!("Could not open table source: {error}")))?;
         let initial_metadata = source
@@ -4827,7 +5323,7 @@ impl TypedTable {
         if initial_metadata.len() > MAX_WORKSPACE_STREAM_BYTES {
             return Err(Error::new(
                 ErrorKind::Limit,
-                "Unsorted CSV/TSV workspace queries are limited to 256 MiB",
+                "CSV/TSV workspace queries are limited to 256 MiB",
             ));
         }
         let initial_len = initial_metadata.len();
@@ -4877,6 +5373,12 @@ impl TypedTable {
                 "Table source changed during typed schema inference; retry the query",
             ));
         }
+        if query.sort.is_some() && source_rows > MAX_WORKSPACE_SORT_ROWS {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "External CSV/TSV table sorting is limited to 2 million input rows",
+            ));
+        }
         let kinds = headers
             .iter()
             .zip(inference)
@@ -4912,6 +5414,26 @@ impl TypedTable {
                 Ok((index, filter.comparison, expected))
             })
             .collect::<Result<Vec<_>>>()?;
+        let sort_plan = query
+            .sort
+            .as_ref()
+            .map(|sort| {
+                let index = columns
+                    .iter()
+                    .position(|column| column.name == sort.column)
+                    .ok_or_else(|| Error::input(format!("Unknown sort column: {:?}", sort.column)))?;
+                Ok((index, sort.descending))
+            })
+            .transpose()?;
+        let sort_workspace = if sort_plan.is_some() {
+            Some(tempfile::tempdir()?)
+        } else {
+            None
+        };
+        let mut sort_runs = Vec::<PathBuf>::new();
+        let mut sort_records = Vec::<WorkspaceSortRecord>::new();
+        let mut sort_buffer_bytes = 0usize;
+        let mut sort_spool_bytes = 0u64;
         let mut datetime_awareness = vec![None; headers.len()];
         let mut categories = (0..headers.len())
             .map(|_| Vec::<String>::new())
@@ -5007,7 +5529,12 @@ impl TypedTable {
                                 && value_is_null
                                 && expected_is_null);
                         }
-                        let ordering = compare_scalar(&columns[*index], value, expected)?;
+                        let ordering = compare_workspace_scalar(
+                            &columns[*index],
+                            &categories[*index],
+                            value,
+                            expected,
+                        )?;
                         Ok(match comparison {
                             TypedComparison::Eq => ordering == std::cmp::Ordering::Equal,
                             TypedComparison::Ne => ordering != std::cmp::Ordering::Equal,
@@ -5024,7 +5551,56 @@ impl TypedTable {
                 for (index, value) in values.iter().enumerate() {
                     missing[index] += usize::from(matches!(value, Scalar::Null));
                 }
-                if matched_rows >= query.offset && matched_rows < page_end {
+                if let Some((sort_column_index, descending)) = sort_plan {
+                    let record = WorkspaceSortRecord {
+                        row_index: u64::try_from(row_index).map_err(|_| {
+                            Error::new(ErrorKind::Limit, "Workspace row index exceeds UInt64")
+                        })?,
+                        values,
+                    };
+                    let record_bytes = workspace_sort_memory_bytes(&record)?;
+                    if !sort_records.is_empty()
+                        && sort_buffer_bytes.saturating_add(record_bytes)
+                            > MAX_WORKSPACE_SORT_CHUNK_BYTES
+                    {
+                        write_workspace_sort_run(
+                            sort_workspace
+                                .as_ref()
+                                .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?
+                                .path(),
+                            &mut sort_runs,
+                            &mut sort_records,
+                            &columns[sort_column_index],
+                            &categories[sort_column_index],
+                            sort_column_index,
+                            descending,
+                            &mut sort_spool_bytes,
+                            job,
+                        )?;
+                        sort_buffer_bytes = 0;
+                    }
+                    sort_buffer_bytes = sort_buffer_bytes
+                        .checked_add(record_bytes)
+                        .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort chunk size overflowed"))?;
+                    sort_records.push(record);
+                    if sort_buffer_bytes >= MAX_WORKSPACE_SORT_CHUNK_BYTES {
+                        write_workspace_sort_run(
+                            sort_workspace
+                                .as_ref()
+                                .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?
+                                .path(),
+                            &mut sort_runs,
+                            &mut sort_records,
+                            &columns[sort_column_index],
+                            &categories[sort_column_index],
+                            sort_column_index,
+                            descending,
+                            &mut sort_spool_bytes,
+                            job,
+                        )?;
+                        sort_buffer_bytes = 0;
+                    }
+                } else if matched_rows >= query.offset && matched_rows < page_end {
                     page_rows.push(
                         values
                             .iter()
@@ -5059,6 +5635,9 @@ impl TypedTable {
                     );
                 }
                 matched_rows += 1;
+                if row_index % 1_024 == 0 {
+                    job.progress(row_index as u64, source_rows as u64);
+                }
             }
         }
         let final_metadata = source
@@ -5071,6 +5650,33 @@ impl TypedTable {
             return Err(Error::input(
                 "Table source changed during typed query; retry the operation",
             ));
+        }
+        if let Some((sort_column_index, descending)) = sort_plan {
+            let temporary = sort_workspace
+                .as_ref()
+                .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?;
+            write_workspace_sort_run(
+                temporary.path(),
+                &mut sort_runs,
+                &mut sort_records,
+                &columns[sort_column_index],
+                &categories[sort_column_index],
+                sort_column_index,
+                descending,
+                &mut sort_spool_bytes,
+                job,
+            )?;
+            page_rows = merge_workspace_sort_runs(
+                &sort_runs,
+                &columns,
+                &categories,
+                sort_column_index,
+                descending,
+                matched_rows,
+                query.offset,
+                page_end,
+                job,
+            )?;
         }
         let displayed_rows = page_rows.len();
         let row_offset = query.offset.min(matched_rows);
@@ -5100,8 +5706,8 @@ impl TypedTable {
             "headers": headers,
             "schema": schema,
             "dataset_filtered": !query.filters.is_empty(),
-            "dataset_sort_column": serde_json::Value::Null,
-            "dataset_sort_descending": false,
+            "dataset_sort_column": query.sort.as_ref().map_or(serde_json::Value::Null, |sort| serde_json::json!(sort.column)),
+            "dataset_sort_descending": query.sort.as_ref().is_some_and(|sort| sort.descending),
         });
         if serde_json::to_vec(&report)
             .map_err(|error| Error::input(error.to_string()))?
@@ -8436,6 +9042,70 @@ mod tests {
         assert_eq!(streamed["rows"][0][4], "fourth");
         assert_eq!(streamed["schema"][4]["missing"], 1);
 
+        let sorted_query = WorkspaceQuery {
+            sort: Some(WorkspaceSort {
+                column: "id".into(),
+                descending: true,
+            }),
+            ..make_query()
+        };
+        let sorted_streamed = TypedTable::workspace_delimited_query_report(
+            &path,
+            b',',
+            SchemaRequest::default(),
+            sorted_query,
+            &Job::new(),
+        )
+        .unwrap();
+        let sorted_reference = TypedTable::from_path(
+            &path,
+            None,
+            SchemaRequest::default(),
+            &Job::new(),
+        )
+        .unwrap()
+        .workspace_query_report(
+            WorkspaceQuery {
+                sort: Some(WorkspaceSort {
+                    column: "id".into(),
+                    descending: true,
+                }),
+                ..make_query()
+            },
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(sorted_streamed, sorted_reference);
+        assert_eq!(sorted_streamed["dataset_sort_column"], "id");
+
+        let categorical_query = WorkspaceQuery {
+            filters: vec![WorkspaceFilter {
+                column: "group".into(),
+                comparison: TypedComparison::Eq,
+                value: "A".into(),
+            }],
+            sort: Some(WorkspaceSort {
+                column: "group".into(),
+                descending: true,
+            }),
+            ..WorkspaceQuery::default()
+        };
+        let categorical_streamed = TypedTable::workspace_delimited_query_report(
+            &path,
+            b',',
+            SchemaRequest {
+                overrides: [("group".into(), ColumnType::Categorical)]
+                    .into_iter()
+                    .collect(),
+                ..SchemaRequest::default()
+            },
+            categorical_query,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(categorical_streamed["total_rows"], 3);
+        assert_eq!(categorical_streamed["rows"][0][3], "A");
+
         let empty = TypedTable::workspace_delimited_query_report(
             &path,
             b',',
@@ -8467,7 +9137,7 @@ mod tests {
     }
 
     #[test]
-    fn unsorted_workspace_query_streams_a_file_larger_than_the_materialized_limit() {
+    fn workspace_query_external_merge_sorts_a_file_larger_than_the_materialized_limit() {
         use std::io::Write as _;
 
         let directory = tempfile::tempdir().unwrap();
@@ -8488,8 +9158,12 @@ mod tests {
             filters: vec![WorkspaceFilter {
                 column: "id".into(),
                 comparison: TypedComparison::Gte,
-                value: "19995".into(),
+                value: "0".into(),
             }],
+            sort: Some(WorkspaceSort {
+                column: "id".into(),
+                descending: true,
+            }),
             ..WorkspaceQuery::default()
         };
         let report = TypedTable::workspace_delimited_query_report(
@@ -8501,15 +9175,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report["source_rows"], 20_000);
-        assert_eq!(report["total_rows"], 5);
+        assert_eq!(report["total_rows"], 20_000);
         assert_eq!(report["row_offset"], 2);
         assert_eq!(report["displayed_rows"], 2);
         assert_eq!(report["rows"][0][0], 19_997);
-        assert_eq!(report["rows"][1][0], 19_998);
+        assert_eq!(report["rows"][1][0], 19_996);
         assert_eq!(
             report["rows"][0][1].as_str().unwrap().chars().count(),
             MAX_WORKSPACE_TEXT_CHARS + 1
         );
+    }
+
+    #[test]
+    fn external_workspace_sort_preserves_uint64_order_stability_and_nulls_last() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("uint64-sort.csv");
+        std::fs::write(
+            &path,
+            "key,label\n18446744073709551615,first\n18446744073709551615,second\n1,small\n,missing\n",
+        )
+        .unwrap();
+        let report = TypedTable::workspace_delimited_query_report(
+            &path,
+            b',',
+            SchemaRequest {
+                overrides: [("key".into(), ColumnType::UInt64)].into_iter().collect(),
+                ..SchemaRequest::default()
+            },
+            WorkspaceQuery {
+                sort: Some(WorkspaceSort {
+                    column: "key".into(),
+                    descending: true,
+                }),
+                limit: Some(4),
+                ..WorkspaceQuery::default()
+            },
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["rows"][0][0], 18_446_744_073_709_551_615u64);
+        assert_eq!(report["rows"][0][1], "first");
+        assert_eq!(report["rows"][1][1], "second");
+        assert_eq!(report["rows"][2][0], 1);
+        assert_eq!(report["rows"][3][0], serde_json::Value::Null);
+        assert_eq!(report["rows"][3][1], "missing");
     }
 
     #[test]
