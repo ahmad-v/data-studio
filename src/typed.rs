@@ -2357,6 +2357,7 @@ struct StreamAggregateState {
 enum StreamAggregateAccumulator {
     Count(u64),
     Sum {
+        value: Option<Scalar>,
         sum: f64,
         compensation: f64,
         count: u64,
@@ -2382,6 +2383,7 @@ impl StreamAggregateAccumulator {
         match function {
             StreamAggregateFunction::Count => Self::Count(0),
             StreamAggregateFunction::Sum => Self::Sum {
+                value: None,
                 sum: 0.0,
                 compensation: 0.0,
                 count: 0,
@@ -2421,6 +2423,66 @@ impl StreamAggregateAccumulator {
                         Error::new(ErrorKind::Limit, "Grouped count exceeds UInt64")
                     })?;
                 }
+            }
+            return Ok(());
+        }
+        if let Self::Sum {
+            value,
+            sum,
+            compensation,
+            count,
+        } = self
+        {
+            if matches!(&scalar, Scalar::Null) {
+                return Ok(());
+            }
+            match scalar {
+                Scalar::Int64(incoming) => match value {
+                    None => *value = Some(Scalar::Int64(incoming)),
+                    Some(Scalar::Int64(total)) => {
+                        *total = total.checked_add(incoming).ok_or_else(|| {
+                            Error::new(ErrorKind::Limit, "Grouped Int64 sum overflowed")
+                        })?;
+                    }
+                    _ => {
+                        return Err(Error::input("Grouped sum input type changed while reading"))
+                    }
+                },
+                Scalar::UInt64(incoming) => match value {
+                    None => *value = Some(Scalar::UInt64(incoming)),
+                    Some(Scalar::UInt64(total)) => {
+                        *total = total.checked_add(incoming).ok_or_else(|| {
+                            Error::new(ErrorKind::Limit, "Grouped UInt64 sum overflowed")
+                        })?;
+                    }
+                    _ => {
+                        return Err(Error::input("Grouped sum input type changed while reading"))
+                    }
+                },
+                Scalar::Float64(incoming) if incoming.is_finite() => {
+                    if value.is_none() {
+                        *value = Some(Scalar::Float64(0.0));
+                    } else if !matches!(value, Some(Scalar::Float64(_))) {
+                        return Err(Error::input("Grouped sum input type changed while reading"));
+                    }
+                    let next = *sum + incoming;
+                    if sum.abs() >= incoming.abs() {
+                        *compensation += (*sum - next) + incoming;
+                    } else {
+                        *compensation += (incoming - next) + *sum;
+                    }
+                    *sum = next;
+                }
+                Scalar::Float64(_) => {
+                    return Err(Error::input("Non-finite aggregate input is rejected"));
+                }
+                _ => return Err(Error::input("Grouped sum requires a numeric input column")),
+            }
+            *count = count.checked_add(1).ok_or_else(|| {
+                Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+            })?;
+            if !sum.is_finite() || !compensation.is_finite() {
+                return Err(Error::input("Grouped sum produced a non-finite result"));
             }
             return Ok(());
         }
@@ -2479,25 +2541,7 @@ impl StreamAggregateAccumulator {
             }
         };
         match self {
-            Self::Sum {
-                sum,
-                compensation,
-                count,
-            } => {
-                let next = *sum + value;
-                if sum.abs() >= value.abs() {
-                    *compensation += (*sum - next) + value;
-                } else {
-                    *compensation += (value - next) + *sum;
-                }
-                *sum = next;
-                *count = count.checked_add(1).ok_or_else(|| {
-                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
-                })?;
-                if !sum.is_finite() || !compensation.is_finite() {
-                    return Err(Error::input("Grouped sum produced a non-finite result"));
-                }
-            }
+            Self::Sum { .. } => unreachable!("sum inputs are handled with type preservation"),
             Self::Mean { mean, count } => {
                 *count = count.checked_add(1).ok_or_else(|| {
                     Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
@@ -2535,9 +2579,11 @@ impl StreamAggregateAccumulator {
                 Error::new(ErrorKind::Limit, "Grouped count exceeds Int64 output range")
             })?)),
             Self::Sum {
+                value: Some(Scalar::Float64(_)),
                 sum,
                 compensation,
                 count,
+                ..
             } if *count > 0 => {
                 let total = *sum + *compensation;
                 if total.is_finite() {
@@ -2546,6 +2592,16 @@ impl StreamAggregateAccumulator {
                     Err(Error::input("Grouped sum produced a non-finite result"))
                 }
             }
+            Self::Sum {
+                value: Some(Scalar::Int64(value)),
+                count,
+                ..
+            } if *count > 0 => Ok(Scalar::Int64(*value)),
+            Self::Sum {
+                value: Some(Scalar::UInt64(value)),
+                count,
+                ..
+            } if *count > 0 => Ok(Scalar::UInt64(*value)),
             Self::Mean { mean, count } if *count > 0 => Ok(Scalar::Float64(*mean)),
             Self::Variance {
                 m2,
@@ -3744,6 +3800,7 @@ impl TypedTable {
                     "count" => DataType::Int64,
                     "min" | "max" if categorical_extremum => DataType::Utf8,
                     "min" | "max" => source_field.data_type().clone(),
+                    "sum" => source_field.data_type().clone(),
                     _ => DataType::Float64,
                 };
                 let mut metadata = source_field.metadata().clone();
@@ -10609,6 +10666,135 @@ mod tests {
             .unwrap();
         assert_eq!(minimum.value(0), 9_007_199_254_740_993);
         assert_eq!(maximum.value(0), 18_446_744_073_709_551_614);
+    }
+
+    #[test]
+    fn streaming_grouped_sum_preserves_full_range_integer_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("uint-sums.csv");
+        let source_parquet = directory.path().join("uint-sums.parquet");
+        let output = directory.path().join("uint-sums-result.parquet");
+        std::fs::write(
+            &source_csv,
+            "group,value\nA,9007199254740993\nA,100\nB,18446744073709551614\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"group":"string","value":"uint64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"total","column":"value","function":"sum"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+            .unwrap();
+        assert_eq!(reader.schema().field(1).data_type(), &DataType::UInt64);
+        let batch = reader.build().unwrap().next().unwrap().unwrap();
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let totals = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let actual = (0..batch.num_rows())
+            .map(|row| (groups.value(row), totals.value(row)))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(actual["A"], 9_007_199_254_741_093);
+        assert_eq!(actual["B"], 18_446_744_073_709_551_614);
+
+        let signed_csv = directory.path().join("int-sums.csv");
+        let signed_parquet = directory.path().join("int-sums.parquet");
+        let signed_output = directory.path().join("int-sums-result.parquet");
+        std::fs::write(
+            &signed_csv,
+            "group,value\nA,9007199254740993\nA,2\nB,9223372036854775807\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &signed_csv,
+            b',',
+            &signed_parquet,
+            r#"{"overrides":{"group":"string","value":"int64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        TypedTable::stream_typed_query_to_output(
+            &signed_parquet,
+            &signed_output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"total","column":"value","function":"sum"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&signed_output).unwrap())
+            .unwrap();
+        assert_eq!(reader.schema().field(1).data_type(), &DataType::Int64);
+        let batch = reader.build().unwrap().next().unwrap().unwrap();
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let totals = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let actual = (0..batch.num_rows())
+            .map(|row| (groups.value(row), totals.value(row)))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(actual["A"], 9_007_199_254_740_995);
+        assert_eq!(actual["B"], i64::MAX);
+    }
+
+    #[test]
+    fn streaming_grouped_integer_sum_rejects_overflow_without_publishing() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, kind, first, second) in [
+            ("unsigned", "uint64", "18446744073709551615", "1"),
+            ("signed", "int64", "9223372036854775807", "1"),
+        ] {
+            let source_csv = directory.path().join(format!("{name}.csv"));
+            let source_parquet = directory.path().join(format!("{name}.parquet"));
+            let output = directory.path().join(format!("{name}-overflow.parquet"));
+            std::fs::write(
+                &source_csv,
+                format!("group,value\nA,{first}\nA,{second}\n"),
+            )
+            .unwrap();
+            TypedTable::stream_import_delimited_to_parquet(
+                &source_csv,
+                b',',
+                &source_parquet,
+                &format!(r#"{{"overrides":{{"group":"string","value":"{kind}"}}}}"#),
+                &Job::new(),
+            )
+            .unwrap();
+            let error = TypedTable::stream_typed_query_to_output(
+                &source_parquet,
+                &output,
+                b',',
+                r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"total","column":"value","function":"sum"}]}"#,
+                &Job::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Limit);
+            assert!(!output.exists());
+        }
     }
 
     #[test]
