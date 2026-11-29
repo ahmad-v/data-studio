@@ -1008,16 +1008,23 @@ fn workspace_sort_compare(
 fn workspace_sort_memory_bytes(record: &WorkspaceSortRecord) -> Result<usize> {
     record.values.iter().try_fold(
         std::mem::size_of::<WorkspaceSortRecord>()
-            .checked_add(record.values.len().saturating_mul(std::mem::size_of::<Scalar>()))
-            .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort memory estimate overflowed"))?,
+            .checked_add(
+                record
+                    .values
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Scalar>()),
+            )
+            .ok_or_else(|| {
+                Error::new(ErrorKind::Limit, "External sort memory estimate overflowed")
+            })?,
         |total, value| {
             let text_bytes = match value {
                 Scalar::String(text) => text.len(),
                 _ => 0,
             };
-            total
-                .checked_add(text_bytes)
-                .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort memory estimate overflowed"))
+            total.checked_add(text_bytes).ok_or_else(|| {
+                Error::new(ErrorKind::Limit, "External sort memory estimate overflowed")
+            })
         },
     )
 }
@@ -1173,7 +1180,11 @@ fn read_sort_scalar(reader: &mut impl Read) -> Result<Scalar> {
                     read_exact(reader, &mut offset)?;
                     Some(i16::from_le_bytes(offset))
                 }
-                _ => return Err(Error::input("Private sort run contains an invalid timezone flag")),
+                _ => {
+                    return Err(Error::input(
+                        "Private sort run contains an invalid timezone flag",
+                    ));
+                }
             };
             Scalar::DateTime(DateTime {
                 date: Date {
@@ -1199,19 +1210,30 @@ fn read_sort_scalar(reader: &mut impl Read) -> Result<Scalar> {
             let length = usize::try_from(u64::from_le_bytes(length))
                 .map_err(|_| Error::input("Private sort string is outside platform limits"))?;
             if length > MAX_WORKSPACE_SORT_SCALAR_BYTES {
-                return Err(Error::new(ErrorKind::Limit, "Private sort string exceeds its limit"));
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "Private sort string exceeds its limit",
+                ));
             }
             let mut bytes = vec![0u8; length];
             read_exact(reader, &mut bytes)?;
-            Scalar::String(String::from_utf8(bytes).map_err(|_| {
-                Error::input("Private sort run contains invalid UTF-8")
-            })?)
+            Scalar::String(
+                String::from_utf8(bytes)
+                    .map_err(|_| Error::input("Private sort run contains invalid UTF-8"))?,
+            )
         }
-        _ => return Err(Error::input("Private sort run contains an invalid scalar tag")),
+        _ => {
+            return Err(Error::input(
+                "Private sort run contains an invalid scalar tag",
+            ));
+        }
     })
 }
 
-fn write_workspace_sort_record(writer: &mut impl Write, record: &WorkspaceSortRecord) -> io::Result<()> {
+fn write_workspace_sort_record(
+    writer: &mut impl Write,
+    record: &WorkspaceSortRecord,
+) -> io::Result<()> {
     let row_index = record.row_index.to_le_bytes();
     let count = u32::try_from(record.values.len())
         .map_err(|_| invalid_sort_run("External sort row has too many columns"))?
@@ -1276,7 +1298,8 @@ fn workspace_sort_page_row(
                 Scalar::UInt64(value) => serde_json::json!(value),
                 Scalar::Float64(value) => serde_json::json!(value),
                 Scalar::Date(date) => serde_json::json!(format!(
-                    "{:04}-{:02}-{:02}", date.year, date.month, date.day
+                    "{:04}-{:02}-{:02}",
+                    date.year, date.month, date.day
                 )),
                 Scalar::Time(time) => serde_json::json!(format_time(*time)),
                 Scalar::DateTime(datetime) => serde_json::json!(format_datetime(*datetime)),
@@ -1284,7 +1307,9 @@ fn workspace_sort_page_row(
                     let category = categories
                         .get(index)
                         .and_then(|values| values.get(*category as usize))
-                        .ok_or_else(|| Error::input("Table page category is outside its dictionary"))?;
+                        .ok_or_else(|| {
+                            Error::input("Table page category is outside its dictionary")
+                        })?;
                     serde_json::json!(bounded_workspace_text(category))
                 }
                 Scalar::String(value) => serde_json::json!(bounded_workspace_text(value)),
@@ -1399,16 +1424,18 @@ fn merge_workspace_sort_runs(
             let Some(candidate) = candidate else { continue };
             let replace = match best {
                 None => true,
-                Some(best_index) => workspace_sort_compare(
-                    sort_column,
-                    sort_categories,
-                    sort_column_index,
-                    descending,
-                    candidate,
-                    current[best_index]
-                        .as_ref()
-                        .ok_or_else(|| Error::input("External sort merge state is invalid"))?,
-                )? == std::cmp::Ordering::Less,
+                Some(best_index) => {
+                    workspace_sort_compare(
+                        sort_column,
+                        sort_categories,
+                        sort_column_index,
+                        descending,
+                        candidate,
+                        current[best_index]
+                            .as_ref()
+                            .ok_or_else(|| Error::input("External sort merge state is invalid"))?,
+                    )? == std::cmp::Ordering::Less
+                }
             };
             if replace {
                 best = Some(index);
@@ -1424,7 +1451,9 @@ fn merge_workspace_sort_runs(
         current[best] = read_workspace_sort_record(&mut readers[best], columns.len())?;
     }
     if current.iter().any(Option::is_some) {
-        return Err(Error::input("Private sort run contains unexpected extra rows"));
+        return Err(Error::input(
+            "Private sort run contains unexpected extra rows",
+        ));
     }
     Ok(page)
 }
@@ -2431,15 +2460,15 @@ impl StreamAggregateAccumulator {
             Scalar::Int64(_) | Scalar::UInt64(_) => {
                 return Err(Error::input(
                     "Grouped numeric inputs must be exactly representable as Float64",
-                ))
+                ));
             }
             Scalar::Float64(_) => {
-                return Err(Error::input("Non-finite aggregate input is rejected"))
+                return Err(Error::input("Non-finite aggregate input is rejected"));
             }
             _ => {
                 return Err(Error::input(
                     "Numeric aggregations require Int64, UInt64 or Float64 input columns",
-                ))
+                ));
             }
         };
         match self {
@@ -2899,7 +2928,7 @@ fn resolve_stream_string_expression(
                 _ => {
                     return Err(Error::input(format!(
                         "String expression column {name:?} must be UTF-8 or categorical"
-                    )))
+                    )));
                 }
             }
             if !needed.contains(&index) {
@@ -2948,7 +2977,9 @@ fn resolve_stream_string_expression(
                 || find.chars().count() > 1024
                 || replace.len() > MAX_STRING_EXPRESSION_LITERAL_BYTES
             {
-                return Err(Error::input("String replacement needs a nonempty search (up to 1,024 characters) and replacement up to 16 KiB"));
+                return Err(Error::input(
+                    "String replacement needs a nonempty search (up to 1,024 characters) and replacement up to 16 KiB",
+                ));
             }
             ResolvedStreamStringExpr::ReplaceLiteral {
                 value: Box::new(resolve_stream_string_expression(
@@ -3128,7 +3159,7 @@ impl ResolvedArithmeticExpression {
             _ => {
                 return Err(Error::input(
                     "Arithmetic expression operator must be add, sub, mul or div",
-                ))
+                ));
             }
         };
         if !value.is_finite() {
@@ -3296,7 +3327,7 @@ impl TypedTable {
                 _ => {
                     return Err(Error::input(
                         "Grouped keys support Boolean, Int64, UInt64, Float64 and UTF-8",
-                    ))
+                    ));
                 }
             }
             if !output_names.insert(name.clone()) {
@@ -3355,8 +3386,8 @@ impl TypedTable {
                             DataType::Float64 => ColumnType::Float64,
                             _ => {
                                 return Err(Error::input(format!(
-                                "Arithmetic input column {name:?} must be Int64, UInt64 or Float64"
-                            )))
+                                    "Arithmetic input column {name:?} must be Int64, UInt64 or Float64"
+                                )));
                             }
                         };
                         if !needed.contains(&index) {
@@ -3501,7 +3532,7 @@ impl TypedTable {
                 "count" => {
                     return Err(Error::input(
                         "Count supports Boolean, Int64, UInt64, Float64 and UTF-8 columns",
-                    ))
+                    ));
                 }
                 "sum" | "mean" | "variance" | "stddev" | "min" | "max" => {
                     if !matches!(
@@ -3522,9 +3553,11 @@ impl TypedTable {
                         _ => unreachable!("matched supported numeric aggregate"),
                     }
                 }
-                _ => return Err(Error::input(
-                    "Aggregation function must be count, sum, mean, variance, stddev, min or max",
-                )),
+                _ => {
+                    return Err(Error::input(
+                        "Aggregation function must be count, sum, mean, variance, stddev, min or max",
+                    ));
+                }
             };
             if !needed.contains(&source_index) {
                 needed.push(source_index);
@@ -5425,7 +5458,9 @@ impl TypedTable {
                 let index = columns
                     .iter()
                     .position(|column| column.name == sort.column)
-                    .ok_or_else(|| Error::input(format!("Unknown sort column: {:?}", sort.column)))?;
+                    .ok_or_else(|| {
+                        Error::input(format!("Unknown sort column: {:?}", sort.column))
+                    })?;
                 Ok((index, sort.descending))
             })
             .transpose()?;
@@ -5570,7 +5605,9 @@ impl TypedTable {
                         write_workspace_sort_run(
                             sort_workspace
                                 .as_ref()
-                                .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?
+                                .ok_or_else(|| {
+                                    Error::input("Private sort workspace is unavailable")
+                                })?
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
@@ -5583,15 +5620,18 @@ impl TypedTable {
                         )?;
                         sort_buffer_bytes = 0;
                     }
-                    sort_buffer_bytes = sort_buffer_bytes
-                        .checked_add(record_bytes)
-                        .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort chunk size overflowed"))?;
+                    sort_buffer_bytes =
+                        sort_buffer_bytes.checked_add(record_bytes).ok_or_else(|| {
+                            Error::new(ErrorKind::Limit, "External sort chunk size overflowed")
+                        })?;
                     sort_records.push(record);
                     if sort_buffer_bytes >= MAX_WORKSPACE_SORT_CHUNK_BYTES {
                         write_workspace_sort_run(
                             sort_workspace
                                 .as_ref()
-                                .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?
+                                .ok_or_else(|| {
+                                    Error::input("Private sort workspace is unavailable")
+                                })?
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
@@ -9061,24 +9101,20 @@ mod tests {
             &Job::new(),
         )
         .unwrap();
-        let sorted_reference = TypedTable::from_path(
-            &path,
-            None,
-            SchemaRequest::default(),
-            &Job::new(),
-        )
-        .unwrap()
-        .workspace_query_report(
-            WorkspaceQuery {
-                sort: Some(WorkspaceSort {
-                    column: "id".into(),
-                    descending: true,
-                }),
-                ..make_query()
-            },
-            &Job::new(),
-        )
-        .unwrap();
+        let sorted_reference =
+            TypedTable::from_path(&path, None, SchemaRequest::default(), &Job::new())
+                .unwrap()
+                .workspace_query_report(
+                    WorkspaceQuery {
+                        sort: Some(WorkspaceSort {
+                            column: "id".into(),
+                            descending: true,
+                        }),
+                        ..make_query()
+                    },
+                    &Job::new(),
+                )
+                .unwrap();
         assert_eq!(sorted_streamed, sorted_reference);
         assert_eq!(sorted_streamed["dataset_sort_column"], "id");
 
