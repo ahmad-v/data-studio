@@ -37,3 +37,5 @@ No capability is marked device-verified or released. The merged typed-processing
 | error-bar-chart | Labeled uncertainty SVG/PDF; accepts the same optional axis/tick/legend controls; supplied bounds must contain estimates and log axes require positive input values | Configured log-axis/error-bar fixture added alongside existing invalid-bound and source-preservation checks; hosted Check/Integration pending |
 
 See section 04-07 and 10 of the master specification for complete targets.
+
+| colored-scatter | Typed numeric x/y/value columns; Localwright scientific palette and accessible colorbar; fixed limits and linear/log axes; SVG or physical-size vector PDF | Added native operation fixtures for palette labels, limits, log axes, PDF dimensions, invalid configuration, no-overwrite and source preservation; hosted verification pending |

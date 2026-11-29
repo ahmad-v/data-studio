@@ -183,9 +183,13 @@ Expression nodes support `add`, `subtract`, `multiply`, `divide`, `negate`, `abs
 
 ## Scientific palette catalog
 
-The pinned Localwright core revision `bfe1291c03a3a72a7f32b7d57f47166346cef98c` bundles these offline maps: sequential `batlow`, `viridis`, `cividis`, `plasma`, `inferno`, and `magma`; diverging `vik`; and qualitative `batlowS`. It also provides reusable linear/log10 axes, tick configuration and uncertainty/error-bar vector rendering used by Data Studio figures. The names are stable in Localwright's Rust palette API. Data Studio exposes axis settings through the native line, scatter and error-bar JSON controls; its multi-series chart `palette` field still accepts `batlowS` only, so the sequential and diverging maps are not yet selectable in these chart operations.
+The pinned Localwright core revision `1de898f1ff34a12f1d9585571be704498950b0bd` bundles these offline maps: sequential `batlow`, `viridis`, `cividis`, `plasma`, `inferno`, and `magma`; diverging `vik`; and qualitative `batlowS`. It also provides reusable linear/log10 axes, tick configuration and uncertainty/error-bar vector rendering used by Data Studio figures. The names are stable in Localwright's Rust palette API. Data Studio exposes axis settings through native line, scatter and error-bar JSON controls. The `colored-scatter` operation additionally selects sequential or diverging palettes and renders an accessible colorbar; diverging palettes require an explicit meaningful center.
 
 `batlow`, `vik`, and `batlowS` derive from Fabio Crameri's Scientific Colour Maps 8.0.0 and are licensed MIT. `viridis`, `cividis`, `plasma`, `inferno`, and `magma` derive from Matplotlib 3.10.8 and are redistributed under the Matplotlib License Agreement. Preserve the corresponding notices in Localwright's `crates/localwright-core/THIRD_PARTY_NOTICES.md`; Data Studio's pinned dependency contains them.
+
+## Scientific scalar-color scatter plots
+
+Choose `colored-scatter` and provide JSON in the native Parameter field, for example `{"x":"time","y":"response","value":"temperature","palette":"viridis","colorbar_label":"Temperature (°C)","x_axis":"Time (s)","y_axis":"Response","minimum":0,"maximum":100,"width_mm":180,"height_mm":120}`. Available palettes come from the pinned Localwright catalog, including Viridis, Cividis, Plasma, Inferno, Magma, Vik and BatlowS. For diverging palettes, set `center` to the scientifically meaningful midpoint. `minimum` and `maximum` must be supplied together. Axis controls support linear or log10 scales, configured tick count and fixed or scientific formatting; log axes require positive values. Incomplete rows are skipped, while invalid/nonfinite numeric values fail. Output is a new SVG or physical-size vector PDF; existing files are never overwritten. The figure is capped at 10,000 complete cases and this operation uses the currently materialized table path.
 
 ## Join two tables
 

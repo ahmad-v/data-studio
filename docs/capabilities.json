@@ -269,6 +269,15 @@
       "fixture_status": "Added configured-log axes/ticks route fixture plus existing interval validity, source-preservation, incomplete-row and no-overwrite checks; hosted Check/Integration pending"
     },
     {
+      "operation": "colored-scatter",
+      "description": "Native scientific scalar-color scatter with selectable Localwright palettes, colorbar and SVG/PDF export",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Unit fixtures cover accessible SVG palette/colorbar labels, fixed limits, log axes, physical-size PDF, invalid diverging center, no-overwrite and source preservation; hosted verification pending"
+    },
+    {
       "operation": "line-chart",
       "description": "Single- and multi-series vector SVG/PDF; optional Linear/Log10 axes, 2–12 tick controls, fixed/scientific tick labels and legend preference via native Parameter JSON; logarithmic axes validate strictly positive data",
       "status": "implemented-unverified",
