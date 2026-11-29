@@ -250,9 +250,7 @@ fn gui_data_studio_handler(
                 .as_u64()
                 .and_then(|limit| usize::try_from(limit).ok())
                 .filter(|limit| (1..=100).contains(limit))
-                .ok_or_else(|| {
-                    localwright_core::Error::input("Page size must be from 1 to 100")
-                })
+                .ok_or_else(|| localwright_core::Error::input("Page size must be from 1 to 100"))
         })
         .transpose()?
         .unwrap_or(100);
@@ -294,9 +292,10 @@ fn gui_data_studio_handler(
     let result_path = scratch.as_ref().map_or_else(
         || request.output.clone(),
         |directory| {
-            directory
-                .path()
-                .join(format!("query-result.{}", extension.as_deref().unwrap_or("csv")))
+            directory.path().join(format!(
+                "query-result.{}",
+                extension.as_deref().unwrap_or("csv")
+            ))
         },
     );
     let mut query_request = request.clone();
@@ -321,7 +320,13 @@ fn gui_data_studio_handler(
             ));
             return Ok(outcome);
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            outcome.written = None;
+            outcome.warnings.push(format!(
+                "The streaming query completed in a private temporary file, but the requested native page preview is unavailable within the CSV/TSV table preview limits: {error}. The existing export was preserved and the temporary result will be removed."
+            ));
+            return Ok(outcome);
+        }
     };
     let mut page: serde_json::Value = serde_json::from_str(&page_result.preview)?;
     let stream: serde_json::Value = serde_json::from_str(&outcome.preview)?;
