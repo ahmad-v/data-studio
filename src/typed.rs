@@ -1942,10 +1942,7 @@ impl StreamAggregateAccumulator {
     }
 }
 
-fn compare_numeric_scalars(
-    left: &Scalar,
-    right: &Scalar,
-) -> Result<std::cmp::Ordering> {
+fn compare_numeric_scalars(left: &Scalar, right: &Scalar) -> Result<std::cmp::Ordering> {
     match (left, right) {
         (Scalar::Int64(left), Scalar::Int64(right)) => Ok(left.cmp(right)),
         (Scalar::UInt64(left), Scalar::UInt64(right)) => Ok(left.cmp(right)),
@@ -9344,8 +9341,7 @@ mod tests {
             &Job::new(),
         )
         .unwrap();
-        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(output).unwrap())
-            .unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(output).unwrap()).unwrap();
         assert_eq!(reader.schema().field(1).data_type(), &DataType::UInt64);
         assert_eq!(reader.schema().field(2).data_type(), &DataType::UInt64);
         let batch = reader.build().unwrap().next().unwrap().unwrap();
