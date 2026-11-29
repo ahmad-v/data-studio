@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     hash::{BuildHasher, Hash, Hasher},
-    io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -1342,7 +1342,7 @@ fn write_workspace_sort_run(
         if index % 256 == 0 {
             job.check()?;
         }
-        *spool_bytes = spool_bytes
+        *spool_bytes = (*spool_bytes)
             .checked_add(workspace_sort_record_encoded_bytes(record)?)
             .ok_or_else(|| Error::new(ErrorKind::Limit, "External sort spool size overflowed"))?;
         if *spool_bytes > MAX_WORKSPACE_SORT_SPOOL_BYTES {
@@ -1379,7 +1379,11 @@ fn merge_workspace_sort_runs(
         .ok_or_else(|| Error::input("External sort category dictionary was lost"))?;
     let mut readers = runs
         .iter()
-        .map(|path| File::open(path).map(BufReader::new).map_err(Into::into))
+        .map(|path| {
+            File::open(path)
+                .map(BufReader::new)
+                .map_err(|error| Error::input(format!("Could not open private sort run: {error}")))
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut current = readers
         .iter_mut()
