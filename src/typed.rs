@@ -1909,7 +1909,9 @@ impl StreamAggregateAccumulator {
                     ))
                 }
             }
-            Self::Extremum { value: Some(value), .. } => Ok(Scalar::Float64(*value)),
+            Self::Extremum {
+                value: Some(value), ..
+            } => Ok(Scalar::Float64(*value)),
             Self::Sum { .. }
             | Self::Mean { .. }
             | Self::Variance { .. }
@@ -2858,11 +2860,9 @@ impl TypedTable {
                         _ => unreachable!("matched supported numeric aggregate"),
                     }
                 }
-                _ => {
-                    return Err(Error::input(
-                        "Aggregation function must be count, sum, mean, variance, stddev, min or max",
-                    ))
-                }
+                _ => return Err(Error::input(
+                    "Aggregation function must be count, sum, mean, variance, stddev, min or max",
+                )),
             };
             if !needed.contains(&source_index) {
                 needed.push(source_index);
