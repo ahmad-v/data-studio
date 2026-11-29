@@ -104,6 +104,15 @@
       "fixture_status": "PR #59 streaming string-expression end-to-end fixtures and PR #60 native CSV/TSV page navigation passed hosted Check/Integration; PR #61 Welford sample variance/stddev passed Check and Integration and merged at 1591b72. Grouped min/max preserves numeric null behavior, all-null groups and exact large UInt64 values. PR #71 merged at e0fa613 after Check 46268800932 and Linux Integration 46269052780 passed on exact source head b730fa83. Temporal/category predicates cover leap-day, epoch conversion, subday times, timezone-offset timestamps and dictionary values; null/not-null filters and no-overwrite behavior are tested."
     },
     {
+      "operation": "stream-typed-join",
+      "description": "Disk-backed typed inner/left/right/full joins over CSV, TSV and Parquet using a bounded indexed SQLite build-side spool, typed multi-column keys, outer-row coalescing, bounded Arrow/CSV/TSV output and no-overwrite publication. Per side: at most 2 million rows, 2 GiB Parquet and 512 MiB declared decoded columns; CSV/TSV input 256 MiB. Memory and combined staging/spool budgets are configurable application limits, not OS quotas.",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Regression fixtures added for inner/left/right/full, duplicate many-to-many keys, composite date keys, null non-matches, categorical-to-text key compatibility, exact UInt64 preservation, coalesced unmatched outer keys, source preservation, no-overwrite, cancellation and budgets; Linux memory/temp benchmark added to Integration; hosted Check and Integration pending."
+    },
+    {
       "operation": "stream-numeric-summary",
       "description": "Stream one numeric column: CSV/TSV two-pass type inference, or Parquet projected 8,192-row batches for Int64, UInt64 and Float64; Welford row/null counts, mean, sample variance/SD and range. Limits: 256 MiB/2 million rows for delimited input; 2 GiB file, 512 MiB selected decoded bytes and 8,192 row groups for Parquet; cancellation and progress.",
       "status": "implemented-unverified",
