@@ -5461,7 +5461,7 @@ impl TypedTable {
                     .ok_or_else(|| {
                         Error::input(format!("Unknown sort column: {:?}", sort.column))
                     })?;
-                Ok((index, sort.descending))
+                Ok::<(usize, bool), Error>((index, sort.descending))
             })
             .transpose()?;
         let sort_workspace = if sort_plan.is_some() {
