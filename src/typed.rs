@@ -9169,7 +9169,7 @@ mod tests {
         singleton.update(Scalar::Float64(9.0)).unwrap();
         assert!(matches!(singleton.finish().unwrap(), Scalar::Null));
 
-        let mut empty = StreamAggregateAccumulator::new(StreamAggregateFunction::StdDev);
+        let empty = StreamAggregateAccumulator::new(StreamAggregateFunction::StdDev);
         assert!(matches!(empty.finish().unwrap(), Scalar::Null));
     }
 
