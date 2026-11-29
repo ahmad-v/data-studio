@@ -2577,7 +2577,7 @@ impl DiskAggregateSpill {
         })?;
         {
             let mut insert = transaction
-                .prepare_cached(
+                .prepare(
                     "INSERT INTO partial_states(group_key, run_id, state_json) VALUES (?1, ?2, ?3)",
                 )
                 .map_err(|error| {
@@ -3014,7 +3014,7 @@ impl StreamAggregateAccumulator {
                     standard_deviation: right_sd,
                 },
             ) => {
-                if left_sd != right_sd {
+                if *left_sd != right_sd {
                     return Err(Error::input("Grouped variance state changed while merging"));
                 }
                 let total = left_count.checked_add(right_count).ok_or_else(|| {
@@ -11239,7 +11239,7 @@ mod tests {
     fn disk_aggregate_spill_cleans_up_and_rejects_malformed_state() {
         let directory_path;
         {
-            let mut spill = DiskAggregateSpill::new(1024 * 1024).unwrap();
+            let spill = DiskAggregateSpill::new(1024 * 1024).unwrap();
             directory_path = spill._directory.path().to_owned();
             spill
                 .database
