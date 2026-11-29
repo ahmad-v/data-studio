@@ -1698,6 +1698,10 @@ enum StreamAggregateFunction {
     Count,
     Sum,
     Mean,
+    /// Unbiased sample variance (n - 1 denominator), accumulated with Welford's method.
+    Variance,
+    /// Sample standard deviation derived from the Welford sample variance.
+    StdDev,
 }
 
 struct StreamAggregatePlan {
@@ -1721,6 +1725,12 @@ enum StreamAggregateAccumulator {
         mean: f64,
         count: u64,
     },
+    Variance {
+        mean: f64,
+        m2: f64,
+        count: u64,
+        standard_deviation: bool,
+    },
 }
 
 impl StreamAggregateAccumulator {
@@ -1735,6 +1745,18 @@ impl StreamAggregateAccumulator {
             StreamAggregateFunction::Mean => Self::Mean {
                 mean: 0.0,
                 count: 0,
+            },
+            StreamAggregateFunction::Variance => Self::Variance {
+                mean: 0.0,
+                m2: 0.0,
+                count: 0,
+                standard_deviation: false,
+            },
+            StreamAggregateFunction::StdDev => Self::Variance {
+                mean: 0.0,
+                m2: 0.0,
+                count: 0,
+                standard_deviation: true,
             },
         }
     }
@@ -1763,7 +1785,11 @@ impl StreamAggregateAccumulator {
             Scalar::Float64(_) => {
                 return Err(Error::input("Non-finite aggregate input is rejected"))
             }
-            _ => return Err(Error::input("Sum and mean require numeric input columns")),
+            _ => {
+                return Err(Error::input(
+                    "Sum, mean, sample variance and sample standard deviation require numeric input columns",
+                ))
+            }
         };
         match self {
             Self::Sum {
@@ -1794,6 +1820,22 @@ impl StreamAggregateAccumulator {
                     return Err(Error::input("Grouped mean produced a non-finite result"));
                 }
             }
+            Self::Variance {
+                mean, m2, count, ..
+            } => {
+                *count = count.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+                })?;
+                let delta = value - *mean;
+                *mean += delta / (*count as f64);
+                let delta_after = value - *mean;
+                *m2 += delta * delta_after;
+                if !mean.is_finite() || !m2.is_finite() {
+                    return Err(Error::input(
+                        "Grouped variance produced a non-finite result",
+                    ));
+                }
+            }
             Self::Count(_) => unreachable!(),
         }
         Ok(())
@@ -1817,7 +1859,33 @@ impl StreamAggregateAccumulator {
                 }
             }
             Self::Mean { mean, count } if *count > 0 => Ok(Scalar::Float64(*mean)),
-            Self::Sum { .. } | Self::Mean { .. } => Ok(Scalar::Null),
+            Self::Variance {
+                m2,
+                count,
+                standard_deviation,
+                ..
+            } if *count > 1 => {
+                // Welford's M2 is nonnegative in exact arithmetic. Negative
+                // zero compares equal to zero; reject any genuinely negative
+                // state rather than silently masking a numeric defect.
+                if *m2 < 0.0 {
+                    return Err(Error::input("Grouped variance state is negative"));
+                }
+                let variance = *m2 / ((*count - 1) as f64);
+                let value = if *standard_deviation {
+                    variance.sqrt()
+                } else {
+                    variance
+                };
+                if value.is_finite() {
+                    Ok(Scalar::Float64(value))
+                } else {
+                    Err(Error::input(
+                        "Grouped variance produced a non-finite result",
+                    ))
+                }
+            }
+            Self::Sum { .. } | Self::Mean { .. } | Self::Variance { .. } => Ok(Scalar::Null),
         }
     }
 }
@@ -2743,24 +2811,26 @@ impl TypedTable {
                         "Count supports Boolean, Int64, UInt64, Float64 and UTF-8 columns",
                     ))
                 }
-                "sum" | "mean" => {
+                "sum" | "mean" | "variance" | "stddev" => {
                     if !matches!(
                         source_type,
                         DataType::Int64 | DataType::UInt64 | DataType::Float64
                     ) {
                         return Err(Error::input(
-                            "Sum and mean require Int64, UInt64 or Float64 columns",
+                            "Sum, mean, sample variance and sample standard deviation require Int64, UInt64 or Float64 columns",
                         ));
                     }
-                    if aggregation.function == "sum" {
-                        StreamAggregateFunction::Sum
-                    } else {
-                        StreamAggregateFunction::Mean
+                    match aggregation.function.as_str() {
+                        "sum" => StreamAggregateFunction::Sum,
+                        "mean" => StreamAggregateFunction::Mean,
+                        "variance" => StreamAggregateFunction::Variance,
+                        "stddev" => StreamAggregateFunction::StdDev,
+                        _ => unreachable!("matched supported numeric aggregate"),
                     }
                 }
                 _ => {
                     return Err(Error::input(
-                        "Aggregation function must be count, sum or mean",
+                        "Aggregation function must be count, sum, mean, variance or stddev",
                     ))
                 }
             };
@@ -8926,13 +8996,13 @@ mod tests {
             &source_parquet,
             &output,
             b',',
-            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"}]}"#,
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"observed","column":"score","function":"count"},{"name":"total","column":"score","function":"sum"},{"name":"average","column":"score","function":"mean"},{"name":"sample_variance","column":"score","function":"variance"},{"name":"sample_sd","column":"score","function":"stddev"}]}"#,
             &Job::new(),
         )
         .unwrap();
         assert_eq!(report["input_rows"], 5);
         assert_eq!(report["output_rows"], 3);
-        assert_eq!(report["aggregations"], 3);
+        assert_eq!(report["aggregations"], 5);
         assert_eq!(std::fs::read(&source_parquet).unwrap(), source_before);
 
         let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
@@ -8953,6 +9023,10 @@ mod tests {
         assert_eq!(schema.field(1).data_type(), &DataType::Int64);
         assert_eq!(schema.field(2).data_type(), &DataType::Float64);
         assert_eq!(schema.field(3).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(4).data_type(), &DataType::Float64);
+        assert!(schema.field(4).is_nullable());
+        assert_eq!(schema.field(5).data_type(), &DataType::Float64);
+        assert!(schema.field(5).is_nullable());
         assert_eq!(
             schema
                 .field(2)
@@ -8982,6 +9056,16 @@ mod tests {
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
+        let variances = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let standard_deviations = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         let mut actual = std::collections::HashMap::new();
         for row in 0..batch.num_rows() {
             let key = if groups.is_null(row) {
@@ -8995,18 +9079,23 @@ mod tests {
                     counts.value(row),
                     (!sums.is_null(row)).then(|| sums.value(row)),
                     (!means.is_null(row)).then(|| means.value(row)),
+                    (!variances.is_null(row)).then(|| variances.value(row)),
+                    (!standard_deviations.is_null(row)).then(|| standard_deviations.value(row)),
                 ),
             );
         }
         assert_eq!(
             actual.get(&Some("A".into())),
-            Some(&(2, Some(4.0), Some(2.0)))
+            Some(&(2, Some(4.0), Some(2.0), Some(2.0), Some(2.0_f64.sqrt())))
         );
         assert_eq!(
             actual.get(&Some("B".into())),
-            Some(&(1, Some(5.0), Some(5.0)))
+            Some(&(1, Some(5.0), Some(5.0), None, None))
         );
-        assert_eq!(actual.get(&None), Some(&(1, Some(7.0), Some(7.0))));
+        assert_eq!(
+            actual.get(&None),
+            Some(&(1, Some(7.0), Some(7.0), None, None))
+        );
         assert!(reader.next().is_none());
 
         let global = directory.path().join("global.csv");
@@ -9057,6 +9146,31 @@ mod tests {
         // Independent reference for 1e16 + 1 - 1e16 in IEEE-754 arithmetic.
         assert_eq!(row.get(0), Some("k"));
         assert_eq!(row[1].parse::<f64>().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn grouped_sample_variance_uses_stable_welford_state_and_nulls_singletons() {
+        let mut variance = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
+        let mut standard_deviation =
+            StreamAggregateAccumulator::new(StreamAggregateFunction::StdDev);
+        for offset in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+            let value = Scalar::Float64(1_000_000_000_000.0 + offset);
+            variance.update(value.clone()).unwrap();
+            standard_deviation.update(value).unwrap();
+        }
+        assert_eq!(variance.finish().unwrap(), Scalar::Float64(2.5));
+        assert_eq!(
+            standard_deviation.finish().unwrap(),
+            Scalar::Float64(2.5_f64.sqrt())
+        );
+
+        let mut singleton = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
+        singleton.update(Scalar::Null).unwrap();
+        singleton.update(Scalar::Float64(9.0)).unwrap();
+        assert!(matches!(singleton.finish().unwrap(), Scalar::Null));
+
+        let empty = StreamAggregateAccumulator::new(StreamAggregateFunction::StdDev);
+        assert!(matches!(empty.finish().unwrap(), Scalar::Null));
     }
 
     #[test]
