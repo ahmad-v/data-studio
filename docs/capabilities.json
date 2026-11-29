@@ -69,12 +69,12 @@
     },
     {
       "operation": "inspect-table",
-      "description": "Native typed table with dataset-wide filters, sort-before-page navigation, and bounded page rendering. Unsorted CSV/TSV stream two passes directly from disk with limits of 256 MiB source, 8 MiB record, 32 MiB categorical text and 100,000 categories; global sorting, XLSX and Parquet remain 16 MiB in-memory paths",
+      "description": "Native typed table with dataset-wide filters, lexicographic sort-before-page navigation, and bounded page rendering. CSV/TSV filtering streams two passes from disk; CSV/TSV sorting supports up to eight stable typed keys through private sorted runs, capped at 2 million rows, 8 MiB chunks, 64 runs and 1 GiB temporary spool. The 256 MiB source, 8 MiB record, 32 MiB categorical text and 100,000 category limits apply; XLSX and Parquet sort remain 16 MiB in-memory paths",
       "status": "implemented-unverified",
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "Provider regression tests cover filtered/sorted page boundaries and navigation controls; typed query fixtures compare streamed CSV output to materialized results across filters, dates, categoricals, nulls and page slicing. Large-source streaming fixture and hosted verification pending"
+      "fixture_status": "Rust 1.95 local regression tests cover multi-key order, mixed directions, null-last/stable behavior, duplicate-key and key-count limits, and a >materialized-limit CSV forced through multiple sorted runs. All 126 local library tests, strict Clippy and formatting pass on commit d787fdd; hosted Check 46313238994, Integration 46313238986 and five-target Native run 46313238923 all passed for code commit d787fdd"
     },
     {
       "operation": "stream-filter-export",
