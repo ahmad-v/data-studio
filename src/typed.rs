@@ -586,9 +586,8 @@ fn date_from_days_since_epoch(days: i64) -> Result<Date> {
         .ok_or_else(|| Error::input("Date is outside the supported range"))?;
     let era = z.div_euclid(146_097);
     let day_of_era = z - era * 146_097;
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
-        - day_of_era / 146_096)
-        / 365;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let mut year = year_of_era + era * 400;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_prime = (5 * day_of_year + 2) / 153;
@@ -1729,8 +1728,7 @@ fn parquet_scalar_at(array: &ArrayRef, row: usize) -> Result<Scalar> {
             )?)
         }
         DataType::Dictionary(key_type, value_type)
-            if key_type.as_ref() == &DataType::Int32
-                && value_type.as_ref() == &DataType::Utf8 =>
+            if key_type.as_ref() == &DataType::Int32 && value_type.as_ref() == &DataType::Utf8 =>
         {
             let dictionary = array
                 .as_any()
@@ -9167,9 +9165,30 @@ mod tests {
         use arrow_array::RecordBatchReader;
 
         for (days, expected) in [
-            (0, Date { year: 1970, month: 1, day: 1 }),
-            (-1, Date { year: 1969, month: 12, day: 31 }),
-            (19_782, Date { year: 2024, month: 2, day: 29 }),
+            (
+                0,
+                Date {
+                    year: 1970,
+                    month: 1,
+                    day: 1,
+                },
+            ),
+            (
+                -1,
+                Date {
+                    year: 1969,
+                    month: 12,
+                    day: 31,
+                },
+            ),
+            (
+                19_782,
+                Date {
+                    year: 2024,
+                    month: 2,
+                    day: 29,
+                },
+            ),
         ] {
             let date = date_from_days_since_epoch(days).unwrap();
             assert_eq!(date, expected);
