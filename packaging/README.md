@@ -19,3 +19,8 @@ Windows MSI and EXE must use the same product identity and payload, separately v
 ## Portable CI previews
 
 The check workflow builds an unsigned portable archive on each native target, extracts it, runs CLI help from the extracted payload, and uploads it with SHA-256 checksums. Download it from a successful job under GitHub Actions artifacts. Launch the executable from the extracted folder. These archives are intended for evaluation. Linux may require system libraries, and macOS Gatekeeper may block an unsigned executable.
+
+
+## Windows portable ZIP lifecycle
+
+The manually triggered `windows-portable-lifecycle` distribution mode builds and tests native x64 and ARM64 portable ZIPs on matching Windows runners. It checks executable architecture, ZIP CRC, clean extraction, third-party notices, an application-specific local CLI operation, a per-executable outbound firewall block during the smoke operations, and a visible GUI window. It uses an isolated `APPDATA` profile to check settings survive launch and same-payload replacement, then removes the extracted app and verifies that external user data remains. This is portable extraction/replacement/removal evidence; it is not MSI/EXE installer upgrade evidence. The baseline ZIP does not include private engines or model assets. Artifacts are unsigned internal development builds and do not establish release signing or identity approval.
