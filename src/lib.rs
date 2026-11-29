@@ -50,6 +50,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"JSON: {"columns":["site"],"expressions":[{"name":"adjusted","op":"add","left":"score","right":1.5}],"string_expressions":[{"name":"label","expression":{"op":"lower","value":{"op":"trim","value":{"op":"column","name":"site"}}}}],"filters":[{"column":"score","comparison":"gte","value":"10"}],"filter_logic":"all","schema":{"overrides":{"score":"float64"}}}. CSV/TSV input is typed and staged to temporary Parquet; Parquet inputs are read directly. Query output may be CSV, TSV or Parquet. Filters are optional; when supplied, up to eight support AND by default or OR with filter_logic=any. Up to 32 arithmetic and string expressions total. String expressions use a nested `expression` object and support literal, UTF-8/categorical column, concat (null propagates), null-skipping coalesce, trim, Unicode lower/upper, whitespace collapse and literal replacement; expression trees are limited to 128 nodes/16 levels and generated cells to 1 MiB and generated text per batch to 32 MiB. String outputs are nullable UTF-8. Grouped mode instead supports up to eight keys and 32 incremental count/sum/mean aggregates with a 100,000-group / estimated 64 MiB state cap. Limits: 256 MiB delimited source, 8 MiB/record, 2 million rows, 2 GiB Parquet source, 512 MiB projected decoded bytes/output and 8,192 row groups. Existing outputs are never overwritten."#,
     },
     Operation {
+        id: "stream-typed-join",
+        label: "Stream typed join",
+        hint: r#"JSON: {"right_path":"lookup.parquet","left_keys":["site","period"],"right_keys":["site_id","period"],"kind":"left","memory_budget_bytes":67108864,"temporary_storage_budget_bytes":1073741824,"output_row_limit":2000000}. Accepts CSV/TSV (typed to temporary Parquet first) or Parquet inputs and writes a new Parquet, CSV or TSV file. Supports inner, left, right and full joins with up to eight typed keys, duplicate keys and deterministic probe/build ordering. Any null key component does not match. Application limits: 2 million rows per side, 512 MiB declared decoded columns per side, bounded SQLite build-side storage, 8 MiB stored rows, 2 million output rows by default, and 512 MiB output. Existing files are never overwritten; source files are checked for change and private scratch files are cleaned. Resource budgets are application limits, not OS-enforced quotas."#,
+    },
+    Operation {
         id: "filter",
         label: "Filter",
         hint: "Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields.",
@@ -2193,6 +2198,15 @@ fn try_typed_basic_operation(
     output: &Path,
     job: &Job,
 ) -> Result<Option<Outcome>> {
+    if operation == "stream-typed-join" {
+        let report = typed::TypedTable::stream_typed_join_to_output(input, output, parameter, job)?;
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            written: Some(output.to_path_buf()),
+            warnings: vec!["The build side is stored in a private indexed SQLite spool and streamed into bounded Arrow output batches. CSV/TSV inputs are converted to temporary typed Parquet under the shared scratch budget. Outer-join nulls are explicit in Parquet and serialize as empty cells in CSV/TSV. Many-to-many expansion is limited by the configured row and output-byte budgets. SQLite caching, batch limits and output caps are application-managed limits, not an OS sandbox or hard resource quota.".into()],
+            ..Outcome::default()
+        }));
+    }
     if operation == "stream-typed-query" {
         let input_kind = input
             .extension()

@@ -67,6 +67,7 @@ jobs:
           python3 benchmarks/stream_typed_query_memory.py target/debug/data-studio
           python3 benchmarks/stream_grouped_spill_memory.py target/debug/data-studio
           python3 benchmarks/workspace_external_sort_memory.py target/debug/data-studio
+          python3 benchmarks/stream_typed_join_memory.py target/debug/data-studio
       - name: Run headless suite and CLI smoke test
         run: |
           cargo test --locked --no-default-features

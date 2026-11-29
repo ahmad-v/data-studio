@@ -47,6 +47,18 @@ const DEFAULT_STREAM_GROUP_TEMP_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_STREAM_GROUP_MEMORY_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_GROUP_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_STREAM_GROUP_TEMP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_STREAM_JOIN_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_STREAM_JOIN_INPUT_ROWS: u64 = 2_000_000;
+const MAX_STREAM_JOIN_OUTPUT_ROWS: u64 = 2_000_000;
+const MAX_STREAM_JOIN_ROW_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_STREAM_JOIN_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MIN_STREAM_JOIN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_JOIN_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_STREAM_JOIN_TEMP_BYTES: u64 = 1024 * 1024 * 1024;
+const MIN_STREAM_JOIN_TEMP_BYTES: u64 = 8 * 1024 * 1024;
+const MIN_STREAM_JOIN_DATABASE_BYTES: u64 = 16 * 1024;
+const MAX_STREAM_JOIN_TEMP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const STREAM_JOIN_BATCH_ROWS: usize = 1_024;
 const STREAM_GROUP_OUTPUT_BATCH_ROWS: usize = 8_192;
 const STREAM_AGGREGATE_STATE_VERSION: u8 = 1;
 
@@ -98,6 +110,14 @@ fn default_stream_group_memory_bytes() -> usize {
 
 fn default_stream_group_temp_bytes() -> u64 {
     DEFAULT_STREAM_GROUP_TEMP_BYTES
+}
+
+fn default_stream_join_memory_bytes() -> usize {
+    DEFAULT_STREAM_JOIN_MEMORY_BYTES
+}
+
+fn default_stream_join_temp_bytes() -> u64 {
+    DEFAULT_STREAM_JOIN_TEMP_BYTES
 }
 
 #[derive(Debug, Deserialize)]
@@ -2445,6 +2465,38 @@ struct StreamTypedQueryRequest {
     temporary_storage_budget_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StreamJoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamTypedJoinRequest {
+    right_path: PathBuf,
+    left_keys: Vec<String>,
+    right_keys: Vec<String>,
+    kind: StreamJoinKind,
+    #[serde(default)]
+    left_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    right_schema: Option<serde_json::Value>,
+    #[serde(default = "default_stream_join_memory_bytes")]
+    memory_budget_bytes: usize,
+    #[serde(default = "default_stream_join_temp_bytes")]
+    temporary_storage_budget_bytes: u64,
+    #[serde(default = "default_stream_join_output_rows")]
+    output_row_limit: u64,
+}
+
+fn default_stream_join_output_rows() -> u64 {
+    MAX_STREAM_JOIN_OUTPUT_ROWS
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StreamAggregation {
@@ -2740,6 +2792,682 @@ impl DiskAggregateSpill {
         }
         job.progress(total, total);
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct StreamJoinSource {
+    path: PathBuf,
+    schema: Arc<Schema>,
+    rows: u64,
+    declared_decoded_bytes: u64,
+}
+
+fn stream_join_batch_size(source: &StreamJoinSource, memory_budget_bytes: usize) -> usize {
+    let estimated_row_bytes = source.declared_decoded_bytes / source.rows.max(1).max(1);
+    let per_batch_budget = u64::try_from(memory_budget_bytes / 3).unwrap_or(u64::MAX);
+    let conservative_row_estimate = estimated_row_bytes.saturating_mul(2).max(1);
+    usize::try_from(per_batch_budget / conservative_row_estimate)
+        .unwrap_or(STREAM_JOIN_BATCH_ROWS)
+        .clamp(1, STREAM_JOIN_BATCH_ROWS)
+}
+
+fn inspect_stream_join_source(path: &Path) -> Result<StreamJoinSource> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| Error::input(format!("Could not inspect join input: {error}")))?;
+    if !metadata.is_file() || metadata.len() > MAX_STREAM_JOIN_INPUT_BYTES {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "Streaming Parquet join inputs must be regular files no larger than 2 GiB",
+        ));
+    }
+    let builder = ParquetRecordBatchReaderBuilder::try_new(
+        File::open(path)
+            .map_err(|error| Error::input(format!("Could not open typed join input: {error}")))?,
+    )
+    .map_err(|error| Error::input(format!("Could not read typed join schema: {error}")))?;
+    let schema = builder.schema().clone();
+    let rows = u64::try_from(builder.metadata().file_metadata().num_rows())
+        .map_err(|_| Error::input("Invalid Parquet join row count"))?;
+    if schema.fields().is_empty()
+        || schema.fields().len() > MAX_COLS
+        || builder.metadata().num_row_groups() > 8_192
+        || rows > MAX_STREAM_JOIN_INPUT_ROWS
+    {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "Streaming Parquet joins allow at most 64 columns, 2 million rows and 8,192 row groups per input",
+        ));
+    }
+    let mut names = std::collections::HashSet::new();
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.name().is_empty() || !names.insert(field.name()))
+    {
+        return Err(Error::input(
+            "Typed join column names must be unique and nonempty",
+        ));
+    }
+    let mut decoded_bytes = 0u64;
+    for row_group in builder.metadata().row_groups() {
+        for column in row_group.columns() {
+            decoded_bytes = decoded_bytes
+                .checked_add(
+                    u64::try_from(column.uncompressed_size())
+                        .map_err(|_| Error::input("Invalid Parquet decoded column size"))?,
+                )
+                .filter(|bytes| *bytes <= 512 * 1024 * 1024)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Limit,
+                        "Each Parquet join input is limited to 512 MiB of declared decoded columns",
+                    )
+                })?;
+        }
+    }
+    Ok(StreamJoinSource {
+        path: path.to_path_buf(),
+        schema,
+        rows,
+        declared_decoded_bytes: decoded_bytes,
+    })
+}
+
+fn stream_join_key_type_compatible(left: &DataType, right: &DataType) -> bool {
+    let is_text = |data_type: &DataType| match data_type {
+        DataType::Utf8 => true,
+        DataType::Dictionary(key, value) => {
+            key.as_ref() == &DataType::Int32 && value.as_ref() == &DataType::Utf8
+        }
+        _ => false,
+    };
+    match (left, right) {
+        (DataType::Boolean, DataType::Boolean)
+        | (DataType::Int64, DataType::Int64)
+        | (DataType::UInt64, DataType::UInt64)
+        | (DataType::Float64, DataType::Float64)
+        | (DataType::Date32, DataType::Date32)
+        | (DataType::Time64(TimeUnit::Nanosecond), DataType::Time64(TimeUnit::Nanosecond)) => true,
+        (
+            DataType::Timestamp(TimeUnit::Nanosecond, left_timezone),
+            DataType::Timestamp(TimeUnit::Nanosecond, right_timezone),
+        ) => left_timezone.is_some() == right_timezone.is_some(),
+        _ if is_text(left) && is_text(right) => true,
+        _ => false,
+    }
+}
+
+fn normalize_stream_join_field(field: &Field, nullable: bool) -> Field {
+    let mut metadata = field.metadata().clone();
+    let data_type = match field.data_type() {
+        DataType::Dictionary(key, value)
+            if key.as_ref() == &DataType::Int32 && value.as_ref() == &DataType::Utf8 =>
+        {
+            metadata.insert("localwright.logical_type".into(), "categorical".into());
+            DataType::Utf8
+        }
+        other => other.clone(),
+    };
+    Field::new(field.name(), data_type, nullable).with_metadata(metadata)
+}
+
+/// Disk-backed build-side rows for typed joins. SQLite bounds its cache and
+/// database pages; the temporary directory contains only staged inputs and
+/// this private spool and is removed on every exit path.
+struct DiskTypedJoin {
+    database: Connection,
+    _directory: tempfile::TempDir,
+    max_database_bytes: u64,
+    memory_budget_bytes: usize,
+    peak_database_bytes: u64,
+    stored_rows: u64,
+}
+
+impl DiskTypedJoin {
+    fn new(
+        directory: tempfile::TempDir,
+        max_database_bytes: u64,
+        memory_budget_bytes: usize,
+    ) -> Result<Self> {
+        let database_path = directory.path().join("typed-join.sqlite");
+        let database = Connection::open(&database_path)
+            .map_err(|error| Error::input(format!("Could not create join spool: {error}")))?;
+        database
+            .pragma_update(None, "page_size", 4096_i64)
+            .map_err(|error| Error::input(format!("Could not configure join spool: {error}")))?;
+        let cache_kib = (memory_budget_bytes / 8 / 1024).clamp(256, 8 * 1024);
+        database
+            .pragma_update(None, "cache_size", -(cache_kib as i64))
+            .map_err(|error| Error::input(format!("Could not bound join cache: {error}")))?;
+        database
+            .pragma_update(None, "temp_store", "FILE")
+            .map_err(|error| Error::input(format!("Could not configure join spool: {error}")))?;
+        database
+            .pragma_update(None, "mmap_size", 0_i64)
+            .map_err(|error| Error::input(format!("Could not bound join mapping: {error}")))?;
+        database
+            .pragma_update(None, "journal_mode", "OFF")
+            .map_err(|error| Error::input(format!("Could not configure join spool: {error}")))?;
+        let page_limit = i64::try_from(max_database_bytes / 4096).map_err(|_| {
+            Error::new(
+                ErrorKind::Limit,
+                "Typed join temporary-storage budget is too large",
+            )
+        })?;
+        if max_database_bytes < MIN_STREAM_JOIN_DATABASE_BYTES || page_limit < 3 {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed join temporary-storage budget is too small for its private index",
+            ));
+        }
+        database
+            .query_row(
+                &format!("PRAGMA max_page_count = {page_limit}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| {
+                Error::input(format!("Could not enforce join storage budget: {error}"))
+            })?;
+        database
+            .execute_batch(
+                "CREATE TABLE build_rows(\
+                    id INTEGER PRIMARY KEY,\
+                    join_key TEXT,\
+                    payload TEXT NOT NULL,\
+                    matched INTEGER NOT NULL DEFAULT 0\
+                );\
+                CREATE INDEX build_rows_key_order ON build_rows(join_key, id);",
+            )
+            .map_err(|error| aggregate_spill_sql_error("Could not initialize join spool", error))?;
+        let mut store = Self {
+            database,
+            _directory: directory,
+            max_database_bytes,
+            memory_budget_bytes,
+            peak_database_bytes: 0,
+            stored_rows: 0,
+        };
+        store.refresh_size()?;
+        Ok(store)
+    }
+
+    fn insert_source(
+        &mut self,
+        source: &StreamJoinSource,
+        key_indices: &[usize],
+        job: &Job,
+        progress_base: u64,
+        progress_total: u64,
+    ) -> Result<()> {
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&source.path).map_err(
+                |error| Error::input(format!("Could not open build-side data: {error}")),
+            )?)
+            .map_err(|error| Error::input(format!("Could not read build-side data: {error}")))?;
+        let batch_size = stream_join_batch_size(source, self.memory_budget_bytes);
+        let mut reader = builder
+            .with_batch_size(batch_size)
+            .build()
+            .map_err(|error| Error::input(format!("Could not decode build-side data: {error}")))?;
+        let mut rows_read = 0u64;
+        for batch in &mut reader {
+            job.check()?;
+            let batch = batch.map_err(|error| Error::input(error.to_string()))?;
+            let decoded_bytes = batch
+                .columns()
+                .iter()
+                .map(|array| array.get_array_memory_size())
+                .sum::<usize>();
+            if decoded_bytes > self.memory_budget_bytes / 3 {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "One decoded join batch exceeds one third of the configured application memory budget",
+                ));
+            }
+            let transaction = self.database.transaction().map_err(|error| {
+                aggregate_spill_sql_error("Could not start join spool batch", error)
+            })?;
+            {
+                let mut insert = transaction
+                    .prepare("INSERT INTO build_rows(join_key, payload) VALUES (?1, ?2)")
+                    .map_err(|error| {
+                        aggregate_spill_sql_error("Could not prepare join spool", error)
+                    })?;
+                for row in 0..batch.num_rows() {
+                    if row % 128 == 0 {
+                        job.check()?;
+                    }
+                    let values = batch
+                        .columns()
+                        .iter()
+                        .map(|column| parquet_scalar_at(column, row))
+                        .collect::<Result<Vec<_>>>()?;
+                    let key_values = key_indices
+                        .iter()
+                        .map(|index| {
+                            values.get(*index).cloned().ok_or_else(|| {
+                                Error::input("Typed join key index is outside its row")
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let key = if key_values.iter().any(|value| matches!(value, Scalar::Null)) {
+                        None
+                    } else {
+                        Some(stream_group_key(&key_values)?)
+                    };
+                    let payload = serde_json::to_string(&values).map_err(|error| {
+                        Error::input(format!("Could not encode typed join row: {error}"))
+                    })?;
+                    if payload.len() > MAX_STREAM_JOIN_ROW_BYTES {
+                        return Err(Error::new(
+                            ErrorKind::Limit,
+                            "Typed join rows are limited to 8 MiB when stored in the private spool",
+                        ));
+                    }
+                    insert.execute(params![key, payload]).map_err(|error| {
+                        aggregate_spill_sql_error("Could not write typed join row", error)
+                    })?;
+                    self.stored_rows = self.stored_rows.saturating_add(1);
+                    rows_read = rows_read.saturating_add(1);
+                }
+            }
+            transaction.commit().map_err(|error| {
+                aggregate_spill_sql_error("Could not commit typed join batch", error)
+            })?;
+            self.refresh_size()?;
+            job.progress(progress_base.saturating_add(rows_read), progress_total);
+        }
+        if rows_read != source.rows {
+            return Err(Error::input("Typed join build-side row count changed"));
+        }
+        Ok(())
+    }
+
+    fn refresh_size(&mut self) -> Result<u64> {
+        let pages: i64 = self
+            .database
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(|error| aggregate_spill_sql_error("Could not inspect join spool", error))?;
+        let bytes = u64::try_from(pages)
+            .ok()
+            .and_then(|pages| pages.checked_mul(4096))
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "Typed join spool size overflowed"))?;
+        if bytes > self.max_database_bytes {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed join exceeded its temporary-storage budget",
+            ));
+        }
+        self.peak_database_bytes = self.peak_database_bytes.max(bytes);
+        Ok(bytes)
+    }
+
+    fn for_each_match(
+        &mut self,
+        key: &str,
+        job: &Job,
+        mut emit: impl FnMut(i64, Vec<Scalar>) -> Result<()>,
+    ) -> Result<u64> {
+        let mut matched = 0u64;
+        {
+            let mut statement = self
+                .database
+                .prepare("SELECT id, payload FROM build_rows WHERE join_key = ?1 ORDER BY id")
+                .map_err(|error| Error::input(format!("Could not query join index: {error}")))?;
+            let mut rows = statement
+                .query([key])
+                .map_err(|error| Error::input(format!("Could not query join index: {error}")))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| Error::input(format!("Could not read join index: {error}")))?
+            {
+                if matched.is_multiple_of(128) {
+                    job.check()?;
+                }
+                let id = row
+                    .get::<_, i64>(0)
+                    .map_err(|error| Error::input(format!("Malformed join index: {error}")))?;
+                let payload = row
+                    .get::<_, String>(1)
+                    .map_err(|error| Error::input(format!("Malformed join row: {error}")))?;
+                let values = serde_json::from_str::<Vec<Scalar>>(&payload).map_err(|error| {
+                    Error::input(format!(
+                        "Malformed typed join row in private spool: {error}"
+                    ))
+                })?;
+                emit(id, values)?;
+                matched = matched.saturating_add(1);
+            }
+        }
+        if matched > 0 {
+            self.database
+                .execute(
+                    "UPDATE build_rows SET matched = 1 WHERE join_key = ?1",
+                    [key],
+                )
+                .map_err(|error| aggregate_spill_sql_error("Could not mark join matches", error))?;
+            self.refresh_size()?;
+        }
+        Ok(matched)
+    }
+
+    fn for_each_unmatched(
+        &mut self,
+        job: &Job,
+        mut emit: impl FnMut(Vec<Scalar>) -> Result<()>,
+    ) -> Result<u64> {
+        let mut statement = self
+            .database
+            .prepare("SELECT payload FROM build_rows WHERE matched = 0 ORDER BY id")
+            .map_err(|error| {
+                Error::input(format!("Could not scan unmatched join rows: {error}"))
+            })?;
+        let mut rows = statement.query([]).map_err(|error| {
+            Error::input(format!("Could not scan unmatched join rows: {error}"))
+        })?;
+        let mut count = 0u64;
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| Error::input(format!("Could not read unmatched join row: {error}")))?
+        {
+            if count.is_multiple_of(128) {
+                job.check()?;
+            }
+            let payload = row
+                .get::<_, String>(0)
+                .map_err(|error| Error::input(format!("Malformed unmatched join row: {error}")))?;
+            let values = serde_json::from_str::<Vec<Scalar>>(&payload).map_err(|error| {
+                Error::input(format!(
+                    "Malformed typed join row in private spool: {error}"
+                ))
+            })?;
+            emit(values)?;
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+}
+
+struct StreamJoinBatchSink<'a> {
+    sink: StreamingQuerySink<'a>,
+    schema: Arc<Schema>,
+    pending: Vec<Vec<Scalar>>,
+    pending_rows: usize,
+    pending_bytes: usize,
+    output_rows: u64,
+    output_row_limit: u64,
+    memory_budget_bytes: usize,
+    join_key_pairs: Vec<(usize, usize)>,
+}
+
+impl StreamJoinBatchSink<'_> {
+    fn push_pair(
+        &mut self,
+        left: Option<&[Scalar]>,
+        right: Option<&[Scalar]>,
+        right_output_indices: &[usize],
+        job: &Job,
+    ) -> Result<()> {
+        if self.output_rows >= self.output_row_limit {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed join output exceeded its configured row limit",
+            ));
+        }
+        let mut row = Vec::with_capacity(self.schema.fields().len());
+        let mut estimated = 64usize;
+        if let Some(values) = left {
+            row.extend(values.iter().cloned());
+        } else {
+            row.extend(
+                (0..self.schema.fields().len() - right_output_indices.len()).map(|_| Scalar::Null),
+            );
+            if let Some(right_values) = right {
+                // The output schema retains one copy of the join keys under
+                // their left-side names. Coalesce keys for unmatched right
+                // rows so RIGHT/FULL joins do not lose their identifying key.
+                for (left_index, right_index) in &self.join_key_pairs {
+                    let Some(value) = right_values.get(*right_index) else {
+                        return Err(Error::input("Typed join key index is outside its row"));
+                    };
+                    let Some(output) = row.get_mut(*left_index) else {
+                        return Err(Error::input("Typed join output key index is invalid"));
+                    };
+                    *output = value.clone();
+                }
+            }
+        }
+        for index in right_output_indices {
+            row.push(
+                right
+                    .and_then(|values| values.get(*index))
+                    .cloned()
+                    .unwrap_or(Scalar::Null),
+            );
+        }
+        for value in &row {
+            estimated = estimated
+                .checked_add(match value {
+                    Scalar::String(text) => text.len().saturating_mul(3),
+                    _ => std::mem::size_of::<Scalar>(),
+                })
+                .ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Join batch memory estimate overflowed")
+                })?;
+        }
+        let batch_budget = self.memory_budget_bytes / 3;
+        if estimated > batch_budget {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "One typed join output row exceeds one third of the configured application memory budget",
+            ));
+        }
+        if self.pending_rows > 0 && self.pending_bytes.saturating_add(estimated) > batch_budget {
+            self.flush(job)?;
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(estimated);
+        self.pending_rows += 1;
+        for (column, value) in self.pending.iter_mut().zip(row) {
+            column.push(value);
+        }
+        self.output_rows = self.output_rows.saturating_add(1);
+        if self.pending_rows >= STREAM_JOIN_BATCH_ROWS {
+            self.flush(job)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, job: &Job) -> Result<()> {
+        if self.pending_rows == 0 {
+            return Ok(());
+        }
+        job.check()?;
+        let arrays = std::mem::take(&mut self.pending)
+            .into_iter()
+            .enumerate()
+            .map(|(index, values)| {
+                stream_scalar_array(values, self.schema.field(index).data_type())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let batch =
+            arrow_array::RecordBatch::try_new(self.schema.clone(), arrays).map_err(|error| {
+                Error::input(format!("Could not assemble typed join output: {error}"))
+            })?;
+        if batch
+            .columns()
+            .iter()
+            .map(|array| array.get_array_memory_size())
+            .sum::<usize>()
+            > self.memory_budget_bytes / 3
+        {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed join output batch exceeded one third of the configured application memory budget",
+            ));
+        }
+        self.sink.write_batch(&batch)?;
+        self.pending = (0..self.schema.fields().len())
+            .map(|_| Vec::with_capacity(STREAM_JOIN_BATCH_ROWS))
+            .collect();
+        self.pending_rows = 0;
+        self.pending_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(mut self, job: &Job) -> Result<(u64, u64)> {
+        self.flush(job)?;
+        let bytes = self.sink.finish()?;
+        Ok((self.output_rows, bytes))
+    }
+}
+
+fn stream_join_source_guard(path: &Path) -> Result<(u64, Option<std::time::SystemTime>)> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| Error::input(format!("Could not inspect join source: {error}")))?;
+    if !metadata.is_file() {
+        return Err(Error::input("Typed join sources must be regular files"));
+    }
+    Ok((metadata.len(), metadata.modified().ok()))
+}
+
+fn verify_stream_join_source_guard(
+    path: &Path,
+    expected: (u64, Option<std::time::SystemTime>),
+) -> Result<()> {
+    if stream_join_source_guard(path)? != expected {
+        return Err(Error::input(
+            "A typed join source changed during processing; retry the join",
+        ));
+    }
+    Ok(())
+}
+
+fn stream_join_stage_input(
+    input: &Path,
+    schema_json: Option<&serde_json::Value>,
+    staged_path: &Path,
+    max_stage_bytes: u64,
+    job: &Job,
+) -> Result<PathBuf> {
+    let kind = input
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match kind.as_deref() {
+        Some("parquet") if schema_json.is_none() => Ok(input.to_path_buf()),
+        Some("parquet") => Err(Error::input(
+            "Explicit schema overrides are only accepted for delimited join inputs",
+        )),
+        Some("csv" | "tsv") => {
+            let schema = if let Some(value) = schema_json {
+                let encoded = serde_json::to_string(value)?;
+                SchemaRequest::from_json(&encoded)?;
+                value.clone()
+            } else {
+                serde_json::json!({})
+            };
+            let delimiter = if kind.as_deref() == Some("tsv") {
+                b'\t'
+            } else {
+                b','
+            };
+            TypedTable::stream_import_delimited_to_parquet_with_limit(
+                input,
+                delimiter,
+                staged_path,
+                &serde_json::to_string(&schema)?,
+                max_stage_bytes.min(MAX_STREAM_TYPED_OUTPUT_BYTES),
+                job,
+            )?;
+            Ok(staged_path.to_path_buf())
+        }
+        _ => Err(Error::input(
+            "Typed streaming joins accept CSV, TSV or Parquet sources",
+        )),
+    }
+}
+
+fn stream_join_output_schema(
+    left: &StreamJoinSource,
+    right: &StreamJoinSource,
+    right_keys: &[usize],
+    kind: &StreamJoinKind,
+) -> Result<(Arc<Schema>, Vec<usize>)> {
+    let mut fields = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for field in left.schema.fields() {
+        if !stream_join_field_supported(field.data_type()) {
+            return Err(Error::input(format!(
+                "Unsupported typed join output column {:?} with type {:?}",
+                field.name(),
+                field.data_type()
+            )));
+        }
+        names.insert(field.name().clone());
+        fields.push(normalize_stream_join_field(
+            field,
+            field.is_nullable() || matches!(kind, StreamJoinKind::Right | StreamJoinKind::Full),
+        ));
+    }
+    let mut right_output_indices = Vec::new();
+    for (index, field) in right.schema.fields().iter().enumerate() {
+        if right_keys.contains(&index) {
+            continue;
+        }
+        if !stream_join_field_supported(field.data_type()) {
+            return Err(Error::input(format!(
+                "Unsupported typed join output column {:?} with type {:?}",
+                field.name(),
+                field.data_type()
+            )));
+        }
+        let name = format!("right.{}", field.name());
+        if !names.insert(name.clone()) {
+            return Err(Error::input(format!(
+                "Typed join result column {name:?} conflicts with an existing column"
+            )));
+        }
+        let output = normalize_stream_join_field(
+            field,
+            field.is_nullable() || matches!(kind, StreamJoinKind::Left | StreamJoinKind::Full),
+        );
+        fields.push(
+            Field::new(&name, output.data_type().clone(), output.is_nullable())
+                .with_metadata(output.metadata().clone()),
+        );
+        right_output_indices.push(index);
+    }
+    if fields.is_empty() || fields.len() > MAX_COLS {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "Typed join result must contain between one and 64 columns",
+        ));
+    }
+    Ok((
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            left.schema.metadata().clone(),
+        )),
+        right_output_indices,
+    ))
+}
+
+fn stream_join_field_supported(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Boolean
+        | DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date32
+        | DataType::Time64(TimeUnit::Nanosecond)
+        | DataType::Timestamp(TimeUnit::Nanosecond, _)
+        | DataType::Utf8 => true,
+        DataType::Dictionary(key, value) => {
+            key.as_ref() == &DataType::Int32 && value.as_ref() == &DataType::Utf8
+        }
+        _ => false,
     }
 }
 
@@ -3313,6 +4041,41 @@ fn stream_scalar_array(values: Vec<Scalar>, data_type: &DataType) -> Result<Arra
                 })
                 .collect::<Result<Vec<_>>>()?,
         )) as ArrayRef,
+        DataType::Date32 => Arc::new(Date32Array::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::Date(value) => Ok(Some(value.days_since_epoch())),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Typed date changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        DataType::Time64(TimeUnit::Nanosecond) => Arc::new(Time64NanosecondArray::from(
+            values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::Time(value) => Ok(Some(value.nanoseconds_since_midnight())),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Typed time changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?,
+        )) as ArrayRef,
+        DataType::Timestamp(TimeUnit::Nanosecond, timezone) => {
+            let values = values
+                .into_iter()
+                .map(|value| match value {
+                    Scalar::DateTime(value) => value.nanoseconds_since_epoch().map(Some),
+                    Scalar::Null => Ok(None),
+                    _ => Err(Error::input("Typed datetime changed unexpectedly")),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let array = TimestampNanosecondArray::from(values);
+            match timezone {
+                Some(timezone) => Arc::new(array.with_timezone(timezone.to_string())) as ArrayRef,
+                None => Arc::new(array) as ArrayRef,
+            }
+        }
         DataType::Utf8 => Arc::new(StringArray::from(
             values
                 .into_iter()
@@ -3323,6 +4086,22 @@ fn stream_scalar_array(values: Vec<Scalar>, data_type: &DataType) -> Result<Arra
                 })
                 .collect::<Result<Vec<_>>>()?,
         )) as ArrayRef,
+        DataType::Dictionary(key_type, value_type)
+            if key_type.as_ref() == &DataType::Int32 && value_type.as_ref() == &DataType::Utf8 =>
+        {
+            Arc::new(StringArray::from(
+                values
+                    .into_iter()
+                    .map(|value| match value {
+                        Scalar::String(value) => Ok(Some(value)),
+                        Scalar::Null => Ok(None),
+                        _ => Err(Error::input(
+                            "Categorical string changed unexpectedly during streaming join",
+                        )),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            )) as ArrayRef
+        }
         _ => return Err(Error::input("Unsupported grouped output type")),
     })
 }
@@ -4837,6 +5616,372 @@ impl TypedTable {
         }))
     }
 
+    /// Run a disk-backed typed join over Arrow/Parquet record batches. The
+    /// selected build side is indexed in a bounded private SQLite database;
+    /// only one input batch, one output batch and the SQLite page cache are
+    /// retained at a time. CSV/TSV inputs are staged through the existing
+    /// typed Parquet importer.
+    pub(crate) fn stream_typed_join_to_output(
+        input: &Path,
+        output: &Path,
+        parameter: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        const MAX_PARAMETER_BYTES: usize = 32 * 1024;
+        const MAX_OUTPUT_ROW_LIMIT: u64 = 10_000_000;
+        if parameter.len() > MAX_PARAMETER_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed join settings exceed 32 KiB",
+            ));
+        }
+        let request: StreamTypedJoinRequest = serde_json::from_str(parameter)?;
+        if request.left_keys.is_empty()
+            || request.left_keys.len() > 8
+            || request.left_keys.len() != request.right_keys.len()
+            || request.output_row_limit == 0
+            || request.output_row_limit > MAX_OUTPUT_ROW_LIMIT
+        {
+            return Err(Error::input(
+                "Typed joins require one to eight matching key columns and an output row limit from 1 to 10 million",
+            ));
+        }
+        if !(MIN_STREAM_JOIN_MEMORY_BYTES..=MAX_STREAM_JOIN_MEMORY_BYTES)
+            .contains(&request.memory_budget_bytes)
+        {
+            return Err(Error::input(format!(
+                "Typed join memory budget must be between {MIN_STREAM_JOIN_MEMORY_BYTES} and {MAX_STREAM_JOIN_MEMORY_BYTES} bytes"
+            )));
+        }
+        if !(MIN_STREAM_JOIN_TEMP_BYTES..=MAX_STREAM_JOIN_TEMP_BYTES)
+            .contains(&request.temporary_storage_budget_bytes)
+        {
+            return Err(Error::input(format!(
+                "Typed join temporary-storage budget must be between {MIN_STREAM_JOIN_TEMP_BYTES} and {MAX_STREAM_JOIN_TEMP_BYTES} bytes"
+            )));
+        }
+        let output_kind = output
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(output_kind.as_deref(), Some("parquet" | "csv" | "tsv")) {
+            return Err(Error::input(
+                "Typed streaming join output must be Parquet, CSV or TSV",
+            ));
+        }
+        let right_input = if request.right_path.is_absolute() {
+            request.right_path.clone()
+        } else {
+            input
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&request.right_path)
+        };
+        let left_guard = stream_join_source_guard(input)?;
+        let right_guard = stream_join_source_guard(&right_input)?;
+        job.check()?;
+
+        let temporary = tempfile::tempdir().map_err(|error| {
+            Error::input(format!(
+                "Could not create private typed join workspace: {error}"
+            ))
+        })?;
+        let left_schema = request.left_schema.as_ref();
+        let right_schema = request.right_schema.as_ref();
+        let left_staged = temporary.path().join("left-staged.parquet");
+        let right_staged = temporary.path().join("right-staged.parquet");
+        let left_path = stream_join_stage_input(
+            input,
+            left_schema,
+            &left_staged,
+            request.temporary_storage_budget_bytes,
+            job,
+        )?;
+        let staged_left_bytes = if left_path.starts_with(temporary.path()) {
+            std::fs::metadata(&left_path)
+                .map_err(|error| {
+                    Error::input(format!("Could not inspect typed join stage: {error}"))
+                })?
+                .len()
+        } else {
+            0
+        };
+        let right_stage_budget = request
+            .temporary_storage_budget_bytes
+            .checked_sub(staged_left_bytes)
+            .ok_or_else(|| Error::new(ErrorKind::Limit, "Typed join staging budget overflowed"))?;
+        let right_path = stream_join_stage_input(
+            &right_input,
+            right_schema,
+            &right_staged,
+            right_stage_budget,
+            job,
+        )?;
+        let left = inspect_stream_join_source(&left_path)?;
+        let right = inspect_stream_join_source(&right_path)?;
+
+        let resolve_keys = |schema: &Schema, names: &[String]| -> Result<Vec<usize>> {
+            let mut seen = std::collections::HashSet::new();
+            names
+                .iter()
+                .map(|name| {
+                    if !seen.insert(name.as_str()) {
+                        return Err(Error::input("Join key columns may not be repeated"));
+                    }
+                    schema
+                        .index_of(name)
+                        .map_err(|_| Error::input(format!("Unknown typed join key: {name:?}")))
+                })
+                .collect()
+        };
+        let left_key_indices = resolve_keys(&left.schema, &request.left_keys)?;
+        let right_key_indices = resolve_keys(&right.schema, &request.right_keys)?;
+        for (left_index, right_index) in left_key_indices.iter().zip(&right_key_indices) {
+            let left_type = left.schema.field(*left_index).data_type();
+            let right_type = right.schema.field(*right_index).data_type();
+            if !stream_join_key_type_compatible(left_type, right_type) {
+                return Err(Error::input(format!(
+                    "Typed join keys {:?} and {:?} have incompatible types {:?} and {:?}",
+                    left.schema.field(*left_index).name(),
+                    right.schema.field(*right_index).name(),
+                    left_type,
+                    right_type
+                )));
+            }
+        }
+        let (output_schema, right_output_indices) =
+            stream_join_output_schema(&left, &right, &right_key_indices, &request.kind)?;
+        let left_is_probe = !matches!(request.kind, StreamJoinKind::Right);
+        let (build, build_keys, probe, probe_keys) = if left_is_probe {
+            (&right, &right_key_indices, &left, &left_key_indices)
+        } else {
+            (&left, &left_key_indices, &right, &right_key_indices)
+        };
+        let mut staged_bytes = 0u64;
+        for path in [&left_path, &right_path] {
+            if path.starts_with(temporary.path()) {
+                staged_bytes = staged_bytes
+                    .checked_add(
+                        std::fs::metadata(path)
+                            .map_err(|error| Error::input(error.to_string()))?
+                            .len(),
+                    )
+                    .ok_or_else(|| {
+                        Error::new(ErrorKind::Limit, "Typed join workspace size overflowed")
+                    })?;
+            }
+        }
+        let database_budget = request
+            .temporary_storage_budget_bytes
+            .checked_sub(staged_bytes)
+            .filter(|bytes| *bytes >= MIN_STREAM_JOIN_DATABASE_BYTES)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Limit,
+                    "Typed join staging consumed its configured temporary-storage budget",
+                )
+            })?;
+        let mut spool =
+            DiskTypedJoin::new(temporary, database_budget, request.memory_budget_bytes)?;
+        let input_rows = left.rows.saturating_add(right.rows);
+        spool.insert_source(build, build_keys, job, 0, input_rows)?;
+
+        let probe_builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&probe.path).map_err(|error| {
+                Error::input(format!("Could not open typed join probe: {error}"))
+            })?)
+            .map_err(|error| Error::input(format!("Could not read typed join probe: {error}")))?;
+        let mut probe_reader = probe_builder
+            .with_batch_size(stream_join_batch_size(probe, request.memory_budget_bytes))
+            .build()
+            .map_err(|error| Error::input(format!("Could not decode typed join probe: {error}")))?;
+        let mut output_metrics = None;
+        write_new(output, |file| {
+            let limited = OutputLimitWriter {
+                file,
+                bytes_written: 0,
+                max_bytes: MAX_STREAM_TYPED_OUTPUT_BYTES,
+                exceeded: false,
+            };
+            let sink = match output_kind.as_deref() {
+                Some("parquet") => StreamingQuerySink::Parquet(
+                    ArrowWriter::try_new(limited, output_schema.clone(), None)
+                        .map_err(|error| Error::input(error.to_string()))?,
+                ),
+                Some("csv" | "tsv") => {
+                    let mut writer = csv::WriterBuilder::new()
+                        .delimiter(if output_kind.as_deref() == Some("tsv") {
+                            b'\t'
+                        } else {
+                            b','
+                        })
+                        .from_writer(limited);
+                    let headers = output_schema
+                        .fields()
+                        .iter()
+                        .map(|field| safe_text(field.name()))
+                        .collect::<Vec<_>>();
+                    writer.write_record(headers).map_err(|error| {
+                        Error::input(format!("Could not write typed join headers: {error}"))
+                    })?;
+                    StreamingQuerySink::Delimited(writer)
+                }
+                _ => unreachable!("validated typed join output kind"),
+            };
+            let mut output_sink = StreamJoinBatchSink {
+                sink,
+                schema: output_schema.clone(),
+                pending: (0..output_schema.fields().len())
+                    .map(|_| Vec::with_capacity(STREAM_JOIN_BATCH_ROWS))
+                    .collect(),
+                pending_rows: 0,
+                pending_bytes: 0,
+                output_rows: 0,
+                output_row_limit: request.output_row_limit,
+                memory_budget_bytes: request.memory_budget_bytes,
+                join_key_pairs: left_key_indices
+                    .iter()
+                    .copied()
+                    .zip(right_key_indices.iter().copied())
+                    .collect(),
+            };
+            let mut probe_rows = 0u64;
+            for batch in &mut probe_reader {
+                job.check()?;
+                let batch = batch.map_err(|error| Error::input(error.to_string()))?;
+                let decoded_bytes = batch
+                    .columns()
+                    .iter()
+                    .map(|array| array.get_array_memory_size())
+                    .sum::<usize>();
+                if decoded_bytes > request.memory_budget_bytes / 3 {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "One decoded join probe batch exceeds one third of the configured application memory budget",
+                    ));
+                }
+                for row in 0..batch.num_rows() {
+                    if row % 128 == 0 {
+                        job.check()?;
+                    }
+                    let values = batch
+                        .columns()
+                        .iter()
+                        .map(|column| parquet_scalar_at(column, row))
+                        .collect::<Result<Vec<_>>>()?;
+                    let key_values = probe_keys
+                        .iter()
+                        .map(|index| {
+                            values.get(*index).cloned().ok_or_else(|| {
+                                Error::input("Typed join probe key index is outside its row")
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let key = if key_values.iter().any(|value| matches!(value, Scalar::Null)) {
+                        None
+                    } else {
+                        Some(stream_group_key(&key_values)?)
+                    };
+                    let matched = if let Some(key) = key {
+                        spool.for_each_match(&key, job, |_, build_values| {
+                            if left_is_probe {
+                                output_sink.push_pair(
+                                    Some(&values),
+                                    Some(&build_values),
+                                    &right_output_indices,
+                                    job,
+                                )
+                            } else {
+                                output_sink.push_pair(
+                                    Some(&build_values),
+                                    Some(&values),
+                                    &right_output_indices,
+                                    job,
+                                )
+                            }
+                        })?
+                    } else {
+                        0
+                    };
+                    if matched == 0 {
+                        match (&request.kind, left_is_probe) {
+                            (StreamJoinKind::Left | StreamJoinKind::Full, true) => {
+                                output_sink.push_pair(
+                                    Some(&values),
+                                    None,
+                                    &right_output_indices,
+                                    job,
+                                )?;
+                            }
+                            (StreamJoinKind::Right, false) => {
+                                output_sink.push_pair(
+                                    None,
+                                    Some(&values),
+                                    &right_output_indices,
+                                    job,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    probe_rows = probe_rows.saturating_add(1);
+                }
+                job.progress(build.rows.saturating_add(probe_rows), input_rows.max(1));
+            }
+            if probe_rows != probe.rows {
+                return Err(Error::input("Typed join probe row count changed"));
+            }
+            if matches!(request.kind, StreamJoinKind::Full) {
+                spool.for_each_unmatched(job, |build_values| {
+                    output_sink.push_pair(None, Some(&build_values), &right_output_indices, job)
+                })?;
+            }
+            verify_stream_join_source_guard(input, left_guard)?;
+            verify_stream_join_source_guard(&right_input, right_guard)?;
+            job.check()?;
+            let combined_temporary_bytes = staged_bytes.saturating_add(spool.peak_database_bytes);
+            if combined_temporary_bytes > request.temporary_storage_budget_bytes {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "Typed join exceeded its combined temporary-storage budget",
+                ));
+            }
+            output_metrics = Some(output_sink.finish(job)?);
+            Ok(())
+        })?;
+        let (output_rows, output_bytes) = output_metrics
+            .ok_or_else(|| Error::input("Typed join did not finalize its output metrics"))?;
+        let temporary_bytes = staged_bytes.saturating_add(spool.peak_database_bytes);
+        job.progress(input_rows, input_rows);
+        Ok(serde_json::json!({
+            "operation":"stream-typed-join",
+            "join_kind":match request.kind {
+                StreamJoinKind::Inner => "inner",
+                StreamJoinKind::Left => "left",
+                StreamJoinKind::Right => "right",
+                StreamJoinKind::Full => "full",
+            },
+            "left_rows":left.rows,
+            "right_rows":right.rows,
+            "build_rows":spool.stored_rows,
+            "output_rows":output_rows,
+            "output_bytes":output_bytes,
+            "left_keys":request.left_keys,
+            "right_keys":request.right_keys,
+            "temporary_database_peak_bytes":spool.peak_database_bytes,
+            "staged_input_bytes":staged_bytes,
+            "combined_temporary_peak_bytes":temporary_bytes,
+            "temporary_storage_budget_bytes":request.temporary_storage_budget_bytes,
+            "memory_budget_bytes":request.memory_budget_bytes,
+            "output_row_limit":request.output_row_limit,
+            "ordering":"probe-side input order; build-side duplicates retain build input order; full-join unmatched build rows follow probe rows",
+            "null_keys":"any key tuple containing null does not match; outer joins preserve it as unmatched",
+            "memory_bound":"one decoded Parquet batch per active side (at most one third of the configured application budget), an output batch (at most one third), and a bounded SQLite cache; configured limits are application budgets, not OS-enforced quotas",
+            "source_unchanged":true,
+            "temporary_files_cleaned":true
+        }))
+    }
+
     /// Stream a CSV/TSV source through typed batch conversion, then execute the
     /// same projected record-batch query and stream a Parquet/CSV/TSV result.
     /// The typed Parquet stage is disk-backed and temporary, so input size does
@@ -4899,6 +6044,30 @@ impl TypedTable {
         schema_json: &str,
         job: &Job,
     ) -> Result<serde_json::Value> {
+        Self::stream_import_delimited_to_parquet_with_limit(
+            input,
+            delimiter,
+            output,
+            schema_json,
+            MAX_STREAM_TYPED_OUTPUT_BYTES,
+            job,
+        )
+    }
+
+    fn stream_import_delimited_to_parquet_with_limit(
+        input: &Path,
+        delimiter: u8,
+        output: &Path,
+        schema_json: &str,
+        max_output_bytes: u64,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        if max_output_bytes == 0 || max_output_bytes > MAX_STREAM_TYPED_OUTPUT_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed Parquet output budget must be between 1 byte and 512 MiB",
+            ));
+        }
         let request = SchemaRequest::from_json(schema_json)?;
         let mut source = File::open(input)
             .map_err(|error| Error::input(format!("Could not open table source: {error}")))?;
@@ -5082,7 +6251,7 @@ impl TypedTable {
                 OutputLimitWriter {
                     file,
                     bytes_written: 0,
-                    max_bytes: MAX_STREAM_TYPED_OUTPUT_BYTES,
+                    max_bytes: max_output_bytes,
                     exceeded: false,
                 },
                 schema.clone(),
@@ -5185,7 +6354,7 @@ impl TypedTable {
                 if writer.inner().exceeded {
                     return Err(Error::new(
                         ErrorKind::Limit,
-                        "Typed Parquet output exceeds the 512 MiB limit",
+                        format!("Typed Parquet output exceeds its {max_output_bytes}-byte limit"),
                     ));
                 }
                 return Err(Error::input(error.to_string()));
@@ -5193,7 +6362,7 @@ impl TypedTable {
             if writer.inner().exceeded {
                 return Err(Error::new(
                     ErrorKind::Limit,
-                    "Typed Parquet output exceeds the 512 MiB limit",
+                    format!("Typed Parquet output exceeds its {max_output_bytes}-byte limit"),
                 ));
             }
             output_bytes = writer.inner().bytes_written;
@@ -9538,6 +10707,142 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn disk_typed_join_supports_all_kinds_multi_keys_nulls_and_exact_uint64() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left.csv");
+        let right = directory.path().join("right.csv");
+        std::fs::write(
+            &left,
+            "left_key,period,amount,enabled\nK,2024-01-01,18446744073709551614,true\nK,2024-01-01,2,true\nB,2024-01-02,3,false\n,2024-01-02,4,false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &right,
+            "right_key,period,label\nK,2024-01-01,one\nK,2024-01-01,two\nC,2024-01-03,three\n,2024-01-02,blank-key\n",
+        )
+        .unwrap();
+        let left_before = std::fs::read(&left).unwrap();
+        let right_before = std::fs::read(&right).unwrap();
+
+        for (kind, expected_rows) in [("inner", 4), ("left", 6), ("right", 6), ("full", 8)] {
+            let output = directory.path().join(format!("{kind}.parquet"));
+            let parameter = serde_json::to_string(&json!({
+                "right_path": right,
+                "left_keys": ["left_key", "period"],
+                "right_keys": ["right_key", "period"],
+                "kind": kind,
+                "right_schema": {"overrides":{"label":"categorical"}},
+                "memory_budget_bytes": 8 * 1024 * 1024,
+                "temporary_storage_budget_bytes": 64 * 1024 * 1024,
+                "output_row_limit": 100
+            }))
+            .unwrap();
+            let report =
+                TypedTable::stream_typed_join_to_output(&left, &output, &parameter, &Job::new())
+                    .unwrap();
+            assert_eq!(report["output_rows"], expected_rows);
+            assert!(report["combined_temporary_peak_bytes"].as_u64().unwrap() <= 64 * 1024 * 1024);
+
+            let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+                .unwrap()
+                .with_batch_size(16)
+                .build()
+                .unwrap();
+            let mut rows = Vec::new();
+            for batch in reader {
+                let batch = batch.unwrap();
+                for row in 0..batch.num_rows() {
+                    rows.push(
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| parquet_scalar_at(column, row).unwrap())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            assert_eq!(rows.len(), expected_rows as usize);
+            assert_eq!(
+                rows[0][2],
+                Scalar::UInt64(u64::MAX - 1),
+                "the complete UInt64 range must remain exact"
+            );
+            assert_eq!(rows[0][4], Scalar::String("one".into()));
+            if kind == "full" {
+                let unmatched_right = rows
+                    .iter()
+                    .find(|row| row[0] == Scalar::String("C".into()))
+                    .unwrap();
+                assert_eq!(
+                    unmatched_right[1],
+                    Scalar::Date(parse_date("2024-01-03").unwrap())
+                );
+                assert_eq!(unmatched_right[4], Scalar::String("three".into()));
+                assert!(rows.iter().any(|row| row[0] == Scalar::Null));
+                assert!(rows.iter().any(|row| row[4] == Scalar::Null));
+            }
+            let output_before = std::fs::read(&output).unwrap();
+            assert!(TypedTable::stream_typed_join_to_output(
+                &left,
+                &output,
+                &parameter,
+                &Job::new(),
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&output).unwrap(), output_before);
+        }
+        assert_eq!(std::fs::read(&left).unwrap(), left_before);
+        assert_eq!(std::fs::read(&right).unwrap(), right_before);
+    }
+
+    #[test]
+    fn disk_typed_join_rejects_invalid_budgets_and_cleans_cancelled_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left.csv");
+        let right = directory.path().join("right.csv");
+        std::fs::write(&left, "k,v\na,1\na,3\n").unwrap();
+        std::fs::write(&right, "k,w\na,2\n").unwrap();
+        let output = directory.path().join("cancelled.parquet");
+        let parameter = serde_json::to_string(&json!({
+            "right_path":"right.csv", "left_keys":["k"], "right_keys":["k"], "kind":"inner",
+            "temporary_storage_budget_bytes":8 * 1024 * 1024
+        }))
+        .unwrap();
+        let cancelled = Job::new();
+        cancelled.cancel();
+        let error = TypedTable::stream_typed_join_to_output(&left, &output, &parameter, &cancelled)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert!(!output.exists());
+
+        let invalid_budget = serde_json::to_string(&json!({
+            "right_path":"right.csv", "left_keys":["k"], "right_keys":["k"], "kind":"inner",
+            "memory_budget_bytes":1024
+        }))
+        .unwrap();
+        assert!(TypedTable::stream_typed_join_to_output(
+            &left,
+            &output,
+            &invalid_budget,
+            &Job::new(),
+        )
+        .is_err());
+
+        let row_limited = serde_json::to_string(&json!({
+            "right_path":"right.csv", "left_keys":["k"], "right_keys":["k"], "kind":"inner",
+            "output_row_limit":1
+        }))
+        .unwrap();
+        let error =
+            TypedTable::stream_typed_join_to_output(&left, &output, &row_limited, &Job::new())
+                .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Limit);
+        assert!(!output.exists());
     }
 
     #[test]
