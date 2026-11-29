@@ -660,7 +660,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(std::fs::read_to_string(output).unwrap(), "previous export\n");
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            "previous export\n"
+        );
         assert!(outcome.written.is_none());
         assert!(outcome
             .warnings
