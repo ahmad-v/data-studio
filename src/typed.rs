@@ -9080,8 +9080,7 @@ mod tests {
                     (!sums.is_null(row)).then(|| sums.value(row)),
                     (!means.is_null(row)).then(|| means.value(row)),
                     (!variances.is_null(row)).then(|| variances.value(row)),
-                    (!standard_deviations.is_null(row))
-                        .then(|| standard_deviations.value(row)),
+                    (!standard_deviations.is_null(row)).then(|| standard_deviations.value(row)),
                 ),
             );
         }
@@ -9093,7 +9092,10 @@ mod tests {
             actual.get(&Some("B".into())),
             Some(&(1, Some(5.0), Some(5.0), None, None))
         );
-        assert_eq!(actual.get(&None), Some(&(1, Some(7.0), Some(7.0), None, None)));
+        assert_eq!(
+            actual.get(&None),
+            Some(&(1, Some(7.0), Some(7.0), None, None))
+        );
         assert!(reader.next().is_none());
 
         let global = directory.path().join("global.csv");
