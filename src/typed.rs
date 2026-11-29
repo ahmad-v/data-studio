@@ -577,6 +577,56 @@ impl Date {
     }
 }
 
+/// Convert an Arrow epoch day to the four-digit Gregorian date range supported
+/// by the typed text schema. Parquet can contain a wider Date32 range, so reject
+/// values that cannot round-trip through the documented project representation.
+fn date_from_days_since_epoch(days: i64) -> Result<Date> {
+    let z = days
+        .checked_add(719_468)
+        .ok_or_else(|| Error::input("Date is outside the supported range"))?;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    if !(0..=9_999).contains(&year) {
+        return Err(Error::input(
+            "Date is outside the supported four-digit year range",
+        ));
+    }
+    Ok(Date {
+        year: i32::try_from(year).map_err(|_| Error::input("Date year is out of range"))?,
+        month: u8::try_from(month).map_err(|_| Error::input("Date month is out of range"))?,
+        day: u8::try_from(day).map_err(|_| Error::input("Date day is out of range"))?,
+    })
+}
+
+fn datetime_from_epoch_nanoseconds(value: i64, timezone_aware: bool) -> Result<DateTime> {
+    const NANOS_PER_SECOND: i64 = 1_000_000_000;
+    const SECONDS_PER_DAY: i64 = 86_400;
+    let seconds = value.div_euclid(NANOS_PER_SECOND);
+    let nanoseconds = value.rem_euclid(NANOS_PER_SECOND);
+    let days = seconds.div_euclid(SECONDS_PER_DAY);
+    let seconds_of_day = seconds.rem_euclid(SECONDS_PER_DAY);
+    Ok(DateTime {
+        date: date_from_days_since_epoch(days)?,
+        time: Time {
+            seconds: u32::try_from(seconds_of_day)
+                .map_err(|_| Error::input("Datetime time is out of range"))?,
+            nanoseconds: u32::try_from(nanoseconds)
+                .map_err(|_| Error::input("Datetime fraction is out of range"))?,
+        },
+        // Arrow stores timezone-aware timestamps as an absolute instant. UTC is
+        // the canonical equivalent offset and preserves comparison semantics.
+        offset_minutes: timezone_aware.then_some(0),
+    })
+}
+
 impl Time {
     fn nanoseconds_since_midnight(self) -> i64 {
         i64::from(self.seconds) * 1_000_000_000 + i64::from(self.nanoseconds)
@@ -1642,6 +1692,60 @@ fn parquet_scalar_at(array: &ArrayRef, row: usize) -> Result<Scalar> {
             }
             Scalar::Float64(value)
         }
+        DataType::Date32 => {
+            let days = array
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(invalid)?
+                .value(row);
+            Scalar::Date(date_from_days_since_epoch(i64::from(days))?)
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let value = array
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .ok_or_else(invalid)?
+                .value(row);
+            const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+            if !(0..NANOS_PER_DAY).contains(&value) {
+                return Err(Error::input("Parquet time value is outside one day"));
+            }
+            Scalar::Time(Time {
+                seconds: u32::try_from(value / 1_000_000_000)
+                    .map_err(|_| Error::input("Parquet time value is out of range"))?,
+                nanoseconds: u32::try_from(value % 1_000_000_000)
+                    .map_err(|_| Error::input("Parquet time fraction is out of range"))?,
+            })
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, timezone) => {
+            let array = array
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .ok_or_else(invalid)?;
+            Scalar::DateTime(datetime_from_epoch_nanoseconds(
+                array.value(row),
+                timezone.is_some(),
+            )?)
+        }
+        DataType::Dictionary(key_type, value_type)
+            if key_type.as_ref() == &DataType::Int32 && value_type.as_ref() == &DataType::Utf8 =>
+        {
+            let dictionary = array
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .ok_or_else(invalid)?;
+            let key = usize::try_from(dictionary.keys().value(row))
+                .map_err(|_| Error::input("Categorical dictionary key is negative"))?;
+            let values = dictionary
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(invalid)?;
+            if key >= values.len() {
+                return Err(Error::input("Categorical dictionary key is out of range"));
+            }
+            Scalar::String(values.value(key).to_owned())
+        }
         DataType::Utf8 => Scalar::String(
             array
                 .as_any()
@@ -1659,6 +1763,7 @@ fn parquet_scalar_at(array: &ArrayRef, row: usize) -> Result<Scalar> {
 struct StreamQueryFilter {
     column: String,
     comparison: String,
+    #[serde(default)]
     value: String,
 }
 
@@ -2544,6 +2649,12 @@ struct StreamPredicate {
 impl StreamPredicate {
     fn matches(&self, batch: &arrow_array::RecordBatch, row: usize) -> Result<bool> {
         let actual = parquet_scalar_at(batch.column(self.batch_index), row)?;
+        if self.comparison == "is_null" {
+            return Ok(matches!(&actual, Scalar::Null));
+        }
+        if self.comparison == "is_not_null" {
+            return Ok(!matches!(&actual, Scalar::Null));
+        }
         if matches!(&actual, Scalar::Null) || matches!(&self.expected, Scalar::Null) {
             return Ok(self.comparison == "eq"
                 && matches!(&actual, Scalar::Null)
@@ -2812,14 +2923,27 @@ impl TypedTable {
                 DataType::Float64 => ColumnType::Float64,
                 DataType::Boolean => ColumnType::Boolean,
                 DataType::Utf8 => ColumnType::String,
-                _ => return Err(Error::input("Streaming Parquet predicates support Int64, UInt64, Float64, Boolean and UTF-8 columns")),
+                DataType::Dictionary(key_type, value_type)
+                    if key_type.as_ref() == &DataType::Int32
+                        && value_type.as_ref() == &DataType::Utf8 =>
+                {
+                    ColumnType::String
+                }
+                DataType::Date32 => ColumnType::Date,
+                DataType::Time64(TimeUnit::Nanosecond) => ColumnType::Time,
+                DataType::Timestamp(TimeUnit::Nanosecond, _) => ColumnType::DateTime,
+                _ => {
+                    return Err(Error::input(
+                        "Streaming Parquet predicates support integer, floating-point, Boolean, UTF-8, Date32, nanosecond Time64 and nanosecond Timestamp columns",
+                    ));
+                }
             };
             if !matches!(
                 filter.comparison.as_str(),
-                "eq" | "ne" | "lt" | "lte" | "gt" | "gte"
+                "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "is_null" | "is_not_null"
             ) {
                 return Err(Error::input(
-                    "Comparison must be eq, ne, lt, lte, gt or gte",
+                    "Comparison must be eq, ne, lt, lte, gt, gte, is_null or is_not_null",
                 ));
             }
             let column = Column {
@@ -2830,7 +2954,9 @@ impl TypedTable {
                 categories: Vec::new(),
                 metadata: ColumnMetadata::default(),
             };
-            let expected = if predicate_kind == ColumnType::String {
+            let expected = if matches!(filter.comparison.as_str(), "is_null" | "is_not_null") {
+                Scalar::Null
+            } else if predicate_kind == ColumnType::String {
                 Scalar::String(filter.value)
             } else if is_missing(&filter.value) {
                 Scalar::Null
@@ -8994,6 +9120,35 @@ mod tests {
         .unwrap();
         assert_eq!(and_report["output_rows"], 3);
 
+        let null_output = directory.path().join("null-query.parquet");
+        let null_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &null_output,
+            b',',
+            r#"{"columns":["id"],"filter":{"column":"id","comparison":"is_null"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(null_report["output_rows"], 1);
+        let mut null_reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&null_output).unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+        let null_batch = null_reader.next().unwrap().unwrap();
+        assert_eq!(null_batch.column(0).null_count(), 1);
+
+        let non_null_output = directory.path().join("non-null-query.parquet");
+        let non_null_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &non_null_output,
+            b',',
+            r#"{"columns":["id"],"filter":{"column":"id","comparison":"is_not_null"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(non_null_report["output_rows"], 4);
+
         let any_output = directory.path().join("or-query.parquet");
         let any_report = TypedTable::stream_typed_query_to_output(
             &source_parquet,
@@ -9041,6 +9196,135 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&output).unwrap(), before);
+    }
+
+    #[test]
+    fn streaming_parquet_query_filters_typed_temporal_columns() {
+        use arrow_array::RecordBatchReader;
+
+        for (days, expected) in [
+            (
+                0,
+                Date {
+                    year: 1970,
+                    month: 1,
+                    day: 1,
+                },
+            ),
+            (
+                -1,
+                Date {
+                    year: 1969,
+                    month: 12,
+                    day: 31,
+                },
+            ),
+            (
+                19_782,
+                Date {
+                    year: 2024,
+                    month: 2,
+                    day: 29,
+                },
+            ),
+        ] {
+            let date = date_from_days_since_epoch(days).unwrap();
+            assert_eq!(date, expected);
+            assert_eq!(i64::from(date.days_since_epoch()), days);
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let source_csv = directory.path().join("temporal.csv");
+        let source_parquet = directory.path().join("temporal.parquet");
+        std::fs::write(
+            &source_csv,
+            "day,clock,stamp,label\n2024-02-28,23:59:59.999999999,2024-03-01T00:00:00Z,a\n2024-02-29,00:00:00,2024-03-01T00:00:00+02:00,b\n2024-03-01,12:30:00,2024-03-01T00:00:00Z,c\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source_csv,
+            b',',
+            &source_parquet,
+            r#"{"overrides":{"day":"date","clock":"time","stamp":"datetime","label":"categorical"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+
+        let date_output = directory.path().join("date.parquet");
+        let date_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &date_output,
+            b',',
+            r#"{"columns":["day"],"filter":{"column":"day","comparison":"gte","value":"2024-02-29"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(date_report["output_rows"], 2);
+        let date_reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&date_output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
+        assert_eq!(date_reader.schema().field(0).data_type(), &DataType::Date32);
+
+        let time_output = directory.path().join("time.parquet");
+        let time_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &time_output,
+            b',',
+            r#"{"columns":["clock"],"filter":{"column":"clock","comparison":"lte","value":"00:00:00"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(time_report["output_rows"], 1);
+
+        let datetime_output = directory.path().join("datetime.parquet");
+        let datetime_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &datetime_output,
+            b',',
+            r#"{"columns":["stamp"],"filter":{"column":"stamp","comparison":"lt","value":"2024-02-29T23:00:00Z"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(datetime_report["output_rows"], 1);
+        let mut datetime_reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&datetime_output).unwrap())
+                .unwrap()
+                .with_batch_size(8)
+                .build()
+                .unwrap();
+        let datetime_batch = datetime_reader.next().unwrap().unwrap();
+        let timestamps = datetime_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(timestamps.value(0), 1_709_244_000_000_000_000);
+        assert!(datetime_reader.next().is_none());
+
+        let category_output = directory.path().join("category.parquet");
+        let category_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &category_output,
+            b',',
+            r#"{"columns":["label"],"filter":{"column":"label","comparison":"eq","value":"b"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(category_report["output_rows"], 1);
+
+        let invalid_timezone = directory.path().join("invalid-timezone.parquet");
+        assert!(TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &invalid_timezone,
+            b',',
+            r#"{"columns":["stamp"],"filter":{"column":"stamp","comparison":"eq","value":"2024-03-01T00:00:00"}}"#,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(!invalid_timezone.exists());
     }
 
     #[test]
