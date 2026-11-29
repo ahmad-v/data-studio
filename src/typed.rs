@@ -381,6 +381,9 @@ pub(crate) struct WorkspaceQuery {
     pub(crate) limit: Option<usize>,
     pub(crate) filters: Vec<WorkspaceFilter>,
     pub(crate) sort: Option<WorkspaceSort>,
+    /// Optional lexicographic sort. `sort` remains accepted for saved clients.
+    #[serde(default)]
+    pub(crate) sort_keys: Vec<WorkspaceSort>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -418,6 +421,31 @@ impl WorkspaceQuery {
                 "A table query may contain at most eight filters",
             ));
         }
+        if query.sort_keys.len() > 8 {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "A table query may contain at most eight sort keys",
+            ));
+        }
+        if query.sort.is_some() && !query.sort_keys.is_empty() {
+            return Err(Error::input(
+                "Use either the legacy sort field or sort_keys, not both",
+            ));
+        }
+        let mut sort_columns = std::collections::HashSet::new();
+        let sort_keys = query
+            .sort
+            .iter()
+            .chain(query.sort_keys.iter())
+            .collect::<Vec<_>>();
+        if sort_keys
+            .iter()
+            .any(|sort| sort.column.is_empty() || !sort_columns.insert(sort.column.as_str()))
+        {
+            return Err(Error::input(
+                "Sort columns must be named and may not be repeated",
+            ));
+        }
         if query
             .filters
             .iter()
@@ -451,6 +479,40 @@ impl WorkspaceQuery {
         }
         Ok(query)
     }
+}
+
+fn workspace_sort_plan(query: &WorkspaceQuery, columns: &[Column]) -> Result<Vec<(usize, bool)>> {
+    if query.sort.is_some() && !query.sort_keys.is_empty() {
+        return Err(Error::input(
+            "Use either the legacy sort field or sort_keys, not both",
+        ));
+    }
+    let requested = query
+        .sort
+        .iter()
+        .chain(query.sort_keys.iter())
+        .collect::<Vec<_>>();
+    if requested.len() > 8 {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "A table query may contain at most eight sort keys",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    requested
+        .into_iter()
+        .map(|sort| {
+            if !seen.insert(sort.column.as_str()) {
+                return Err(Error::input("Sort columns may not be repeated"));
+            }
+            let index = columns
+                .iter()
+                .position(|column| column.name == sort.column)
+                .ok_or_else(|| Error::input(format!("Unknown sort column: {:?}", sort.column)))?;
+            validate_datetime_ordering(&columns[index])?;
+            Ok((index, sort.descending))
+        })
+        .collect()
 }
 
 /// Bounded, declarative arithmetic expression used by typed project pipelines.
@@ -1026,41 +1088,45 @@ fn compare_workspace_scalar(
 }
 
 fn workspace_sort_compare(
-    column: &Column,
-    categories: &[String],
-    column_index: usize,
-    descending: bool,
+    columns: &[Column],
+    categories: &[Vec<String>],
+    sort_keys: &[(usize, bool)],
     left: &WorkspaceSortRecord,
     right: &WorkspaceSortRecord,
 ) -> Result<std::cmp::Ordering> {
     use std::cmp::Ordering;
-    let left_value = left
-        .values
-        .get(column_index)
-        .ok_or_else(|| Error::input("External sort row has a missing column"))?;
-    let right_value = right
-        .values
-        .get(column_index)
-        .ok_or_else(|| Error::input("External sort row has a missing column"))?;
-    let ordering = match (left_value, right_value) {
-        (Scalar::Null, Scalar::Null) => Ordering::Equal,
-        (Scalar::Null, _) => Ordering::Greater,
-        (_, Scalar::Null) => Ordering::Less,
-        _ => compare_workspace_scalar(column, categories, left_value, right_value)?,
-    };
-    let ordering = if descending
-        && !matches!(left_value, Scalar::Null)
-        && !matches!(right_value, Scalar::Null)
-    {
-        ordering.reverse()
-    } else {
-        ordering
-    };
-    Ok(if ordering == Ordering::Equal {
-        left.row_index.cmp(&right.row_index)
-    } else {
-        ordering
-    })
+    for (column_index, descending) in sort_keys {
+        let column = columns
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort column index is invalid"))?;
+        let category_values = categories
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort category schema is invalid"))?;
+        let left_value = left
+            .values
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort row has a missing column"))?;
+        let right_value = right
+            .values
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort row has a missing column"))?;
+        let mut ordering = match (left_value, right_value) {
+            (Scalar::Null, Scalar::Null) => Ordering::Equal,
+            (Scalar::Null, _) => Ordering::Greater,
+            (_, Scalar::Null) => Ordering::Less,
+            _ => compare_workspace_scalar(column, category_values, left_value, right_value)?,
+        };
+        if *descending
+            && !matches!(left_value, Scalar::Null)
+            && !matches!(right_value, Scalar::Null)
+        {
+            ordering = ordering.reverse();
+        }
+        if ordering != Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(left.row_index.cmp(&right.row_index))
 }
 
 fn workspace_sort_memory_bytes(record: &WorkspaceSortRecord) -> Result<usize> {
@@ -1376,23 +1442,22 @@ fn workspace_sort_page_row(
         .collect::<Result<Vec<_>>>()
 }
 
-struct WorkspaceSortKey<'a> {
-    column: &'a Column,
-    categories: &'a [String],
-    column_index: usize,
-    descending: bool,
-}
-
 struct WorkspaceSortPage {
     record_count: usize,
     range: std::ops::Range<usize>,
+}
+
+struct WorkspaceSortContext<'a> {
+    columns: &'a [Column],
+    categories: &'a [Vec<String>],
+    keys: &'a [(usize, bool)],
 }
 
 fn write_workspace_sort_run(
     directory: &Path,
     runs: &mut Vec<PathBuf>,
     records: &mut Vec<WorkspaceSortRecord>,
-    key: &WorkspaceSortKey<'_>,
+    context: &WorkspaceSortContext<'_>,
     spool_bytes: &mut u64,
     job: &Job,
 ) -> Result<()> {
@@ -1409,10 +1474,9 @@ fn write_workspace_sort_run(
     let mut comparison_error = None;
     records.sort_unstable_by(|left, right| {
         match workspace_sort_compare(
-            key.column,
-            key.categories,
-            key.column_index,
-            key.descending,
+            context.columns,
+            context.categories,
+            context.keys,
             left,
             right,
         ) {
@@ -1456,13 +1520,10 @@ fn merge_workspace_sort_runs(
     runs: &[PathBuf],
     columns: &[Column],
     categories: &[Vec<String>],
-    key: &WorkspaceSortKey<'_>,
+    sort_keys: &[(usize, bool)],
     page: WorkspaceSortPage,
     job: &Job,
 ) -> Result<Vec<Vec<serde_json::Value>>> {
-    let sort_categories = categories
-        .get(key.column_index)
-        .ok_or_else(|| Error::input("External sort column was lost"))?;
     let mut readers = runs
         .iter()
         .map(|path| {
@@ -1487,10 +1548,9 @@ fn merge_workspace_sort_runs(
                 None => true,
                 Some(best_index) => {
                     workspace_sort_compare(
-                        key.column,
-                        sort_categories,
-                        key.column_index,
-                        key.descending,
+                        columns,
+                        categories,
+                        sort_keys,
                         candidate,
                         current[best_index]
                             .as_ref()
@@ -6116,12 +6176,6 @@ impl TypedTable {
                 "Table source changed during typed schema inference; retry the query",
             ));
         }
-        if query.sort.is_some() && source_rows > MAX_WORKSPACE_SORT_ROWS {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "External CSV/TSV table sorting is limited to 2 million input rows",
-            ));
-        }
         let kinds = headers
             .iter()
             .zip(inference)
@@ -6157,20 +6211,14 @@ impl TypedTable {
                 Ok((index, filter.comparison, expected))
             })
             .collect::<Result<Vec<_>>>()?;
-        let sort_plan = query
-            .sort
-            .as_ref()
-            .map(|sort| {
-                let index = columns
-                    .iter()
-                    .position(|column| column.name == sort.column)
-                    .ok_or_else(|| {
-                        Error::input(format!("Unknown sort column: {:?}", sort.column))
-                    })?;
-                Ok::<(usize, bool), Error>((index, sort.descending))
-            })
-            .transpose()?;
-        let sort_workspace = if sort_plan.is_some() {
+        let sort_plan = workspace_sort_plan(&query, &columns)?;
+        if !sort_plan.is_empty() && source_rows > MAX_WORKSPACE_SORT_ROWS {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "External CSV/TSV table sorting is limited to 2 million input rows",
+            ));
+        }
+        let sort_workspace = if !sort_plan.is_empty() {
             Some(tempfile::tempdir()?)
         } else {
             None
@@ -6296,12 +6344,11 @@ impl TypedTable {
                 for (index, value) in values.iter().enumerate() {
                     missing[index] += usize::from(matches!(value, Scalar::Null));
                 }
-                if let Some((sort_column_index, descending)) = sort_plan {
-                    let sort_key = WorkspaceSortKey {
-                        column: &columns[sort_column_index],
-                        categories: &categories[sort_column_index],
-                        column_index: sort_column_index,
-                        descending,
+                if !sort_plan.is_empty() {
+                    let sort_context = WorkspaceSortContext {
+                        columns: &columns,
+                        categories: &categories,
+                        keys: &sort_plan,
                     };
                     let record = WorkspaceSortRecord {
                         row_index: u64::try_from(row_index).map_err(|_| {
@@ -6323,7 +6370,7 @@ impl TypedTable {
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
-                            &sort_key,
+                            &sort_context,
                             &mut sort_spool_bytes,
                             job,
                         )?;
@@ -6344,7 +6391,7 @@ impl TypedTable {
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
-                            &sort_key,
+                            &sort_context,
                             &mut sort_spool_bytes,
                             job,
                         )?;
@@ -6401,21 +6448,20 @@ impl TypedTable {
                 "Table source changed during typed query; retry the operation",
             ));
         }
-        if let Some((sort_column_index, descending)) = sort_plan {
-            let sort_key = WorkspaceSortKey {
-                column: &columns[sort_column_index],
-                categories: &categories[sort_column_index],
-                column_index: sort_column_index,
-                descending,
-            };
+        if !sort_plan.is_empty() {
             let temporary = sort_workspace
                 .as_ref()
                 .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?;
+            let sort_context = WorkspaceSortContext {
+                columns: &columns,
+                categories: &categories,
+                keys: &sort_plan,
+            };
             write_workspace_sort_run(
                 temporary.path(),
                 &mut sort_runs,
                 &mut sort_records,
-                &sort_key,
+                &sort_context,
                 &mut sort_spool_bytes,
                 job,
             )?;
@@ -6423,7 +6469,7 @@ impl TypedTable {
                 &sort_runs,
                 &columns,
                 &categories,
-                &sort_key,
+                &sort_plan,
                 WorkspaceSortPage {
                     record_count: matched_rows,
                     range: query.offset..page_end,
@@ -6459,8 +6505,9 @@ impl TypedTable {
             "headers": headers,
             "schema": schema,
             "dataset_filtered": !query.filters.is_empty(),
-            "dataset_sort_column": query.sort.as_ref().map_or(serde_json::Value::Null, |sort| serde_json::json!(sort.column)),
-            "dataset_sort_descending": query.sort.as_ref().is_some_and(|sort| sort.descending),
+            "dataset_sort_column": query.sort.as_ref().or_else(|| query.sort_keys.first()).map_or(serde_json::Value::Null, |sort| serde_json::json!(sort.column)),
+            "dataset_sort_descending": query.sort.as_ref().or_else(|| query.sort_keys.first()).is_some_and(|sort| sort.descending),
+            "dataset_sort_keys": query.sort.iter().chain(query.sort_keys.iter()).map(|sort| serde_json::json!({"column": sort.column, "descending": sort.descending})).collect::<Vec<_>>(),
         });
         if serde_json::to_vec(&report)
             .map_err(|error| Error::input(error.to_string()))?
@@ -8506,9 +8553,11 @@ impl TypedTable {
             job.check()?;
             self.filter_compare(&filter.column, filter.comparison, &filter.value, job)?;
         }
-        if let Some(sort) = &query.sort {
+        let sort_plan = workspace_sort_plan(&query, &self.columns)?;
+        for (index, descending) in sort_plan.into_iter().rev() {
             job.check()?;
-            self.sort_by_direction(&sort.column, sort.descending, job)?;
+            let name = self.columns[index].name.clone();
+            self.sort_by_direction(&name, descending, job)?;
         }
         let limit = query.limit.unwrap_or(MAX_WORKSPACE_PAGE_ROWS);
         let mut report = self.workspace_page_report(query.offset, limit, job)?;
@@ -8522,13 +8571,32 @@ impl TypedTable {
         );
         object.insert(
             "dataset_sort_column".into(),
-            query.sort.as_ref().map_or(serde_json::Value::Null, |sort| {
-                serde_json::json!(sort.column)
-            }),
+            query
+                .sort
+                .as_ref()
+                .or_else(|| query.sort_keys.first())
+                .map_or(serde_json::Value::Null, |sort| {
+                    serde_json::json!(sort.column)
+                }),
         );
         object.insert(
             "dataset_sort_descending".into(),
-            serde_json::json!(query.sort.as_ref().is_some_and(|sort| sort.descending)),
+            serde_json::json!(query
+                .sort
+                .as_ref()
+                .or_else(|| query.sort_keys.first())
+                .is_some_and(|sort| sort.descending)),
+        );
+        object.insert(
+            "dataset_sort_keys".into(),
+            serde_json::json!(query
+                .sort
+                .iter()
+                .chain(query.sort_keys.iter())
+                .map(|sort| {
+                    serde_json::json!({"column": sort.column, "descending": sort.descending})
+                })
+                .collect::<Vec<_>>()),
         );
         Ok(report)
     }
@@ -9893,9 +9961,9 @@ mod tests {
         let path = directory.path().join("large-stream.csv");
         let mut file = File::create(&path).unwrap();
         let payload = "x".repeat(1_024);
-        writeln!(file, "id,payload").unwrap();
+        writeln!(file, "bucket,id,payload").unwrap();
         for row in 0..20_000 {
-            writeln!(file, "{row},{payload}").unwrap();
+            writeln!(file, "{},{},{payload}", row / 100, row).unwrap();
         }
         file.flush().unwrap();
         drop(file);
@@ -9909,10 +9977,16 @@ mod tests {
                 comparison: TypedComparison::Gte,
                 value: "0".into(),
             }],
-            sort: Some(WorkspaceSort {
-                column: "id".into(),
-                descending: true,
-            }),
+            sort_keys: vec![
+                WorkspaceSort {
+                    column: "bucket".into(),
+                    descending: false,
+                },
+                WorkspaceSort {
+                    column: "id".into(),
+                    descending: true,
+                },
+            ],
             ..WorkspaceQuery::default()
         };
         let report = TypedTable::workspace_delimited_query_report(
@@ -9927,10 +10001,14 @@ mod tests {
         assert_eq!(report["total_rows"], 20_000);
         assert_eq!(report["row_offset"], 2);
         assert_eq!(report["displayed_rows"], 2);
-        assert_eq!(report["rows"][0][0], 19_997);
-        assert_eq!(report["rows"][1][0], 19_996);
+        assert_eq!(report["rows"][0][0], 0);
+        assert_eq!(report["rows"][0][1], 97);
+        assert_eq!(report["rows"][1][0], 0);
+        assert_eq!(report["rows"][1][1], 96);
+        assert_eq!(report["dataset_sort_column"], "bucket");
+        assert_eq!(report["dataset_sort_keys"].as_array().unwrap().len(), 2);
         assert_eq!(
-            report["rows"][0][1].as_str().unwrap().chars().count(),
+            report["rows"][0][2].as_str().unwrap().chars().count(),
             MAX_WORKSPACE_TEXT_CHARS + 1
         );
     }
@@ -10007,6 +10085,62 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert!(WorkspaceQuery::from_json(&too_many_filters.to_string()).is_err());
+        assert!(WorkspaceQuery::from_json(
+            r#"{"sort_keys":[{"column":"x"},{"column":"x","descending":true}]}"#
+        )
+        .is_err());
+        assert!(WorkspaceQuery::from_json(
+            r#"{"sort":{"column":"x"},"sort_keys":[{"column":"y"}]}"#
+        )
+        .is_err());
+        let too_many_sorts = serde_json::json!({
+            "sort_keys": (0..9)
+                .map(|index| serde_json::json!({"column": format!("c{index}")}))
+                .collect::<Vec<_>>()
+        });
+        assert!(WorkspaceQuery::from_json(&too_many_sorts.to_string()).is_err());
+    }
+
+    #[test]
+    fn typed_workspace_query_sorts_multiple_keys_and_keeps_nulls_last() {
+        let source = table(
+            vec!["group", "value", "id"],
+            vec![
+                vec!["b", "2", "0"],
+                vec!["a", "2", "1"],
+                vec!["a", "1", "2"],
+                vec!["a", "", "3"],
+                vec!["b", "1", "4"],
+            ],
+        );
+        let mut typed = TypedTable::infer(&source, SchemaRequest::default(), &Job::new()).unwrap();
+        let report = typed
+            .workspace_query_report(
+                WorkspaceQuery {
+                    sort_keys: vec![
+                        WorkspaceSort {
+                            column: "group".into(),
+                            descending: false,
+                        },
+                        WorkspaceSort {
+                            column: "value".into(),
+                            descending: true,
+                        },
+                    ],
+                    ..WorkspaceQuery::default()
+                },
+                &Job::new(),
+            )
+            .unwrap();
+        let ids = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[2].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2, 3, 0, 4]);
+        assert_eq!(report["dataset_sort_column"], "group");
+        assert_eq!(report["dataset_sort_keys"].as_array().unwrap().len(), 2);
     }
 
     #[test]
