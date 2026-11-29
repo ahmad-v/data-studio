@@ -1763,6 +1763,7 @@ fn parquet_scalar_at(array: &ArrayRef, row: usize) -> Result<Scalar> {
 struct StreamQueryFilter {
     column: String,
     comparison: String,
+    #[serde(default)]
     value: String,
 }
 
@@ -2648,6 +2649,12 @@ struct StreamPredicate {
 impl StreamPredicate {
     fn matches(&self, batch: &arrow_array::RecordBatch, row: usize) -> Result<bool> {
         let actual = parquet_scalar_at(batch.column(self.batch_index), row)?;
+        if self.comparison == "is_null" {
+            return Ok(matches!(&actual, Scalar::Null));
+        }
+        if self.comparison == "is_not_null" {
+            return Ok(!matches!(&actual, Scalar::Null));
+        }
         if matches!(&actual, Scalar::Null) || matches!(&self.expected, Scalar::Null) {
             return Ok(self.comparison == "eq"
                 && matches!(&actual, Scalar::Null)
@@ -2933,10 +2940,10 @@ impl TypedTable {
             };
             if !matches!(
                 filter.comparison.as_str(),
-                "eq" | "ne" | "lt" | "lte" | "gt" | "gte"
+                "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "is_null" | "is_not_null"
             ) {
                 return Err(Error::input(
-                    "Comparison must be eq, ne, lt, lte, gt or gte",
+                    "Comparison must be eq, ne, lt, lte, gt, gte, is_null or is_not_null",
                 ));
             }
             let column = Column {
@@ -2947,7 +2954,9 @@ impl TypedTable {
                 categories: Vec::new(),
                 metadata: ColumnMetadata::default(),
             };
-            let expected = if predicate_kind == ColumnType::String {
+            let expected = if matches!(filter.comparison.as_str(), "is_null" | "is_not_null") {
+                Scalar::Null
+            } else if predicate_kind == ColumnType::String {
                 Scalar::String(filter.value)
             } else if is_missing(&filter.value) {
                 Scalar::Null
@@ -9110,6 +9119,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(and_report["output_rows"], 3);
+
+        let null_output = directory.path().join("null-query.parquet");
+        let null_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &null_output,
+            b',',
+            r#"{"columns":["id"],"filter":{"column":"id","comparison":"is_null"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(null_report["output_rows"], 1);
+        let mut null_reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&null_output).unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+        let null_batch = null_reader.next().unwrap().unwrap();
+        assert_eq!(null_batch.column(0).null_count(), 1);
+
+        let non_null_output = directory.path().join("non-null-query.parquet");
+        let non_null_report = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &non_null_output,
+            b',',
+            r#"{"columns":["id"],"filter":{"column":"id","comparison":"is_not_null"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(non_null_report["output_rows"], 4);
 
         let any_output = directory.path().join("or-query.parquet");
         let any_report = TypedTable::stream_typed_query_to_output(
