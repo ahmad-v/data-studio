@@ -95,6 +95,11 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-rust-${{ hashFiles('rust-toolchain.toml') }}-debug-default-
 
+      - name: Verify package lifecycle tooling
+        run: |
+          python3 -m py_compile packaging/dmg_lifecycle.py
+          python3 -m unittest discover -s packaging -p 'test_dmg_lifecycle.py' -v
+
       - name: Verify locked manifest and dependencies
         if: steps.scope.outputs.code_changed == 'true'
         run: cargo metadata --locked --format-version 1 --no-deps >/dev/null
