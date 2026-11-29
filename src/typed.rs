@@ -7,6 +7,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use localwright_core::{read_bounded, write_new, Error, ErrorKind, Job, Result};
 use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter, ProjectionMask};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -41,6 +42,63 @@ const MAX_STREAM_TYPED_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_STREAM_STRING_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STREAM_GROUPS: usize = 100_000;
 const MAX_STREAM_GROUPED_STATE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_STREAM_GROUP_MEMORY_BYTES: usize = MAX_STREAM_GROUPED_STATE_BYTES;
+const DEFAULT_STREAM_GROUP_TEMP_BYTES: u64 = 1024 * 1024 * 1024;
+const MIN_STREAM_GROUP_MEMORY_BYTES: usize = 1024 * 1024;
+const MAX_STREAM_GROUP_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STREAM_GROUP_TEMP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const STREAM_GROUP_OUTPUT_BATCH_ROWS: usize = 8_192;
+const STREAM_AGGREGATE_STATE_VERSION: u8 = 1;
+
+// serde_json's portable JSON number range is narrower than these accumulators.
+// Serialize wide integer sums as decimal strings so spill/reload never rounds.
+mod stream_wide_integer {
+    use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
+
+    pub(crate) mod i128_value {
+        use super::*;
+        pub(crate) fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            serializer.serialize_str(&value.to_string())
+        }
+        pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            String::deserialize(deserializer)?
+                .parse()
+                .map_err(D::Error::custom)
+        }
+    }
+
+    pub(crate) mod u128_value {
+        use super::*;
+        pub(crate) fn serialize<S>(value: &u128, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            serializer.serialize_str(&value.to_string())
+        }
+        pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<u128, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            String::deserialize(deserializer)?
+                .parse()
+                .map_err(D::Error::custom)
+        }
+    }
+}
+
+fn default_stream_group_memory_bytes() -> usize {
+    DEFAULT_STREAM_GROUP_MEMORY_BYTES
+}
+
+fn default_stream_group_temp_bytes() -> u64 {
+    DEFAULT_STREAM_GROUP_TEMP_BYTES
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -323,6 +381,9 @@ pub(crate) struct WorkspaceQuery {
     pub(crate) limit: Option<usize>,
     pub(crate) filters: Vec<WorkspaceFilter>,
     pub(crate) sort: Option<WorkspaceSort>,
+    /// Optional lexicographic sort. `sort` remains accepted for saved clients.
+    #[serde(default)]
+    pub(crate) sort_keys: Vec<WorkspaceSort>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +421,31 @@ impl WorkspaceQuery {
                 "A table query may contain at most eight filters",
             ));
         }
+        if query.sort_keys.len() > 8 {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "A table query may contain at most eight sort keys",
+            ));
+        }
+        if query.sort.is_some() && !query.sort_keys.is_empty() {
+            return Err(Error::input(
+                "Use either the legacy sort field or sort_keys, not both",
+            ));
+        }
+        let mut sort_columns = std::collections::HashSet::new();
+        let sort_keys = query
+            .sort
+            .iter()
+            .chain(query.sort_keys.iter())
+            .collect::<Vec<_>>();
+        if sort_keys
+            .iter()
+            .any(|sort| sort.column.is_empty() || !sort_columns.insert(sort.column.as_str()))
+        {
+            return Err(Error::input(
+                "Sort columns must be named and may not be repeated",
+            ));
+        }
         if query
             .filters
             .iter()
@@ -393,6 +479,40 @@ impl WorkspaceQuery {
         }
         Ok(query)
     }
+}
+
+fn workspace_sort_plan(query: &WorkspaceQuery, columns: &[Column]) -> Result<Vec<(usize, bool)>> {
+    if query.sort.is_some() && !query.sort_keys.is_empty() {
+        return Err(Error::input(
+            "Use either the legacy sort field or sort_keys, not both",
+        ));
+    }
+    let requested = query
+        .sort
+        .iter()
+        .chain(query.sort_keys.iter())
+        .collect::<Vec<_>>();
+    if requested.len() > 8 {
+        return Err(Error::new(
+            ErrorKind::Limit,
+            "A table query may contain at most eight sort keys",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    requested
+        .into_iter()
+        .map(|sort| {
+            if !seen.insert(sort.column.as_str()) {
+                return Err(Error::input("Sort columns may not be repeated"));
+            }
+            let index = columns
+                .iter()
+                .position(|column| column.name == sort.column)
+                .ok_or_else(|| Error::input(format!("Unknown sort column: {:?}", sort.column)))?;
+            validate_datetime_ordering(&columns[index])?;
+            Ok((index, sort.descending))
+        })
+        .collect()
 }
 
 /// Bounded, declarative arithmetic expression used by typed project pipelines.
@@ -534,7 +654,7 @@ pub(crate) struct BooleanColumnRequest {
     pub(crate) unit: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Scalar {
     Null,
     Boolean(bool),
@@ -548,20 +668,20 @@ enum Scalar {
     String(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Date {
     year: i32,
     month: u8,
     day: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Time {
     seconds: u32,
     nanoseconds: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct DateTime {
     date: Date,
     time: Time,
@@ -968,41 +1088,45 @@ fn compare_workspace_scalar(
 }
 
 fn workspace_sort_compare(
-    column: &Column,
-    categories: &[String],
-    column_index: usize,
-    descending: bool,
+    columns: &[Column],
+    categories: &[Vec<String>],
+    sort_keys: &[(usize, bool)],
     left: &WorkspaceSortRecord,
     right: &WorkspaceSortRecord,
 ) -> Result<std::cmp::Ordering> {
     use std::cmp::Ordering;
-    let left_value = left
-        .values
-        .get(column_index)
-        .ok_or_else(|| Error::input("External sort row has a missing column"))?;
-    let right_value = right
-        .values
-        .get(column_index)
-        .ok_or_else(|| Error::input("External sort row has a missing column"))?;
-    let ordering = match (left_value, right_value) {
-        (Scalar::Null, Scalar::Null) => Ordering::Equal,
-        (Scalar::Null, _) => Ordering::Greater,
-        (_, Scalar::Null) => Ordering::Less,
-        _ => compare_workspace_scalar(column, categories, left_value, right_value)?,
-    };
-    let ordering = if descending
-        && !matches!(left_value, Scalar::Null)
-        && !matches!(right_value, Scalar::Null)
-    {
-        ordering.reverse()
-    } else {
-        ordering
-    };
-    Ok(if ordering == Ordering::Equal {
-        left.row_index.cmp(&right.row_index)
-    } else {
-        ordering
-    })
+    for (column_index, descending) in sort_keys {
+        let column = columns
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort column index is invalid"))?;
+        let category_values = categories
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort category schema is invalid"))?;
+        let left_value = left
+            .values
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort row has a missing column"))?;
+        let right_value = right
+            .values
+            .get(*column_index)
+            .ok_or_else(|| Error::input("External sort row has a missing column"))?;
+        let mut ordering = match (left_value, right_value) {
+            (Scalar::Null, Scalar::Null) => Ordering::Equal,
+            (Scalar::Null, _) => Ordering::Greater,
+            (_, Scalar::Null) => Ordering::Less,
+            _ => compare_workspace_scalar(column, category_values, left_value, right_value)?,
+        };
+        if *descending
+            && !matches!(left_value, Scalar::Null)
+            && !matches!(right_value, Scalar::Null)
+        {
+            ordering = ordering.reverse();
+        }
+        if ordering != Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(left.row_index.cmp(&right.row_index))
 }
 
 fn workspace_sort_memory_bytes(record: &WorkspaceSortRecord) -> Result<usize> {
@@ -1318,23 +1442,22 @@ fn workspace_sort_page_row(
         .collect::<Result<Vec<_>>>()
 }
 
-struct WorkspaceSortKey<'a> {
-    column: &'a Column,
-    categories: &'a [String],
-    column_index: usize,
-    descending: bool,
-}
-
 struct WorkspaceSortPage {
     record_count: usize,
     range: std::ops::Range<usize>,
+}
+
+struct WorkspaceSortContext<'a> {
+    columns: &'a [Column],
+    categories: &'a [Vec<String>],
+    keys: &'a [(usize, bool)],
 }
 
 fn write_workspace_sort_run(
     directory: &Path,
     runs: &mut Vec<PathBuf>,
     records: &mut Vec<WorkspaceSortRecord>,
-    key: &WorkspaceSortKey<'_>,
+    context: &WorkspaceSortContext<'_>,
     spool_bytes: &mut u64,
     job: &Job,
 ) -> Result<()> {
@@ -1351,10 +1474,9 @@ fn write_workspace_sort_run(
     let mut comparison_error = None;
     records.sort_unstable_by(|left, right| {
         match workspace_sort_compare(
-            key.column,
-            key.categories,
-            key.column_index,
-            key.descending,
+            context.columns,
+            context.categories,
+            context.keys,
             left,
             right,
         ) {
@@ -1398,13 +1520,10 @@ fn merge_workspace_sort_runs(
     runs: &[PathBuf],
     columns: &[Column],
     categories: &[Vec<String>],
-    key: &WorkspaceSortKey<'_>,
+    sort_keys: &[(usize, bool)],
     page: WorkspaceSortPage,
     job: &Job,
 ) -> Result<Vec<Vec<serde_json::Value>>> {
-    let sort_categories = categories
-        .get(key.column_index)
-        .ok_or_else(|| Error::input("External sort column was lost"))?;
     let mut readers = runs
         .iter()
         .map(|path| {
@@ -1429,10 +1548,9 @@ fn merge_workspace_sort_runs(
                 None => true,
                 Some(best_index) => {
                     workspace_sort_compare(
-                        key.column,
-                        sort_categories,
-                        key.column_index,
-                        key.descending,
+                        columns,
+                        categories,
+                        sort_keys,
                         candidate,
                         current[best_index]
                             .as_ref()
@@ -2321,6 +2439,10 @@ struct StreamTypedQueryRequest {
     aggregations: Vec<StreamAggregation>,
     #[serde(default)]
     schema: Option<serde_json::Value>,
+    #[serde(default = "default_stream_group_memory_bytes")]
+    memory_budget_bytes: usize,
+    #[serde(default = "default_stream_group_temp_bytes")]
+    temporary_storage_budget_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2349,15 +2471,284 @@ struct StreamAggregatePlan {
     function: StreamAggregateFunction,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StreamAggregateState {
+    version: u8,
     keys: Vec<Scalar>,
     accumulators: Vec<StreamAggregateAccumulator>,
 }
 
+impl StreamAggregateState {
+    fn merge(&mut self, other: Self) -> Result<()> {
+        if self.version != STREAM_AGGREGATE_STATE_VERSION
+            || other.version != STREAM_AGGREGATE_STATE_VERSION
+            || self.keys.len() != other.keys.len()
+            || !self
+                .keys
+                .iter()
+                .zip(&other.keys)
+                .all(|(left, right)| group_scalars_equal(left, right))
+            || self.accumulators.len() != other.accumulators.len()
+        {
+            return Err(Error::input("Spilled grouped state does not match its key"));
+        }
+        for (left, right) in self.accumulators.iter_mut().zip(other.accumulators) {
+            left.merge(right)?;
+        }
+        Ok(())
+    }
+}
+
+fn group_scalars_equal(left: &Scalar, right: &Scalar) -> bool {
+    match (left, right) {
+        (Scalar::DateTime(left), Scalar::DateTime(right)) => {
+            let instant = |value: &DateTime| {
+                i128::from(value.date.days_since_epoch()) * 86_400 + i128::from(value.time.seconds)
+                    - i128::from(value.offset_minutes.unwrap_or(0)) * 60
+            };
+            instant(left) == instant(right) && left.time.nanoseconds == right.time.nanoseconds
+        }
+        (Scalar::Float64(left), Scalar::Float64(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Temporary SQLite-backed run store for partial typed aggregate states.
+/// Each flush writes one bounded in-memory run; finalization reads sorted runs
+/// by group key and merges states incrementally. SQLite's page cap bounds the
+/// private spool, and TempDir removes database/journal files on every exit path.
+struct DiskAggregateSpill {
+    database: Connection,
+    // Fields drop in declaration order: close SQLite before removing the
+    // private directory, which is required on Windows.
+    _directory: tempfile::TempDir,
+    next_run: i64,
+    bytes_written: u64,
+    storage_limit: u64,
+    runs: u64,
+    state_rows: u64,
+}
+
+fn aggregate_spill_sql_error(context: &str, error: rusqlite::Error) -> Error {
+    if matches!(
+        &error,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::DiskFull
+    ) {
+        Error::new(
+            ErrorKind::Limit,
+            "Disk-backed aggregation exhausted its temporary-storage budget",
+        )
+    } else {
+        Error::input(format!("{context}: {error}"))
+    }
+}
+
+impl DiskAggregateSpill {
+    fn new(storage_limit: u64) -> Result<Self> {
+        let directory = tempfile::tempdir().map_err(|error| {
+            Error::input(format!(
+                "Could not create private aggregation workspace: {error}"
+            ))
+        })?;
+        let database =
+            Connection::open(directory.path().join("aggregate-runs.sqlite")).map_err(|error| {
+                Error::input(format!("Could not create aggregation spool: {error}"))
+            })?;
+        database
+            .pragma_update(None, "page_size", 4096_i64)
+            .map_err(|error| {
+                Error::input(format!("Could not configure aggregation spool: {error}"))
+            })?;
+        database
+            .pragma_update(None, "cache_size", -8192_i64)
+            .map_err(|error| Error::input(format!("Could not bound aggregation cache: {error}")))?;
+        database
+            .pragma_update(None, "temp_store", "FILE")
+            .map_err(|error| {
+                Error::input(format!("Could not configure aggregation spool: {error}"))
+            })?;
+        database
+            .pragma_update(None, "mmap_size", 0_i64)
+            .map_err(|error| {
+                Error::input(format!("Could not bound aggregation mapping: {error}"))
+            })?;
+        database
+            .pragma_update(None, "journal_mode", "OFF")
+            .map_err(|error| {
+                Error::input(format!(
+                    "Could not configure private aggregation journal: {error}"
+                ))
+            })?;
+        let page_limit = i64::try_from((storage_limit / 4096).max(1)).map_err(|_| {
+            Error::new(
+                ErrorKind::Limit,
+                "Temporary aggregation budget is too large",
+            )
+        })?;
+        database
+            .query_row(
+                &format!("PRAGMA max_page_count = {page_limit}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| {
+                Error::input(format!(
+                    "Could not enforce aggregation storage budget: {error}"
+                ))
+            })?;
+        database
+            .execute_batch(
+                "CREATE TABLE partial_states(\
+                    group_key TEXT NOT NULL,\
+                    run_id INTEGER NOT NULL,\
+                    state_json TEXT NOT NULL,\
+                    PRIMARY KEY(group_key, run_id)\
+                ) WITHOUT ROWID;",
+            )
+            .map_err(|error| {
+                Error::input(format!("Could not initialize aggregation spool: {error}"))
+            })?;
+        Ok(Self {
+            _directory: directory,
+            database,
+            next_run: 0,
+            bytes_written: 0,
+            storage_limit,
+            runs: 0,
+            state_rows: 0,
+        })
+    }
+
+    fn flush(&mut self, groups: HashMap<String, StreamAggregateState>, job: &Job) -> Result<()> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let run_id = self.next_run;
+        let rows_in_run = groups.len() as u64;
+        self.next_run = self.next_run.checked_add(1).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                "Aggregation spill run count exceeded its limit",
+            )
+        })?;
+        let transaction = self.database.transaction().map_err(|error| {
+            aggregate_spill_sql_error("Could not start aggregation spool run", error)
+        })?;
+        {
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO partial_states(group_key, run_id, state_json) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|error| {
+                    aggregate_spill_sql_error("Could not prepare aggregation spool", error)
+                })?;
+            for (index, (key, state)) in groups.into_iter().enumerate() {
+                if index.is_multiple_of(1_024) {
+                    job.check()?;
+                }
+                let encoded = serde_json::to_string(&state).map_err(|error| {
+                    Error::input(format!("Could not encode typed aggregate state: {error}"))
+                })?;
+                let row_bytes =
+                    u64::try_from(key.len().saturating_add(encoded.len())).unwrap_or(u64::MAX);
+                self.bytes_written =
+                    self.bytes_written.checked_add(row_bytes).ok_or_else(|| {
+                        Error::new(ErrorKind::Limit, "Temporary aggregation budget exceeded")
+                    })?;
+                if self.bytes_written > self.storage_limit {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        "Disk-backed aggregation exceeded its temporary-storage budget",
+                    ));
+                }
+                insert
+                    .execute(params![key, run_id, encoded])
+                    .map_err(|error| {
+                        aggregate_spill_sql_error("Could not write aggregation spool", error)
+                    })?;
+            }
+        }
+        transaction.commit().map_err(|error| {
+            aggregate_spill_sql_error("Could not commit aggregation spill run", error)
+        })?;
+        self.runs = self.runs.saturating_add(1);
+        self.state_rows = self.state_rows.saturating_add(rows_in_run);
+        Ok(())
+    }
+
+    fn for_each_merged_group(
+        &self,
+        job: &Job,
+        input_rows: u64,
+        mut emit: impl FnMut(String, StreamAggregateState) -> Result<()>,
+    ) -> Result<()> {
+        let mut statement = self
+            .database
+            .prepare("SELECT group_key, state_json FROM partial_states ORDER BY group_key, run_id")
+            .map_err(|error| Error::input(format!("Could not read aggregation runs: {error}")))?;
+        let mut rows = statement
+            .query([])
+            .map_err(|error| Error::input(format!("Could not read aggregation runs: {error}")))?;
+        let mut pending: Option<(String, StreamAggregateState)> = None;
+        let mut read = 0_u64;
+        let total = input_rows.saturating_add(self.state_rows);
+        job.progress(input_rows, total);
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| Error::input(format!("Could not read aggregation run: {error}")))?
+        {
+            if read.is_multiple_of(1_024) {
+                job.check()?;
+            }
+            read = read.saturating_add(1);
+            if read.is_multiple_of(1_024) {
+                job.progress(input_rows.saturating_add(read), total);
+            }
+            let key = row.get::<_, String>(0).map_err(|error| {
+                Error::input(format!("Malformed aggregation spool key: {error}"))
+            })?;
+            let encoded = row
+                .get::<_, String>(1)
+                .map_err(|error| Error::input(format!("Malformed aggregation state: {error}")))?;
+            let state: StreamAggregateState = serde_json::from_str(&encoded).map_err(|error| {
+                Error::input(format!("Malformed typed aggregation spill state: {error}"))
+            })?;
+            if state.version != STREAM_AGGREGATE_STATE_VERSION {
+                return Err(Error::input(
+                    "Unsupported typed aggregation spill-state version",
+                ));
+            }
+            match pending.as_mut() {
+                Some((pending_key, pending_state)) if pending_key == &key => {
+                    pending_state.merge(state)?;
+                }
+                Some(_) => {
+                    let (old_key, old_state) = pending.take().expect("pending state exists");
+                    emit(old_key, old_state)?;
+                    pending = Some((key, state));
+                }
+                None => pending = Some((key, state)),
+            }
+        }
+        if let Some((key, state)) = pending {
+            job.check()?;
+            emit(key, state)?;
+        }
+        job.progress(total, total);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum StreamAggregateAccumulator {
     Count(u64),
     Sum {
-        value: Option<Scalar>,
+        kind: Option<StreamSumKind>,
+        #[serde(with = "stream_wide_integer::i128_value")]
+        signed_sum: i128,
+        #[serde(with = "stream_wide_integer::u128_value")]
+        unsigned_sum: u128,
         sum: f64,
         compensation: f64,
         count: u64,
@@ -2378,12 +2769,35 @@ enum StreamAggregateAccumulator {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+enum StreamSumKind {
+    Int64,
+    UInt64,
+    Float64,
+}
+
+fn add_compensated(sum: &mut f64, compensation: &mut f64, value: f64) -> Result<()> {
+    let next = *sum + value;
+    if sum.abs() >= value.abs() {
+        *compensation += (*sum - next) + value;
+    } else {
+        *compensation += (value - next) + *sum;
+    }
+    *sum = next;
+    if !sum.is_finite() || !compensation.is_finite() {
+        return Err(Error::input("Grouped sum produced a non-finite result"));
+    }
+    Ok(())
+}
+
 impl StreamAggregateAccumulator {
     fn new(function: StreamAggregateFunction) -> Self {
         match function {
             StreamAggregateFunction::Count => Self::Count(0),
             StreamAggregateFunction::Sum => Self::Sum {
-                value: None,
+                kind: None,
+                signed_sum: 0,
+                unsigned_sum: 0,
                 sum: 0.0,
                 compensation: 0.0,
                 count: 0,
@@ -2427,7 +2841,9 @@ impl StreamAggregateAccumulator {
             return Ok(());
         }
         if let Self::Sum {
-            value,
+            kind,
+            signed_sum,
+            unsigned_sum,
             sum,
             compensation,
             count,
@@ -2436,50 +2852,43 @@ impl StreamAggregateAccumulator {
             if matches!(&scalar, Scalar::Null) {
                 return Ok(());
             }
-            match scalar {
-                Scalar::Int64(incoming) => match value {
-                    None => *value = Some(Scalar::Int64(incoming)),
-                    Some(Scalar::Int64(total)) => {
-                        *total = total.checked_add(incoming).ok_or_else(|| {
-                            Error::new(ErrorKind::Limit, "Grouped Int64 sum overflowed")
-                        })?;
-                    }
-                    _ => return Err(Error::input("Grouped sum input type changed while reading")),
-                },
-                Scalar::UInt64(incoming) => match value {
-                    None => *value = Some(Scalar::UInt64(incoming)),
-                    Some(Scalar::UInt64(total)) => {
-                        *total = total.checked_add(incoming).ok_or_else(|| {
-                            Error::new(ErrorKind::Limit, "Grouped UInt64 sum overflowed")
-                        })?;
-                    }
-                    _ => return Err(Error::input("Grouped sum input type changed while reading")),
-                },
-                Scalar::Float64(incoming) if incoming.is_finite() => {
-                    if value.is_none() {
-                        *value = Some(Scalar::Float64(0.0));
-                    } else if !matches!(value, Some(Scalar::Float64(_))) {
-                        return Err(Error::input("Grouped sum input type changed while reading"));
-                    }
-                    let next = *sum + incoming;
-                    if sum.abs() >= incoming.abs() {
-                        *compensation += (*sum - next) + incoming;
-                    } else {
-                        *compensation += (incoming - next) + *sum;
-                    }
-                    *sum = next;
-                }
+            let incoming_kind = match &scalar {
+                Scalar::Int64(_) => StreamSumKind::Int64,
+                Scalar::UInt64(_) => StreamSumKind::UInt64,
+                Scalar::Float64(value) if value.is_finite() => StreamSumKind::Float64,
                 Scalar::Float64(_) => {
                     return Err(Error::input("Non-finite aggregate input is rejected"));
                 }
                 _ => return Err(Error::input("Grouped sum requires a numeric input column")),
+            };
+            if kind.is_some_and(|existing| existing != incoming_kind) {
+                return Err(Error::input("Grouped sum input type changed while reading"));
+            }
+            *kind = Some(incoming_kind);
+            match scalar {
+                Scalar::Int64(value) => {
+                    *signed_sum = signed_sum.checked_add(i128::from(value)).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Limit,
+                            "Grouped wide Int64 accumulator overflowed",
+                        )
+                    })?;
+                }
+                Scalar::UInt64(value) => {
+                    *unsigned_sum =
+                        unsigned_sum.checked_add(u128::from(value)).ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "Grouped wide UInt64 accumulator overflowed",
+                            )
+                        })?;
+                }
+                Scalar::Float64(value) => add_compensated(sum, compensation, value)?,
+                _ => unreachable!("numeric input kind validated"),
             }
             *count = count.checked_add(1).ok_or_else(|| {
                 Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
             })?;
-            if !sum.is_finite() || !compensation.is_finite() {
-                return Err(Error::input("Grouped sum produced a non-finite result"));
-            }
             return Ok(());
         }
         if let Self::Extremum { value, minimum } = self {
@@ -2569,13 +2978,168 @@ impl StreamAggregateAccumulator {
         Ok(())
     }
 
+    fn merge(&mut self, other: Self) -> Result<()> {
+        match (self, other) {
+            (Self::Count(left), Self::Count(right)) => {
+                *left = left
+                    .checked_add(right)
+                    .ok_or_else(|| Error::new(ErrorKind::Limit, "Grouped count exceeds UInt64"))?;
+            }
+            (
+                Self::Sum {
+                    kind: left_kind,
+                    signed_sum: left_signed,
+                    unsigned_sum: left_unsigned,
+                    sum: left_sum,
+                    compensation: left_compensation,
+                    count: left_count,
+                },
+                Self::Sum {
+                    kind: right_kind,
+                    signed_sum: right_signed,
+                    unsigned_sum: right_unsigned,
+                    sum: right_sum,
+                    compensation: right_compensation,
+                    count: right_count,
+                },
+            ) => {
+                match (*left_kind, right_kind) {
+                    (None, Some(kind)) => *left_kind = Some(kind),
+                    (Some(left), Some(right)) if left == right => {}
+                    (None, None) | (Some(_), None) => {}
+                    _ => return Err(Error::input("Grouped sum input type changed while merging")),
+                }
+                match *left_kind {
+                    Some(StreamSumKind::Int64) => {
+                        *left_signed = left_signed.checked_add(right_signed).ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Limit,
+                                "Grouped wide Int64 accumulator overflowed",
+                            )
+                        })?;
+                    }
+                    Some(StreamSumKind::UInt64) => {
+                        *left_unsigned =
+                            left_unsigned.checked_add(right_unsigned).ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::Limit,
+                                    "Grouped wide UInt64 accumulator overflowed",
+                                )
+                            })?;
+                    }
+                    Some(StreamSumKind::Float64) => {
+                        add_compensated(left_sum, left_compensation, right_sum)?;
+                        add_compensated(left_sum, left_compensation, right_compensation)?;
+                    }
+                    None => {}
+                }
+                *left_count = left_count.checked_add(right_count).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+                })?;
+            }
+            (
+                Self::Mean {
+                    mean: left_mean,
+                    count: left_count,
+                },
+                Self::Mean {
+                    mean: right_mean,
+                    count: right_count,
+                },
+            ) => {
+                let total = left_count.checked_add(right_count).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+                })?;
+                if *left_count == 0 {
+                    *left_mean = right_mean;
+                } else if right_count > 0 {
+                    *left_mean += (right_mean - *left_mean) * (right_count as f64 / total as f64);
+                }
+                *left_count = total;
+                if !left_mean.is_finite() {
+                    return Err(Error::input("Merged grouped mean is non-finite"));
+                }
+            }
+            (
+                Self::Variance {
+                    mean: left_mean,
+                    m2: left_m2,
+                    count: left_count,
+                    standard_deviation: left_sd,
+                },
+                Self::Variance {
+                    mean: right_mean,
+                    m2: right_m2,
+                    count: right_count,
+                    standard_deviation: right_sd,
+                },
+            ) => {
+                if *left_sd != right_sd {
+                    return Err(Error::input("Grouped variance state changed while merging"));
+                }
+                let total = left_count.checked_add(right_count).ok_or_else(|| {
+                    Error::new(ErrorKind::Limit, "Grouped aggregate count exceeds UInt64")
+                })?;
+                if *left_count == 0 {
+                    *left_mean = right_mean;
+                    *left_m2 = right_m2;
+                } else if right_count > 0 {
+                    let delta = right_mean - *left_mean;
+                    let cross_weight = *left_count as f64 * right_count as f64 / total as f64;
+                    *left_m2 += right_m2 + delta * delta * cross_weight;
+                    *left_mean += delta * (right_count as f64 / total as f64);
+                }
+                *left_count = total;
+                if !left_mean.is_finite() || !left_m2.is_finite() {
+                    return Err(Error::input("Merged grouped variance is non-finite"));
+                }
+            }
+            (
+                Self::Extremum {
+                    value: left_value,
+                    minimum: left_minimum,
+                },
+                Self::Extremum {
+                    value: right_value,
+                    minimum: right_minimum,
+                },
+            ) => {
+                if left_minimum != &right_minimum {
+                    return Err(Error::input("Grouped extremum state changed while merging"));
+                }
+                if let Some(right_value) = right_value {
+                    let replace = match left_value.as_ref() {
+                        None => true,
+                        Some(left_value) => {
+                            let order = compare_stream_extrema_scalars(&right_value, left_value)?;
+                            if *left_minimum {
+                                order.is_lt()
+                            } else {
+                                order.is_gt()
+                            }
+                        }
+                    };
+                    if replace {
+                        *left_value = Some(right_value);
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::input(
+                    "Grouped accumulator type changed while merging",
+                ))
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&self) -> Result<Scalar> {
         match self {
             Self::Count(count) => Ok(Scalar::Int64(i64::try_from(*count).map_err(|_| {
                 Error::new(ErrorKind::Limit, "Grouped count exceeds Int64 output range")
             })?)),
             Self::Sum {
-                value: Some(Scalar::Float64(_)),
+                kind: Some(StreamSumKind::Float64),
                 sum,
                 compensation,
                 count,
@@ -2589,15 +3153,21 @@ impl StreamAggregateAccumulator {
                 }
             }
             Self::Sum {
-                value: Some(Scalar::Int64(value)),
+                kind: Some(StreamSumKind::Int64),
+                signed_sum,
                 count,
                 ..
-            } if *count > 0 => Ok(Scalar::Int64(*value)),
+            } if *count > 0 => Ok(Scalar::Int64(i64::try_from(*signed_sum).map_err(|_| {
+                Error::new(ErrorKind::Limit, "Final grouped Int64 sum is out of range")
+            })?)),
             Self::Sum {
-                value: Some(Scalar::UInt64(value)),
+                kind: Some(StreamSumKind::UInt64),
+                unsigned_sum,
                 count,
                 ..
-            } if *count > 0 => Ok(Scalar::UInt64(*value)),
+            } if *count > 0 => Ok(Scalar::UInt64(u64::try_from(*unsigned_sum).map_err(
+                |_| Error::new(ErrorKind::Limit, "Final grouped UInt64 sum is out of range"),
+            )?)),
             Self::Mean { mean, count } if *count > 0 => Ok(Scalar::Float64(*mean)),
             Self::Variance {
                 m2,
@@ -2666,8 +3236,26 @@ fn stream_group_key(values: &[Scalar]) -> Result<String> {
             Scalar::Int64(value) => key.push_str(&format!("i{value};")),
             Scalar::UInt64(value) => key.push_str(&format!("u{value};")),
             Scalar::Float64(value) => {
+                if !value.is_finite() {
+                    return Err(Error::input(
+                        "Non-finite floating-point group keys are rejected",
+                    ));
+                }
                 let bits = if *value == 0.0 { 0 } else { value.to_bits() };
                 key.push_str(&format!("f{bits:016x};"));
+            }
+            Scalar::Date(value) => key.push_str(&format!("d{};", value.days_since_epoch())),
+            Scalar::Time(value) => {
+                key.push_str(&format!("t{}:{};", value.seconds, value.nanoseconds))
+            }
+            Scalar::DateTime(value) => {
+                let offset_seconds = i128::from(value.offset_minutes.unwrap_or(0)) * 60;
+                let epoch_seconds = i128::from(value.date.days_since_epoch()) * 86_400
+                    + i128::from(value.time.seconds)
+                    - offset_seconds;
+                let epoch_nanos =
+                    epoch_seconds * 1_000_000_000 + i128::from(value.time.nanoseconds);
+                key.push_str(&format!("z{epoch_nanos};"));
             }
             Scalar::String(value) => key.push_str(&format!("s{}:{value};", value.len())),
             _ => return Err(Error::input("Unsupported typed grouped key")),
@@ -3293,6 +3881,20 @@ impl TypedTable {
             ));
         }
         let request: StreamTypedQueryRequest = serde_json::from_str(parameter)?;
+        if !(MIN_STREAM_GROUP_MEMORY_BYTES..=MAX_STREAM_GROUP_MEMORY_BYTES)
+            .contains(&request.memory_budget_bytes)
+        {
+            return Err(Error::input(format!(
+                "Grouped aggregation memory budget must be between {MIN_STREAM_GROUP_MEMORY_BYTES} and {MAX_STREAM_GROUP_MEMORY_BYTES} bytes"
+            )));
+        }
+        if request.temporary_storage_budget_bytes < 8 * 1024
+            || request.temporary_storage_budget_bytes > MAX_STREAM_GROUP_TEMP_BYTES
+        {
+            return Err(Error::input(format!(
+                "Grouped aggregation temporary storage budget must be between 8192 and {MAX_STREAM_GROUP_TEMP_BYTES} bytes"
+            )));
+        }
         if request.schema.is_some() {
             return Err(Error::input(
                 "Schema overrides apply to CSV/TSV sources only",
@@ -3835,6 +4437,7 @@ impl TypedTable {
         let mut output_bytes = 0u64;
         let mut grouped_state = HashMap::<String, StreamAggregateState>::new();
         let mut grouped_state_bytes = 0usize;
+        let mut spill_store: Option<DiskAggregateSpill> = None;
         let output_kind = output
             .extension()
             .and_then(|extension| extension.to_str())
@@ -3880,6 +4483,7 @@ impl TypedTable {
                 grouped_state.insert(
                     String::new(),
                     StreamAggregateState {
+                        version: STREAM_AGGREGATE_STATE_VERSION,
                         keys: Vec::new(),
                         accumulators: aggregate_plans
                             .iter()
@@ -3973,10 +4577,7 @@ impl TypedTable {
                             .map(|index| parquet_scalar_at(filtered.column(*index), row))
                             .collect::<Result<Vec<_>>>()?;
                         let key = stream_group_key(&keys)?;
-                        let current_group_count = grouped_state.len();
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            grouped_state.entry(key.clone())
-                        {
+                        if !grouped_state.contains_key(&key) {
                             // Account for the encoded HashMap key, retained typed key
                             // scalars, transient grouped output arrays, map overhead,
                             // and accumulator storage. This intentionally overcharges
@@ -3986,23 +4587,40 @@ impl TypedTable {
                                 .saturating_mul(4)
                                 .saturating_add(256)
                                 .saturating_add(aggregate_plans.len().saturating_mul(64));
-                            if current_group_count >= MAX_STREAM_GROUPS
-                                || grouped_state_bytes.saturating_add(estimated)
-                                    > MAX_STREAM_GROUPED_STATE_BYTES
-                            {
+                            if estimated > request.memory_budget_bytes {
                                 return Err(Error::new(
                                     ErrorKind::Limit,
-                                    "Grouped aggregation exceeded its 100,000 group / 64 MiB state budget",
+                                    "One grouped key and its aggregate state exceed the configured memory budget",
                                 ));
                             }
+                            if grouped_state.len() >= MAX_STREAM_GROUPS
+                                || grouped_state_bytes.saturating_add(estimated)
+                                    > request.memory_budget_bytes
+                            {
+                                if spill_store.is_none() {
+                                    spill_store = Some(DiskAggregateSpill::new(
+                                        request.temporary_storage_budget_bytes,
+                                    )?);
+                                }
+                                let pending_groups = std::mem::take(&mut grouped_state);
+                                spill_store
+                                    .as_mut()
+                                    .expect("spill store created")
+                                    .flush(pending_groups, job)?;
+                                grouped_state_bytes = 0;
+                            }
                             grouped_state_bytes = grouped_state_bytes.saturating_add(estimated);
-                            entry.insert(StreamAggregateState {
-                                keys,
-                                accumulators: aggregate_plans
-                                    .iter()
-                                    .map(|plan| StreamAggregateAccumulator::new(plan.function))
-                                    .collect(),
-                            });
+                            grouped_state.insert(
+                                key.clone(),
+                                StreamAggregateState {
+                                    version: STREAM_AGGREGATE_STATE_VERSION,
+                                    keys,
+                                    accumulators: aggregate_plans
+                                        .iter()
+                                        .map(|plan| StreamAggregateAccumulator::new(plan.function))
+                                        .collect(),
+                                },
+                            );
                         }
                         let state = grouped_state
                             .get_mut(&key)
@@ -4013,6 +4631,11 @@ impl TypedTable {
                                 row,
                             )?)?;
                         }
+                    }
+                    if let Some(spill) = spill_store.as_mut() {
+                        let pending_groups = std::mem::take(&mut grouped_state);
+                        spill.flush(pending_groups, job)?;
+                        grouped_state_bytes = 0;
                     }
                     job.progress(input_rows, expected_rows);
                     continue;
@@ -4084,36 +4707,75 @@ impl TypedTable {
             }
             job.check()?;
             if grouped {
-                let mut groups = grouped_state.drain().collect::<Vec<_>>();
-                groups.sort_by(|left, right| left.0.cmp(&right.0));
-                output_rows = groups.len() as u64;
                 let mut column_values = (0..output_schema.fields().len())
-                    .map(|_| Vec::with_capacity(groups.len()))
+                    .map(|_| Vec::with_capacity(STREAM_GROUP_OUTPUT_BATCH_ROWS))
                     .collect::<Vec<_>>();
-                for (group_index, (_, state)) in groups.drain(..).enumerate() {
-                    if group_index % 1_024 == 0 {
-                        job.check()?;
-                    }
-                    for (index, value) in state.keys.into_iter().enumerate() {
-                        column_values[index].push(value);
-                    }
-                    for (index, accumulator) in state.accumulators.iter().enumerate() {
-                        column_values[group_source_indices.len() + index]
-                            .push(accumulator.finish()?);
+                let mut batch_rows = 0usize;
+                let mut groups_emitted = 0u64;
+                {
+                    let mut emit_state = |state: StreamAggregateState| -> Result<()> {
+                        for (index, value) in state.keys.into_iter().enumerate() {
+                            column_values[index].push(value);
+                        }
+                        for (index, accumulator) in state.accumulators.iter().enumerate() {
+                            column_values[group_source_indices.len() + index]
+                                .push(accumulator.finish()?);
+                        }
+                        batch_rows += 1;
+                        groups_emitted = groups_emitted.saturating_add(1);
+                        if batch_rows == STREAM_GROUP_OUTPUT_BATCH_ROWS {
+                            let arrays = std::mem::take(&mut column_values)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, values)| {
+                                    stream_scalar_array(
+                                        values,
+                                        output_schema.field(index).data_type(),
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            let batch =
+                                arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+                                    .map_err(|error| Error::input(error.to_string()))?;
+                            job.check()?;
+                            writer.write_batch(&batch)?;
+                            column_values = (0..output_schema.fields().len())
+                                .map(|_| Vec::with_capacity(STREAM_GROUP_OUTPUT_BATCH_ROWS))
+                                .collect();
+                            batch_rows = 0;
+                        }
+                        Ok(())
+                    };
+                    if let Some(spill) = spill_store.as_mut() {
+                        let pending_groups = std::mem::take(&mut grouped_state);
+                        spill.flush(pending_groups, job)?;
+                        spill
+                            .for_each_merged_group(job, input_rows, |_, state| emit_state(state))?;
+                    } else {
+                        let mut groups = grouped_state.drain().collect::<Vec<_>>();
+                        groups.sort_by(|left, right| left.0.cmp(&right.0));
+                        for (group_index, (_, state)) in groups.into_iter().enumerate() {
+                            if group_index.is_multiple_of(1_024) {
+                                job.check()?;
+                            }
+                            emit_state(state)?;
+                        }
                     }
                 }
-                let arrays = column_values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, values)| {
-                        stream_scalar_array(values, output_schema.field(index).data_type())
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let aggregate_batch =
-                    arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+                if batch_rows > 0 {
+                    let arrays = column_values
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, values)| {
+                            stream_scalar_array(values, output_schema.field(index).data_type())
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
                         .map_err(|error| Error::input(error.to_string()))?;
-                job.check()?;
-                writer.write_batch(&aggregate_batch)?;
+                    job.check()?;
+                    writer.write_batch(&batch)?;
+                }
+                output_rows = groups_emitted;
             }
             output_bytes = writer.finish()?;
             Ok(())
@@ -4133,8 +4795,12 @@ impl TypedTable {
                 StreamFilterLogic::Any => "any",
             },
             "aggregations": aggregate_plans.len(),
+            "group_spill_runs": spill_store.as_ref().map_or(0, |spill| spill.runs),
+            "group_spill_serialized_bytes": spill_store.as_ref().map_or(0, |spill| spill.bytes_written),
+            "group_memory_budget_bytes": request.memory_budget_bytes,
+            "group_temporary_storage_budget_bytes": request.temporary_storage_budget_bytes,
             "memory_bound": if grouped {
-                "one projected Parquet record batch (8,192 rows, at most 512 MiB declared decoded columns) plus bounded aggregate state and final typed result arrays within a conservative estimated 64 MiB group/output budget; no OS-level memory sandbox"
+                "one projected Parquet record batch (8,192 rows, at most 512 MiB declared decoded columns), a conservative configurable per-run aggregate-state estimate, an 8 MiB SQLite page cache for spill runs, and 8,192-row output batches; application-managed temporary limits are not OS-enforced memory or disk quotas"
             } else {
                 "one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
             }
@@ -5510,12 +6176,6 @@ impl TypedTable {
                 "Table source changed during typed schema inference; retry the query",
             ));
         }
-        if query.sort.is_some() && source_rows > MAX_WORKSPACE_SORT_ROWS {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                "External CSV/TSV table sorting is limited to 2 million input rows",
-            ));
-        }
         let kinds = headers
             .iter()
             .zip(inference)
@@ -5551,20 +6211,14 @@ impl TypedTable {
                 Ok((index, filter.comparison, expected))
             })
             .collect::<Result<Vec<_>>>()?;
-        let sort_plan = query
-            .sort
-            .as_ref()
-            .map(|sort| {
-                let index = columns
-                    .iter()
-                    .position(|column| column.name == sort.column)
-                    .ok_or_else(|| {
-                        Error::input(format!("Unknown sort column: {:?}", sort.column))
-                    })?;
-                Ok::<(usize, bool), Error>((index, sort.descending))
-            })
-            .transpose()?;
-        let sort_workspace = if sort_plan.is_some() {
+        let sort_plan = workspace_sort_plan(&query, &columns)?;
+        if !sort_plan.is_empty() && source_rows > MAX_WORKSPACE_SORT_ROWS {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "External CSV/TSV table sorting is limited to 2 million input rows",
+            ));
+        }
+        let sort_workspace = if !sort_plan.is_empty() {
             Some(tempfile::tempdir()?)
         } else {
             None
@@ -5690,12 +6344,11 @@ impl TypedTable {
                 for (index, value) in values.iter().enumerate() {
                     missing[index] += usize::from(matches!(value, Scalar::Null));
                 }
-                if let Some((sort_column_index, descending)) = sort_plan {
-                    let sort_key = WorkspaceSortKey {
-                        column: &columns[sort_column_index],
-                        categories: &categories[sort_column_index],
-                        column_index: sort_column_index,
-                        descending,
+                if !sort_plan.is_empty() {
+                    let sort_context = WorkspaceSortContext {
+                        columns: &columns,
+                        categories: &categories,
+                        keys: &sort_plan,
                     };
                     let record = WorkspaceSortRecord {
                         row_index: u64::try_from(row_index).map_err(|_| {
@@ -5717,7 +6370,7 @@ impl TypedTable {
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
-                            &sort_key,
+                            &sort_context,
                             &mut sort_spool_bytes,
                             job,
                         )?;
@@ -5738,7 +6391,7 @@ impl TypedTable {
                                 .path(),
                             &mut sort_runs,
                             &mut sort_records,
-                            &sort_key,
+                            &sort_context,
                             &mut sort_spool_bytes,
                             job,
                         )?;
@@ -5795,21 +6448,20 @@ impl TypedTable {
                 "Table source changed during typed query; retry the operation",
             ));
         }
-        if let Some((sort_column_index, descending)) = sort_plan {
-            let sort_key = WorkspaceSortKey {
-                column: &columns[sort_column_index],
-                categories: &categories[sort_column_index],
-                column_index: sort_column_index,
-                descending,
-            };
+        if !sort_plan.is_empty() {
             let temporary = sort_workspace
                 .as_ref()
                 .ok_or_else(|| Error::input("Private sort workspace is unavailable"))?;
+            let sort_context = WorkspaceSortContext {
+                columns: &columns,
+                categories: &categories,
+                keys: &sort_plan,
+            };
             write_workspace_sort_run(
                 temporary.path(),
                 &mut sort_runs,
                 &mut sort_records,
-                &sort_key,
+                &sort_context,
                 &mut sort_spool_bytes,
                 job,
             )?;
@@ -5817,7 +6469,7 @@ impl TypedTable {
                 &sort_runs,
                 &columns,
                 &categories,
-                &sort_key,
+                &sort_plan,
                 WorkspaceSortPage {
                     record_count: matched_rows,
                     range: query.offset..page_end,
@@ -5853,8 +6505,9 @@ impl TypedTable {
             "headers": headers,
             "schema": schema,
             "dataset_filtered": !query.filters.is_empty(),
-            "dataset_sort_column": query.sort.as_ref().map_or(serde_json::Value::Null, |sort| serde_json::json!(sort.column)),
-            "dataset_sort_descending": query.sort.as_ref().is_some_and(|sort| sort.descending),
+            "dataset_sort_column": query.sort.as_ref().or_else(|| query.sort_keys.first()).map_or(serde_json::Value::Null, |sort| serde_json::json!(sort.column)),
+            "dataset_sort_descending": query.sort.as_ref().or_else(|| query.sort_keys.first()).is_some_and(|sort| sort.descending),
+            "dataset_sort_keys": query.sort.iter().chain(query.sort_keys.iter()).map(|sort| serde_json::json!({"column": sort.column, "descending": sort.descending})).collect::<Vec<_>>(),
         });
         if serde_json::to_vec(&report)
             .map_err(|error| Error::input(error.to_string()))?
@@ -7900,9 +8553,11 @@ impl TypedTable {
             job.check()?;
             self.filter_compare(&filter.column, filter.comparison, &filter.value, job)?;
         }
-        if let Some(sort) = &query.sort {
+        let sort_plan = workspace_sort_plan(&query, &self.columns)?;
+        for (index, descending) in sort_plan.into_iter().rev() {
             job.check()?;
-            self.sort_by_direction(&sort.column, sort.descending, job)?;
+            let name = self.columns[index].name.clone();
+            self.sort_by_direction(&name, descending, job)?;
         }
         let limit = query.limit.unwrap_or(MAX_WORKSPACE_PAGE_ROWS);
         let mut report = self.workspace_page_report(query.offset, limit, job)?;
@@ -7916,13 +8571,32 @@ impl TypedTable {
         );
         object.insert(
             "dataset_sort_column".into(),
-            query.sort.as_ref().map_or(serde_json::Value::Null, |sort| {
-                serde_json::json!(sort.column)
-            }),
+            query
+                .sort
+                .as_ref()
+                .or_else(|| query.sort_keys.first())
+                .map_or(serde_json::Value::Null, |sort| {
+                    serde_json::json!(sort.column)
+                }),
         );
         object.insert(
             "dataset_sort_descending".into(),
-            serde_json::json!(query.sort.as_ref().is_some_and(|sort| sort.descending)),
+            serde_json::json!(query
+                .sort
+                .as_ref()
+                .or_else(|| query.sort_keys.first())
+                .is_some_and(|sort| sort.descending)),
+        );
+        object.insert(
+            "dataset_sort_keys".into(),
+            serde_json::json!(query
+                .sort
+                .iter()
+                .chain(query.sort_keys.iter())
+                .map(|sort| {
+                    serde_json::json!({"column": sort.column, "descending": sort.descending})
+                })
+                .collect::<Vec<_>>()),
         );
         Ok(report)
     }
@@ -9287,9 +9961,9 @@ mod tests {
         let path = directory.path().join("large-stream.csv");
         let mut file = File::create(&path).unwrap();
         let payload = "x".repeat(1_024);
-        writeln!(file, "id,payload").unwrap();
+        writeln!(file, "bucket,id,payload").unwrap();
         for row in 0..20_000 {
-            writeln!(file, "{row},{payload}").unwrap();
+            writeln!(file, "{},{},{payload}", row / 100, row).unwrap();
         }
         file.flush().unwrap();
         drop(file);
@@ -9303,10 +9977,16 @@ mod tests {
                 comparison: TypedComparison::Gte,
                 value: "0".into(),
             }],
-            sort: Some(WorkspaceSort {
-                column: "id".into(),
-                descending: true,
-            }),
+            sort_keys: vec![
+                WorkspaceSort {
+                    column: "bucket".into(),
+                    descending: false,
+                },
+                WorkspaceSort {
+                    column: "id".into(),
+                    descending: true,
+                },
+            ],
             ..WorkspaceQuery::default()
         };
         let report = TypedTable::workspace_delimited_query_report(
@@ -9321,10 +10001,14 @@ mod tests {
         assert_eq!(report["total_rows"], 20_000);
         assert_eq!(report["row_offset"], 2);
         assert_eq!(report["displayed_rows"], 2);
-        assert_eq!(report["rows"][0][0], 19_997);
-        assert_eq!(report["rows"][1][0], 19_996);
+        assert_eq!(report["rows"][0][0], 0);
+        assert_eq!(report["rows"][0][1], 97);
+        assert_eq!(report["rows"][1][0], 0);
+        assert_eq!(report["rows"][1][1], 96);
+        assert_eq!(report["dataset_sort_column"], "bucket");
+        assert_eq!(report["dataset_sort_keys"].as_array().unwrap().len(), 2);
         assert_eq!(
-            report["rows"][0][1].as_str().unwrap().chars().count(),
+            report["rows"][0][2].as_str().unwrap().chars().count(),
             MAX_WORKSPACE_TEXT_CHARS + 1
         );
     }
@@ -9401,6 +10085,62 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert!(WorkspaceQuery::from_json(&too_many_filters.to_string()).is_err());
+        assert!(WorkspaceQuery::from_json(
+            r#"{"sort_keys":[{"column":"x"},{"column":"x","descending":true}]}"#
+        )
+        .is_err());
+        assert!(WorkspaceQuery::from_json(
+            r#"{"sort":{"column":"x"},"sort_keys":[{"column":"y"}]}"#
+        )
+        .is_err());
+        let too_many_sorts = serde_json::json!({
+            "sort_keys": (0..9)
+                .map(|index| serde_json::json!({"column": format!("c{index}")}))
+                .collect::<Vec<_>>()
+        });
+        assert!(WorkspaceQuery::from_json(&too_many_sorts.to_string()).is_err());
+    }
+
+    #[test]
+    fn typed_workspace_query_sorts_multiple_keys_and_keeps_nulls_last() {
+        let source = table(
+            vec!["group", "value", "id"],
+            vec![
+                vec!["b", "2", "0"],
+                vec!["a", "2", "1"],
+                vec!["a", "1", "2"],
+                vec!["a", "", "3"],
+                vec!["b", "1", "4"],
+            ],
+        );
+        let mut typed = TypedTable::infer(&source, SchemaRequest::default(), &Job::new()).unwrap();
+        let report = typed
+            .workspace_query_report(
+                WorkspaceQuery {
+                    sort_keys: vec![
+                        WorkspaceSort {
+                            column: "group".into(),
+                            descending: false,
+                        },
+                        WorkspaceSort {
+                            column: "value".into(),
+                            descending: true,
+                        },
+                    ],
+                    ..WorkspaceQuery::default()
+                },
+                &Job::new(),
+            )
+            .unwrap();
+        let ids = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[2].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2, 3, 0, 4]);
+        assert_eq!(report["dataset_sort_column"], "group");
+        assert_eq!(report["dataset_sort_keys"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -10589,6 +11329,70 @@ mod tests {
 
         let empty = StreamAggregateAccumulator::new(StreamAggregateFunction::StdDev);
         assert!(matches!(empty.finish().unwrap(), Scalar::Null));
+
+        let values = [
+            1_000_000_000_000.0,
+            1_000_000_000_001.0,
+            1_000_000_000_002.0,
+            1_000_000_000_003.0,
+            1_000_000_000_004.0,
+        ];
+        let mut left = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
+        let mut right = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
+        let mut direct = StreamAggregateAccumulator::new(StreamAggregateFunction::Variance);
+        for value in &values[..2] {
+            left.update(Scalar::Float64(*value)).unwrap();
+        }
+        for value in &values[2..] {
+            right.update(Scalar::Float64(*value)).unwrap();
+        }
+        for value in values {
+            direct.update(Scalar::Float64(value)).unwrap();
+        }
+        let serialized = serde_json::to_string(&left).unwrap();
+        let mut restored: StreamAggregateAccumulator = serde_json::from_str(&serialized).unwrap();
+        restored.merge(right).unwrap();
+        let merged = restored.finish().unwrap();
+        let reference = direct.finish().unwrap();
+        let (Scalar::Float64(merged), Scalar::Float64(reference)) = (merged, reference) else {
+            panic!("variance result should be Float64")
+        };
+        assert!((merged - reference).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn spilled_wide_integer_sum_round_trips_and_allows_intermediate_cancellation() {
+        let mut first = StreamAggregateAccumulator::new(StreamAggregateFunction::Sum);
+        first.update(Scalar::Int64(i64::MAX)).unwrap();
+        let encoded = serde_json::to_string(&first).unwrap();
+        assert!(encoded.contains("9223372036854775807"));
+        let mut restored: StreamAggregateAccumulator = serde_json::from_str(&encoded).unwrap();
+        let mut later = StreamAggregateAccumulator::new(StreamAggregateFunction::Sum);
+        later.update(Scalar::Int64(1)).unwrap();
+        later.update(Scalar::Int64(-1)).unwrap();
+        restored.merge(later).unwrap();
+        assert_eq!(restored.finish().unwrap(), Scalar::Int64(i64::MAX));
+    }
+
+    #[test]
+    fn disk_aggregate_spill_cleans_up_and_rejects_malformed_state() {
+        let directory_path;
+        {
+            let spill = DiskAggregateSpill::new(1024 * 1024).unwrap();
+            directory_path = spill._directory.path().to_owned();
+            spill
+                .database
+                .execute(
+                    "INSERT INTO partial_states(group_key, run_id, state_json) VALUES ('x', 0, 'not-json')",
+                    [],
+                )
+                .unwrap();
+            assert!(spill
+                .for_each_merged_group(&Job::new(), 0, |_, _| Ok(()))
+                .is_err());
+            assert!(directory_path.exists());
+        }
+        assert!(!directory_path.exists());
     }
 
     #[test]
@@ -10758,7 +11562,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_grouped_integer_sum_rejects_overflow_without_publishing() {
+    fn streaming_grouped_integer_sum_checks_final_range_after_wide_accumulation() {
         let directory = tempfile::tempdir().unwrap();
         for (name, kind, first, second) in [
             ("unsigned", "uint64", "18446744073709551615", "1"),
@@ -10787,43 +11591,202 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::Limit);
             assert!(!output.exists());
         }
+
+        let cancellation_csv = directory.path().join("signed-cancellation.csv");
+        let cancellation_parquet = directory.path().join("signed-cancellation.parquet");
+        let cancellation_output = directory.path().join("signed-cancellation-result.parquet");
+        std::fs::write(
+            &cancellation_csv,
+            "group,value\nA,9223372036854775807\nA,1\nA,-1\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &cancellation_csv,
+            b',',
+            &cancellation_parquet,
+            r#"{"overrides":{"group":"string","value":"int64"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        TypedTable::stream_typed_query_to_output(
+            &cancellation_parquet,
+            &cancellation_output,
+            b',',
+            r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"total","column":"value","function":"sum"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let batch =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(cancellation_output).unwrap())
+                .unwrap()
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+        let total = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(total.value(0), i64::MAX);
     }
 
     #[test]
-    fn streaming_grouped_query_rejects_high_cardinality_before_publishing() {
+    fn streaming_grouped_query_spills_high_cardinality_and_merges_partial_states() {
         let directory = tempfile::tempdir().unwrap();
         let source_csv = directory.path().join("many-groups.csv");
         let source_parquet = directory.path().join("many-groups.parquet");
         let output = directory.path().join("many-groups-result.parquet");
         {
             let mut writer = csv::Writer::from_path(&source_csv).unwrap();
-            writer.write_record(["group", "value"]).unwrap();
+            writer.write_record(["group", "segment", "value"]).unwrap();
             for value in 0..=MAX_STREAM_GROUPS {
+                let segment = if value < 1_000 {
+                    format!("long-{}", "k".repeat(2_048))
+                } else if value % 2 == 0 {
+                    String::new()
+                } else {
+                    "x".to_owned()
+                };
                 writer
-                    .write_record([value.to_string(), "1".to_owned()])
+                    .write_record([value.to_string(), segment, "1".to_owned()])
                     .unwrap();
             }
+            // These keys have states in the first spill run and later runs.
+            let long_segment = format!("long-{}", "k".repeat(2_048));
+            writer
+                .write_record(["0", long_segment.as_str(), "3"])
+                .unwrap();
+            writer.write_record(["1", "x", "2"]).unwrap();
+            writer
+                .write_record(["0", long_segment.as_str(), ""])
+                .unwrap();
             writer.flush().unwrap();
         }
         TypedTable::stream_import_delimited_to_parquet(
             &source_csv,
             b',',
             &source_parquet,
-            r#"{"overrides":{"group":"int64","value":"int64"}}"#,
+            r#"{"overrides":{"group":"int64","segment":"categorical","value":"int64"}}"#,
             &Job::new(),
         )
         .unwrap();
-        let error = TypedTable::stream_typed_query_to_output(
+        let report = TypedTable::stream_typed_query_to_output(
             &source_parquet,
             &output,
             b',',
+            r#"{"columns":[],"group_by":["group","segment"],"aggregations":[{"name":"n","column":"value","function":"count"},{"name":"total","column":"value","function":"sum"},{"name":"mean","column":"value","function":"mean"},{"name":"variance","column":"value","function":"variance"},{"name":"minimum","column":"value","function":"min"},{"name":"maximum","column":"value","function":"max"}]}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        // Group 1 deliberately has two segment values (the generated long key
+        // and the later "x" row), so the result contains two rows for that id.
+        assert_eq!(report["output_rows"], MAX_STREAM_GROUPS as u64 + 2);
+        assert!(report["group_spill_runs"].as_u64().unwrap() > 0);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&output).unwrap())
+            .unwrap()
+            .with_batch_size(8_192)
+            .build()
+            .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let mut observed = HashMap::new();
+        let long_key = format!("long-{}", "k".repeat(2_048));
+        let mut rows = 0usize;
+        for batch in reader {
+            let batch = batch.unwrap();
+            let groups = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let segments = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let counts = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let totals = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let segment_key = if segments.is_null(row) {
+                    None
+                } else {
+                    Some(segments.value(row).to_owned())
+                };
+                assert!(seen.insert((groups.value(row), segment_key.clone())));
+                if groups.value(row) == 0 {
+                    assert!(segments.is_valid(row));
+                    assert!(segments.value(row).starts_with("long-"));
+                }
+                if groups.value(row) == 1_000 {
+                    assert!(segments.is_null(row));
+                }
+                if groups.value(row) <= 1 {
+                    observed.insert(
+                        (groups.value(row), segment_key),
+                        (counts.value(row), totals.value(row)),
+                    );
+                }
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, MAX_STREAM_GROUPS + 2);
+        assert_eq!(seen.len(), MAX_STREAM_GROUPS + 2);
+        assert_eq!(observed[&(0, Some(long_key.clone()))], (2, 4));
+        assert_eq!(observed[&(1, Some(long_key))], (1, 1));
+        assert_eq!(observed[&(1, Some("x".to_owned()))], (1, 2));
+
+        let cancelled_output = directory.path().join("many-groups-cancelled.parquet");
+        let cancel_job = Job::new();
+        let cancel_handle = cancel_job.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut input_complete = false;
+            while std::time::Instant::now() < deadline {
+                if let Some(fraction) = cancel_handle.fraction() {
+                    if fraction >= 1.0 {
+                        input_complete = true;
+                    } else if input_complete {
+                        cancel_handle.cancel();
+                        return true;
+                    }
+                }
+                std::thread::yield_now();
+            }
+            false
+        });
+        let cancelled_result = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &cancelled_output,
+            b',',
             r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"n","column":"value","function":"count"}]}"#,
+            &cancel_job,
+        );
+        let cancellation_observed = cancel_thread.join().unwrap();
+        assert!(cancellation_observed, "merge phase was too brief to cancel");
+        assert_eq!(cancelled_result.unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(!cancelled_output.exists());
+
+        let limited_output = directory.path().join("many-groups-limited.parquet");
+        let limited_query = r#"{"columns":[],"group_by":["group"],"aggregations":[{"name":"n","column":"value","function":"count"}],"memory_budget_bytes":1048576,"temporary_storage_budget_bytes":65536}"#;
+        let error = TypedTable::stream_typed_query_to_output(
+            &source_parquet,
+            &limited_output,
+            b',',
+            limited_query,
             &Job::new(),
         )
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Limit);
-        assert!(error.message.contains("100,000 group"));
-        assert!(!output.exists());
+        assert!(!limited_output.exists());
     }
 
     #[test]
