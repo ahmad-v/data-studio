@@ -101,7 +101,7 @@
       "targets": [
         "x86_64-unknown-linux-gnu"
       ],
-      "fixture_status": "PR #59 streaming string-expression end-to-end fixtures and PR #60 native CSV/TSV page navigation passed hosted Check/Integration; PR #61 Welford sample variance/stddev passed Check and Integration and merged at 1591b72. Grouped min/max preserves numeric null behavior, all-null groups and exact large UInt64 values. This change adds temporal and categorical predicates with leap-day, epoch conversion, subday, timezone-offset and category fixtures, plus explicit null/not-null filter fixtures; exact-head hosted Check/Integration pending."
+      "fixture_status": "PR #59 streaming string-expression end-to-end fixtures and PR #60 native CSV/TSV page navigation passed hosted Check/Integration; PR #61 Welford sample variance/stddev passed Check and Integration and merged at 1591b72. Grouped min/max preserves numeric null behavior, all-null groups and exact large UInt64 values. PR #71 merged at e0fa613 after Check 46268800932 and Linux Integration 46269052780 passed on exact source head b730fa83. Temporal/category predicates cover leap-day, epoch conversion, subday times, timezone-offset timestamps and dictionary values; null/not-null filters and no-overwrite behavior are tested."
     },
     {
       "operation": "stream-numeric-summary",
