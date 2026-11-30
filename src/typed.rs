@@ -4953,6 +4953,12 @@ impl TypedTable {
                 })
             })
             .collect::<Vec<_>>();
+        let source_row_indices = (offset.min(total_rows)..end)
+            .map(|row| {
+                u64::try_from(row)
+                    .map_err(|_| Error::new(ErrorKind::Limit, "Source row identity overflow"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let report = serde_json::json!({
             "workspace_version": 1,
             "total_rows": total_rows,
@@ -4965,6 +4971,7 @@ impl TypedTable {
             "headers": headers,
             "schema": schema_report,
             "rows": rows,
+            "source_row_indices": source_row_indices,
         });
         if serde_json::to_vec(&report)
             .map_err(|error| Error::input(error.to_string()))?
@@ -10214,6 +10221,87 @@ impl TypedTable {
         Ok(report)
     }
 
+    /// Apply a bounded materialized query while retaining source-row identities.
+    /// This is used by the native editor's filtered/sorted view so edits still
+    /// address the original Parquet record, not its position in the view.
+    pub(crate) fn workspace_query_report_with_source_rows(
+        &mut self,
+        query: WorkspaceQuery,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        let mut identity_name = "__data_studio_source_row_identity".to_owned();
+        while self
+            .columns
+            .iter()
+            .any(|column| column.name == identity_name)
+        {
+            identity_name.push('_');
+        }
+        let identities = (0..self.rows)
+            .map(|row| {
+                u64::try_from(row)
+                    .map(Scalar::UInt64)
+                    .map_err(|_| Error::new(ErrorKind::Limit, "Source row identity overflow"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.columns.push(Column {
+            name: identity_name.clone(),
+            kind: ColumnType::UInt64,
+            values: identities,
+            raw_text: vec![None; self.rows],
+            categories: Vec::new(),
+            metadata: ColumnMetadata::default(),
+        });
+        let result = (|| {
+            let mut report = self.workspace_query_report(query, job)?;
+            let object = report
+                .as_object_mut()
+                .ok_or_else(|| Error::input("Unable to construct table query report"))?;
+            let identity_index = object
+                .get("headers")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|headers| {
+                    headers
+                        .iter()
+                        .position(|header| header.as_str() == Some(identity_name.as_str()))
+                })
+                .ok_or_else(|| Error::input("Query report lost source-row identities"))?;
+            let rows = object
+                .get_mut("rows")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| Error::input("Query report has no rows"))?;
+            let mut source_row_indices = Vec::with_capacity(rows.len());
+            for row in rows.iter_mut() {
+                let values = row
+                    .as_array_mut()
+                    .ok_or_else(|| Error::input("Query report contains an invalid row"))?;
+                let identity = values
+                    .get(identity_index)
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| Error::input("Query report contains an invalid row identity"))?;
+                source_row_indices.push(identity);
+                values.remove(identity_index);
+            }
+            object
+                .get_mut("headers")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| Error::input("Query report has no headers"))?
+                .remove(identity_index);
+            object
+                .get_mut("schema")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or_else(|| Error::input("Query report has no schema"))?
+                .remove(identity_index);
+            object.insert(
+                "source_row_indices".into(),
+                serde_json::json!(source_row_indices),
+            );
+            Ok(report)
+        })();
+        self.columns.pop();
+        result
+    }
+
     fn workspace_page_report(
         &self,
         offset: usize,
@@ -11763,6 +11851,35 @@ mod tests {
         assert_eq!(report["dataset_sort_column"], "score");
         assert_eq!(report["rows"][0][0], 5);
         assert_eq!(report["rows"][1][0], 3);
+    }
+
+    #[test]
+    fn filtered_sorted_workspace_query_keeps_original_source_row_identities() {
+        let source = table(
+            vec!["id", "score"],
+            vec![
+                vec!["1", "1"],
+                vec!["2", "5"],
+                vec!["3", "3"],
+                vec!["4", " "],
+                vec!["5", "4"],
+                vec!["6", "2"],
+            ],
+        );
+        let mut typed = TypedTable::infer(&source, SchemaRequest::default(), &Job::new()).unwrap();
+        let query = WorkspaceQuery::from_json(
+            r#"{"filters":[{"column":"score","comparison":"gte","value":"2"}],"sort":{"column":"score","descending":true},"offset":1,"limit":2}"#,
+        )
+        .unwrap();
+        let report = typed
+            .workspace_query_report_with_source_rows(query, &Job::new())
+            .unwrap();
+        assert_eq!(report["rows"][0][0], 5);
+        assert_eq!(report["rows"][1][0], 3);
+        assert_eq!(report["source_row_indices"], serde_json::json!([4, 2]));
+        assert_eq!(report["headers"], serde_json::json!(["id", "score"]));
+        assert_eq!(report["schema"].as_array().unwrap().len(), 2);
+        assert_eq!(report["rows"][0].as_array().unwrap().len(), 2);
     }
 
     #[test]

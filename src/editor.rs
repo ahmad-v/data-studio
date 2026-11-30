@@ -18,7 +18,7 @@ use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,6 +31,12 @@ const MAX_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EDIT_CELLS: usize = 50_000;
 const MAX_EDIT_OVERLAY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_BYTES: usize = 64 * 1024;
+const MAX_INSERTED_ROWS: usize = 30;
+const MAX_ROW_HISTORY: usize = 100;
+const MAX_ADDED_COLUMNS: usize = 128;
+const MAX_COLUMN_HISTORY: usize = 100;
+const INSERTED_ROW_ID: u64 = 1 << 63;
+const ADDED_COLUMN_PREFIX: &str = "\u{001f}localwright-added-column:";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct CellAddress {
@@ -61,6 +67,57 @@ struct EditDelta {
     address: CellAddress,
     before: Option<EditedValue>,
     after: Option<EditedValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SchemaDelta {
+    source_column: String,
+    before: Option<String>,
+    after: Option<String>,
+    #[serde(default)]
+    before_removed: bool,
+    #[serde(default)]
+    after_removed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TypeDelta {
+    source_column: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RowDelta {
+    id: u64,
+    before_removed: bool,
+    after_removed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct InsertedRow {
+    id: u64,
+    values: Vec<EditedValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AddedColumn {
+    id: u64,
+    name: String,
+    kind: String,
+}
+
+impl AddedColumn {
+    fn key(&self) -> String {
+        format!("{ADDED_COLUMN_PREFIX}{}", self.id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AddedColumnDelta {
+    id: u64,
+    before_active: bool,
+    after_active: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,13 +274,304 @@ struct EditorProject {
     edits: Vec<EditEntry>,
     undo: Vec<EditDelta>,
     redo: Vec<EditDelta>,
+    #[serde(default)]
+    view_query: Option<ViewQuery>,
+    /// Output names keyed by their immutable source column names.
+    /// Missing in v1 sidecars written before schema renaming was supported.
+    #[serde(default)]
+    column_renames: BTreeMap<String, String>,
+    #[serde(default)]
+    column_rename_undo: Vec<SchemaDelta>,
+    #[serde(default)]
+    column_rename_redo: Vec<SchemaDelta>,
+    #[serde(default)]
+    removed_columns: BTreeSet<String>,
+    #[serde(default)]
+    column_type_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    type_undo: Vec<TypeDelta>,
+    #[serde(default)]
+    type_redo: Vec<TypeDelta>,
+    #[serde(default)]
+    inserted_rows: Vec<InsertedRow>,
+    #[serde(default)]
+    removed_rows: BTreeSet<u64>,
+    #[serde(default)]
+    row_undo: Vec<RowDelta>,
+    #[serde(default)]
+    row_redo: Vec<RowDelta>,
+    #[serde(default)]
+    next_insert_id: u64,
+    #[serde(default)]
+    added_columns: Vec<AddedColumn>,
+    #[serde(default)]
+    active_added_columns: BTreeSet<u64>,
+    #[serde(default)]
+    added_column_undo: Vec<AddedColumnDelta>,
+    #[serde(default)]
+    added_column_redo: Vec<AddedColumnDelta>,
+    #[serde(default)]
+    next_added_column_id: u64,
+}
+
+fn validate_row_project(
+    project: &EditorProject,
+    source_total: usize,
+    nullable: &[bool],
+) -> Result<(), String> {
+    if source_total as u64 >= INSERTED_ROW_ID
+        || project.inserted_rows.len() > MAX_INSERTED_ROWS
+        || project.row_undo.len() > MAX_ROW_HISTORY
+        || project.row_redo.len() > MAX_ROW_HISTORY
+        || project.next_insert_id >= INSERTED_ROW_ID
+    {
+        return Err("saved row edits exceed the editor's bounded limits".into());
+    }
+    let mut inserted = BTreeSet::new();
+    for row in &project.inserted_rows {
+        if row.id & INSERTED_ROW_ID == 0
+            || row.values.len() != project.headers.len()
+            || !inserted.insert(row.id)
+            || row
+                .values
+                .iter()
+                .any(|value| !matches!(value, EditedValue::Null))
+        {
+            return Err("saved inserted-row data is invalid".into());
+        }
+    }
+    if project.removed_rows.iter().any(|id| {
+        (*id & INSERTED_ROW_ID == 0 && *id >= source_total as u64)
+            || (*id & INSERTED_ROW_ID != 0 && !inserted.contains(id))
+    }) || project
+        .row_undo
+        .iter()
+        .chain(&project.row_redo)
+        .any(|delta| {
+            delta.id & INSERTED_ROW_ID == 0 && delta.id >= source_total as u64
+                || delta.id & INSERTED_ROW_ID != 0 && !inserted.contains(&delta.id)
+        })
+    {
+        return Err(
+            "saved row history refers to a row outside the source or inserted-row overlay".into(),
+        );
+    }
+    let max_counter = inserted
+        .iter()
+        .map(|id| id & !INSERTED_ROW_ID)
+        .max()
+        .unwrap_or(0);
+    if !inserted.is_empty() && project.next_insert_id <= max_counter {
+        return Err("saved inserted-row identity counter is invalid".into());
+    }
+    if !inserted.is_empty()
+        && project
+            .view_query
+            .as_ref()
+            .is_some_and(|query| !query.is_empty())
+    {
+        return Err("saved projects with inserted rows must use source-order view".into());
+    }
+    let mut added_keys = BTreeMap::new();
+    for column in &project.added_columns {
+        if column.id >= project.next_added_column_id
+            || added_keys
+                .insert(column.key(), column.kind.clone())
+                .is_some()
+            || added_column_arrow_type(&column.kind).is_err()
+            || column.name.trim().is_empty()
+            || column.name.len() > 256
+            || column.name.chars().any(char::is_control)
+        {
+            return Err("saved added-column schema is invalid".into());
+        }
+    }
+    if project.added_columns.len() > MAX_ADDED_COLUMNS
+        || project.added_column_undo.len() > MAX_COLUMN_HISTORY
+        || project.added_column_redo.len() > MAX_COLUMN_HISTORY
+        || project
+            .active_added_columns
+            .iter()
+            .any(|id| !project.added_columns.iter().any(|column| column.id == *id))
+        || project
+            .added_column_undo
+            .iter()
+            .chain(&project.added_column_redo)
+            .any(|delta| {
+                delta.before_active == delta.after_active
+                    || !project
+                        .added_columns
+                        .iter()
+                        .any(|column| column.id == delta.id)
+            })
+        || !validate_added_column_history(
+            &project.added_columns,
+            &project.active_added_columns,
+            &project.added_column_undo,
+            &project.added_column_redo,
+        )
+        || project
+            .added_columns
+            .iter()
+            .any(|column| project.headers.contains(&column.key()))
+    {
+        return Err(
+            "saved added-column history exceeds limits or refers to unknown columns".into(),
+        );
+    }
+    let mut output_names = validate_column_renames(&project.headers, &project.column_renames)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    for column in &project.added_columns {
+        if !output_names.insert(column.name.clone()) {
+            return Err("saved added-column names must be unique in the output schema".into());
+        }
+    }
+    if project.edits.iter().any(|entry| {
+        (entry.address.source_row >= source_total as u64
+            && !inserted.contains(&entry.address.source_row))
+            || (!project.headers.contains(&entry.address.column)
+                && !added_keys.contains_key(&entry.address.column))
+    }) {
+        return Err("saved cell edit refers to a row or column outside the project schema".into());
+    }
+    if !project.inserted_rows.is_empty() && nullable.iter().any(|nullable| !nullable) {
+        return Err("saved inserted rows require nullable source columns".into());
+    }
+    if project.edits.iter().any(|entry| {
+        if let Some(column) = project
+            .headers
+            .iter()
+            .position(|header| header == &entry.address.column)
+        {
+            !saved_edit_matches_type(&entry.value, &project.types[column], nullable[column])
+        } else {
+            added_keys
+                .get(&entry.address.column)
+                .is_none_or(|kind| !saved_edit_matches_type(&entry.value, kind, true))
+        }
+    }) {
+        return Err("saved cell edit does not match its declared type or nullability".into());
+    }
+    Ok(())
+}
+
+fn validate_added_column_history(
+    columns: &[AddedColumn],
+    active: &BTreeSet<u64>,
+    undo: &[AddedColumnDelta],
+    redo: &[AddedColumnDelta],
+) -> bool {
+    let known = columns
+        .iter()
+        .map(|column| column.id)
+        .collect::<BTreeSet<_>>();
+    let mut state = active.clone();
+    for delta in undo.iter().rev() {
+        if !known.contains(&delta.id) || state.contains(&delta.id) != delta.after_active {
+            return false;
+        }
+        if delta.before_active {
+            state.insert(delta.id);
+        } else {
+            state.remove(&delta.id);
+        }
+    }
+    for delta in redo.iter().rev() {
+        if !known.contains(&delta.id) || state.contains(&delta.id) != delta.before_active {
+            return false;
+        }
+        if delta.after_active {
+            state.insert(delta.id);
+        } else {
+            state.remove(&delta.id);
+        }
+    }
+    true
+}
+
+fn saved_edit_matches_type(value: &EditedValue, kind: &str, nullable: bool) -> bool {
+    match value {
+        EditedValue::Null => nullable || kind == "null",
+        EditedValue::Boolean(_) => kind == "boolean",
+        EditedValue::Int64(_) => kind == "int64",
+        EditedValue::UInt64(_) => kind == "uint64",
+        EditedValue::Float64(value) => {
+            kind == "float64" && value.parse::<f64>().is_ok_and(f64::is_finite)
+        }
+        EditedValue::Text(_) => matches!(kind, "string" | "categorical"),
+        EditedValue::Temporal(value) => match kind {
+            "date" => valid_date(value),
+            "time" => valid_time(value),
+            "datetime" => datetime_nanos(value, true).is_ok(),
+            _ => false,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ViewQuery {
+    filter_column: String,
+    filter_comparison: String,
+    filter_value: String,
+    sort_column: String,
+    sort_descending: bool,
+}
+
+impl ViewQuery {
+    fn is_empty(&self) -> bool {
+        self.filter_column.trim().is_empty() && self.sort_column.trim().is_empty()
+    }
+
+    fn parameter(&self, offset: usize) -> Result<String, String> {
+        let filter_column = self.filter_column.trim();
+        let filter_comparison = self.filter_comparison.trim().to_ascii_lowercase();
+        let has_filter = !filter_column.is_empty() || !filter_comparison.is_empty();
+        let filters = if has_filter {
+            if filter_column.is_empty() {
+                return Err("Enter a filter column name.".into());
+            }
+            if !matches!(
+                filter_comparison.as_str(),
+                "eq" | "ne" | "lt" | "lte" | "gt" | "gte"
+            ) {
+                return Err("Comparison must be eq, ne, lt, lte, gt, or gte.".into());
+            }
+            vec![serde_json::json!({
+                "column": filter_column,
+                "comparison": filter_comparison,
+                "value": &self.filter_value,
+            })]
+        } else {
+            Vec::new()
+        };
+        let sort_column = self.sort_column.trim();
+        let sort = (!sort_column.is_empty()).then(|| {
+            serde_json::json!({
+                "column": sort_column,
+                "descending": self.sort_descending,
+            })
+        });
+        serde_json::to_string(&serde_json::json!({
+            "offset": offset,
+            "limit": PAGE_ROWS,
+            "filters": filters,
+            "sort": sort,
+        }))
+        .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Page {
     offset: usize,
     total: usize,
+    query_total: usize,
+    source_total: usize,
+    source_row_indices: Vec<u64>,
     headers: Vec<String>,
+    column_keys: Vec<String>,
     types: Vec<String>,
     nullable: Vec<bool>,
     rows: Vec<Vec<Value>>,
@@ -295,13 +643,34 @@ impl Page {
                 .ok_or("row count is missing")?,
         )
         .map_err(|_| "row count exceeds platform limits")?;
-        if offset.saturating_add(rows.len()) > total {
+        let source_total = usize::try_from(report["source_rows"].as_u64().unwrap_or(total as u64))
+            .map_err(|_| "source row count exceeds platform limits")?;
+        if source_total < total || offset.saturating_add(rows.len()) > total {
             return Err("page rows exceed the dataset bounds".into());
         }
+        let source_row_indices = match report.get("source_row_indices") {
+            Some(indices) => indices
+                .as_array()
+                .ok_or("source row identities are invalid")?
+                .iter()
+                .map(|value| value.as_u64().ok_or("source row identity is invalid"))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => (offset..offset.saturating_add(rows.len()))
+                .map(|row| u64::try_from(row).map_err(|_| "source row identity exceeds limits"))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if source_row_indices.len() != rows.len() {
+            return Err("source row identities do not match the page rows".into());
+        }
+        let column_keys = headers.clone();
         Ok(Self {
             offset,
             total,
+            query_total: total,
+            source_total,
+            source_row_indices,
             headers,
+            column_keys,
             types,
             nullable,
             rows,
@@ -312,8 +681,38 @@ impl Page {
 #[derive(Debug, Clone)]
 enum Message {
     Select(usize, usize),
+    ToggleRangeSelection,
+    CopySelection,
+    PasteSelection,
+    ClipboardRead(Option<String>),
+    ClipboardWritten,
     Draft(String),
     Destination(String),
+    RenameDraft(String),
+    RenameColumn,
+    ToggleColumnRemoved,
+    TypeDraft(String),
+    ConvertColumn,
+    UndoRename,
+    RedoRename,
+    UndoType,
+    RedoType,
+    InsertRow,
+    RemoveRow,
+    UndoRow,
+    RedoRow,
+    AddColumn,
+    UndoAddedColumn,
+    RedoAddedColumn,
+    AddedColumnName(String),
+    AddedColumnType(String),
+    FilterColumn(String),
+    FilterComparison(String),
+    FilterValue(String),
+    SortColumn(String),
+    ToggleSortDirection,
+    ApplyView,
+    ClearView,
     Apply,
     SetNull,
     Undo,
@@ -325,20 +724,49 @@ enum Message {
     CancelExport,
     ExportProgress(u64, u64),
     Exported(Result<PathBuf, String>),
-    PageLoaded(Result<Page, String>),
+    PageLoaded(Result<(Box<Page>, ViewQuery), String>),
 }
 
 struct Editor {
     source: PathBuf,
     page: Page,
+    source_headers: Vec<String>,
+    source_types: Vec<String>,
+    source_nullable: Vec<bool>,
     base_rows: Vec<Vec<Value>>,
+    base_source_row_indices: Vec<u64>,
     overlay: EditOverlay,
     pending_project: Option<EditorProject>,
+    active_query: ViewQuery,
+    draft_query: ViewQuery,
     selected: Option<(usize, usize)>,
+    selection_anchor: Option<(usize, usize)>,
+    extend_selection: bool,
     draft: String,
     status: String,
     project_path: PathBuf,
     destination: String,
+    rename_draft: String,
+    column_renames: BTreeMap<String, String>,
+    column_rename_undo: Vec<SchemaDelta>,
+    column_rename_redo: Vec<SchemaDelta>,
+    removed_columns: BTreeSet<String>,
+    column_type_overrides: BTreeMap<String, String>,
+    type_undo: Vec<TypeDelta>,
+    type_redo: Vec<TypeDelta>,
+    inserted_rows: BTreeMap<u64, Vec<EditedValue>>,
+    removed_rows: BTreeSet<u64>,
+    row_undo: Vec<RowDelta>,
+    row_redo: Vec<RowDelta>,
+    next_insert_id: u64,
+    added_columns: Vec<AddedColumn>,
+    active_added_columns: BTreeSet<u64>,
+    added_column_undo: Vec<AddedColumnDelta>,
+    added_column_redo: Vec<AddedColumnDelta>,
+    next_added_column_id: u64,
+    added_column_name: String,
+    added_column_type: String,
+    type_draft: String,
     saved_source_size: u64,
     saved_source_modified_nanos: Option<u128>,
     export_job: Option<localwright_core::Job>,
@@ -352,6 +780,27 @@ fn modified_nanos(path: &Path) -> Result<Option<u128>, String> {
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos()))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SourceFingerprint {
+    size: u64,
+    modified_at_nanos: Option<u128>,
+}
+
+struct EditedExport<'a> {
+    source: &'a Path,
+    output: &'a Path,
+    fingerprint: SourceFingerprint,
+    overlay: &'a EditOverlay,
+    column_renames: &'a BTreeMap<String, String>,
+    removed_columns: &'a BTreeSet<String>,
+    column_type_overrides: &'a BTreeMap<String, String>,
+    inserted_rows: &'a BTreeMap<u64, Vec<EditedValue>>,
+    removed_rows: &'a BTreeSet<u64>,
+    added_columns: &'a [AddedColumn],
+    active_added_columns: &'a BTreeSet<u64>,
+    job: &'a localwright_core::Job,
 }
 
 fn project_path(source: &Path) -> PathBuf {
@@ -830,15 +1279,451 @@ fn write_edited_column(
     Ok(output)
 }
 
+#[cfg(test)]
 fn export_edited_copy(
     source: &Path,
     output: &Path,
-    expected_size: u64,
-    expected_modified: Option<u128>,
+    fingerprint: SourceFingerprint,
     overlay: &EditOverlay,
     job: &localwright_core::Job,
+    progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    export_edited_copy_with_names(
+        source,
+        output,
+        fingerprint,
+        overlay,
+        &BTreeMap::new(),
+        job,
+        progress,
+    )
+}
+
+fn validate_column_renames(
+    headers: &[String],
+    renames: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    if renames.keys().any(|source| !headers.contains(source)) {
+        return Err("schema edit refers to a column that is not in the source".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut output = Vec::with_capacity(headers.len());
+    for source in headers {
+        let name = renames.get(source).map_or(source.as_str(), String::as_str);
+        if name.trim().is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || !seen.insert(name.to_owned())
+        {
+            return Err(
+                "output column names must be nonempty, at most 256 bytes, control-free, and unique"
+                    .into(),
+            );
+        }
+        output.push(name.to_owned());
+    }
+    Ok(output)
+}
+
+fn validate_column_schema(
+    headers: &[String],
+    renames: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let names = validate_column_renames(headers, renames)?;
+    if removed.iter().any(|name| !headers.contains(name))
+        || headers
+            .iter()
+            .filter(|name| !removed.contains(*name))
+            .count()
+            == 0
+    {
+        return Err("schema must retain at least one source column".into());
+    }
+    Ok(names)
+}
+
+fn validate_column_rename_history(
+    headers: &[String],
+    current: &BTreeMap<String, String>,
+    current_removed: &BTreeSet<String>,
+    undo: &[SchemaDelta],
+    redo: &[SchemaDelta],
+) -> Result<(), String> {
+    if undo.len() > MAX_UNDO || redo.len() > MAX_UNDO {
+        return Err("saved schema history exceeds the 100-operation limit".into());
+    }
+    for delta in undo.iter().chain(redo) {
+        if !headers.contains(&delta.source_column)
+            || (delta.before == delta.after && delta.before_removed == delta.after_removed)
+            || [&delta.before, &delta.after]
+                .into_iter()
+                .flatten()
+                .any(|name| {
+                    name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control)
+                })
+        {
+            return Err("saved schema history contains an invalid column rename".into());
+        }
+    }
+    let mut undo_state = current.clone();
+    let mut undo_removed = current_removed.clone();
+    for delta in undo.iter().rev() {
+        apply_schema_delta(
+            &mut undo_state,
+            &mut undo_removed,
+            delta,
+            delta.after.as_deref(),
+            delta.before.as_deref(),
+            delta.after_removed,
+            delta.before_removed,
+        )?;
+        validate_column_schema(headers, &undo_state, &undo_removed)?;
+    }
+    let mut redo_state = current.clone();
+    let mut redo_removed = current_removed.clone();
+    for delta in redo.iter().rev() {
+        apply_schema_delta(
+            &mut redo_state,
+            &mut redo_removed,
+            delta,
+            delta.before.as_deref(),
+            delta.after.as_deref(),
+            delta.before_removed,
+            delta.after_removed,
+        )?;
+        validate_column_schema(headers, &redo_state, &redo_removed)?;
+    }
+    Ok(())
+}
+
+fn apply_schema_delta(
+    renames: &mut BTreeMap<String, String>,
+    removed: &mut BTreeSet<String>,
+    delta: &SchemaDelta,
+    expected_name: Option<&str>,
+    name: Option<&str>,
+    expected_removed: bool,
+    is_removed: bool,
+) -> Result<(), String> {
+    if removed.contains(&delta.source_column) != expected_removed {
+        return Err("schema history does not match the current project".into());
+    }
+    apply_column_rename(renames, delta, expected_name, name)?;
+    if is_removed {
+        removed.insert(delta.source_column.clone());
+    } else {
+        removed.remove(&delta.source_column);
+    }
+    Ok(())
+}
+
+fn apply_column_rename(
+    renames: &mut BTreeMap<String, String>,
+    delta: &SchemaDelta,
+    expected_current: Option<&str>,
+    name: Option<&str>,
+) -> Result<(), String> {
+    if renames.get(&delta.source_column).map(String::as_str) != expected_current {
+        return Err("schema history does not match the current project".into());
+    }
+    match name {
+        Some(name) => {
+            renames.insert(delta.source_column.clone(), name.to_owned());
+        }
+        None => {
+            renames.remove(&delta.source_column);
+        }
+    }
+    Ok(())
+}
+
+const EDITOR_CONVERSION_TYPES: &[&str] = &[
+    "boolean",
+    "int64",
+    "uint64",
+    "float64",
+    "string",
+    "categorical",
+    "date",
+    "time",
+    "datetime",
+];
+
+fn validate_type_overrides(
+    headers: &[String],
+    source_types: &[String],
+    overrides: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if headers.len() != source_types.len() {
+        return Err("saved column type conversions do not match the source schema".into());
+    }
+    for (column, kind) in overrides {
+        let Some(index) = headers.iter().position(|name| name == column) else {
+            return Err("saved column type conversions do not match the source schema".into());
+        };
+        if !EDITOR_CONVERSION_TYPES.contains(&kind.as_str()) || source_types[index] == *kind {
+            return Err("saved column type conversions do not match the source schema".into());
+        }
+    }
+    Ok(())
+}
+
+fn apply_type_delta(
+    overrides: &mut BTreeMap<String, String>,
+    delta: &TypeDelta,
+    expected: Option<&str>,
+    value: Option<&str>,
+) -> Result<(), String> {
+    if overrides.get(&delta.source_column).map(String::as_str) != expected {
+        return Err("column type history does not match the current project".into());
+    }
+    match value {
+        Some(value) => {
+            overrides.insert(delta.source_column.clone(), value.to_owned());
+        }
+        None => {
+            overrides.remove(&delta.source_column);
+        }
+    }
+    Ok(())
+}
+
+fn validate_type_history(
+    headers: &[String],
+    source_types: &[String],
+    current: &BTreeMap<String, String>,
+    undo: &[TypeDelta],
+    redo: &[TypeDelta],
+) -> Result<(), String> {
+    if undo.len() > MAX_UNDO || redo.len() > MAX_UNDO {
+        return Err("saved type history exceeds the 100-operation limit".into());
+    }
+    for delta in undo.iter().chain(redo) {
+        if !headers.contains(&delta.source_column)
+            || delta.before == delta.after
+            || [&delta.before, &delta.after]
+                .into_iter()
+                .flatten()
+                .any(|kind| !EDITOR_CONVERSION_TYPES.contains(&kind.as_str()))
+        {
+            return Err("saved type history contains an invalid conversion".into());
+        }
+    }
+    let mut undo_state = current.clone();
+    for delta in undo.iter().rev() {
+        apply_type_delta(
+            &mut undo_state,
+            delta,
+            delta.after.as_deref(),
+            delta.before.as_deref(),
+        )?;
+        validate_type_overrides(headers, source_types, &undo_state)?;
+    }
+    let mut redo_state = current.clone();
+    for delta in redo.iter().rev() {
+        apply_type_delta(
+            &mut redo_state,
+            delta,
+            delta.before.as_deref(),
+            delta.after.as_deref(),
+        )?;
+        validate_type_overrides(headers, source_types, &redo_state)?;
+    }
+    Ok(())
+}
+
+fn conversion_arrow_type(kind: &str, source: &DataType) -> Result<DataType, String> {
+    Ok(match kind {
+        "boolean" => DataType::Boolean,
+        "int64" => DataType::Int64,
+        "uint64" => DataType::UInt64,
+        "float64" => DataType::Float64,
+        "string" => DataType::Utf8,
+        "categorical" => DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        "date" => DataType::Date32,
+        "time" => DataType::Time64(TimeUnit::Nanosecond),
+        "datetime" => DataType::Timestamp(
+            TimeUnit::Nanosecond,
+            match source {
+                DataType::Timestamp(_, timezone) => timezone.clone(),
+                _ => None,
+            },
+        ),
+        _ => return Err(format!("unsupported output type {kind:?}")),
+    })
+}
+
+fn added_column_arrow_type(kind: &str) -> Result<DataType, String> {
+    conversion_arrow_type(kind, &DataType::Null)
+}
+
+fn validate_added_column_name(name: &str, existing: &[String]) -> Result<(), String> {
+    if name.trim().is_empty()
+        || name.len() > 256
+        || name.chars().any(char::is_control)
+        || existing.iter().any(|existing| existing == name)
+    {
+        return Err(
+            "added column names must be nonempty, at most 256 bytes, control-free, and unique"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn write_added_column(
+    rows: usize,
+    source_offset: u64,
+    column: &AddedColumn,
+    overlay: &EditOverlay,
+) -> Result<ArrayRef, String> {
+    let values = (0..rows)
+        .map(|row| {
+            overlay.get(&CellAddress {
+                source_row: source_offset.saturating_add(row as u64),
+                column: column.key(),
+            })
+        })
+        .collect::<Vec<_>>();
+    write_added_values(&column.kind, &values)
+}
+
+fn write_added_values(kind: &str, values: &[Option<&EditedValue>]) -> Result<ArrayRef, String> {
+    macro_rules! typed {
+        ($variant:ident, $array:ty, $convert:expr) => {{
+            let data = values
+                .iter()
+                .map(|value| match value {
+                    None | Some(EditedValue::Null) => Ok(None),
+                    Some(EditedValue::$variant(value)) => ($convert)(value).map(Some),
+                    Some(_) => Err("added-column edit does not match its declared type".to_owned()),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(<$array>::from(data)) as ArrayRef
+        }};
+    }
+    Ok(match kind {
+        "boolean" => typed!(Boolean, BooleanArray, |value: &bool| Ok(*value)),
+        "int64" => typed!(Int64, Int64Array, |value: &i64| Ok(*value)),
+        "uint64" => typed!(UInt64, UInt64Array, |value: &u64| Ok(*value)),
+        "float64" => typed!(Float64, Float64Array, |value: &String| {
+            let parsed = value.parse::<f64>().map_err(|_| "invalid Float64 edit")?;
+            if !parsed.is_finite() {
+                return Err("non-finite Float64 edit".into());
+            }
+            Ok(parsed)
+        }),
+        "string" => {
+            let data = values
+                .iter()
+                .map(|value| match value {
+                    None | Some(EditedValue::Null) => Ok(None),
+                    Some(EditedValue::Text(value)) => Ok(Some(value.clone())),
+                    Some(_) => Err("added-column edit does not match its declared type".to_owned()),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(StringArray::from(data)) as ArrayRef
+        }
+        "categorical" => {
+            let data = values
+                .iter()
+                .map(|value| match value {
+                    None | Some(EditedValue::Null) => Ok(None),
+                    Some(EditedValue::Text(value)) => Ok(Some(value.clone())),
+                    Some(_) => Err("added-column edit does not match its declared type".to_owned()),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut ids = std::collections::HashMap::<String, i32>::new();
+            let mut categories = Vec::<String>::new();
+            let keys = data
+                .iter()
+                .map(|value| {
+                    if let Some(label) = value {
+                        let id = if let Some(id) = ids.get(label) {
+                            *id
+                        } else {
+                            let id = i32::try_from(categories.len())
+                                .map_err(|_| "categorical values exceed Int32 keys")?;
+                            categories.push(label.clone());
+                            ids.insert(label.clone(), id);
+                            id
+                        };
+                        Ok(Some(id))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(
+                DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(keys),
+                    Arc::new(StringArray::from(categories)),
+                )
+                .map_err(|error| error.to_string())?,
+            ) as ArrayRef
+        }
+        "date" => typed!(Temporal, Date32Array, |value: &String| date_days(value)),
+        "time" => typed!(
+            Temporal,
+            Time64NanosecondArray,
+            |value: &String| time_nanos(value)
+        ),
+        "datetime" => typed!(Temporal, TimestampNanosecondArray, |value: &String| {
+            datetime_nanos(value, false)
+        }),
+        _ => return Err(format!("unsupported added column type {kind:?}")),
+    })
+}
+
+#[cfg(test)]
+fn export_edited_copy_with_names(
+    source: &Path,
+    output: &Path,
+    fingerprint: SourceFingerprint,
+    overlay: &EditOverlay,
+    column_renames: &BTreeMap<String, String>,
+    job: &localwright_core::Job,
+    progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let inserted_rows = BTreeMap::new();
+    export_edited_copy_with_schema(
+        EditedExport {
+            source,
+            output,
+            fingerprint,
+            overlay,
+            column_renames,
+            removed_columns: &BTreeSet::new(),
+            column_type_overrides: &BTreeMap::new(),
+            inserted_rows: &inserted_rows,
+            removed_rows: &BTreeSet::new(),
+            added_columns: &[],
+            active_added_columns: &BTreeSet::new(),
+            job,
+        },
+        progress,
+    )
+}
+
+fn export_edited_copy_with_schema(
+    export: EditedExport<'_>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    let EditedExport {
+        source,
+        output,
+        fingerprint,
+        overlay,
+        column_renames,
+        removed_columns,
+        column_type_overrides,
+        inserted_rows,
+        removed_rows,
+        added_columns,
+        active_added_columns,
+        job,
+    } = export;
     if output.as_os_str().is_empty() || output.exists() {
         return Err("choose a new output path that does not already exist".into());
     }
@@ -846,8 +1731,8 @@ fn export_edited_copy(
     let source_meta = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
     if !source_meta.is_file()
         || source_meta.file_type().is_symlink()
-        || source_meta.len() != expected_size
-        || modified_nanos(source)? != expected_modified
+        || source_meta.len() != fingerprint.size
+        || modified_nanos(source)? != fingerprint.modified_at_nanos
     {
         return Err("source changed or is not a regular file; reload before exporting".into());
     }
@@ -871,23 +1756,68 @@ fn export_edited_copy(
         .iter()
         .map(|field| field.name().clone())
         .collect::<Vec<_>>();
-    if overlay.values.keys().any(|address| {
-        address.source_row >= total_rows as u64 || !headers.contains(&address.column)
-    }) {
+    let source_types = types
+        .iter()
+        .map(|kind| (*kind).to_owned())
+        .collect::<Vec<_>>();
+    validate_type_overrides(&headers, &source_types, column_type_overrides)?;
+    let output_names = validate_column_schema(&headers, column_renames, removed_columns)?;
+    let output_indices = (0..headers.len())
+        .filter(|index| !removed_columns.contains(&headers[*index]))
+        .collect::<Vec<_>>();
+    if total_rows as u64 >= INSERTED_ROW_ID
+        || inserted_rows.len() > MAX_INSERTED_ROWS
+        || inserted_rows
+            .iter()
+            .any(|(id, values)| *id & INSERTED_ROW_ID == 0 || values.len() != headers.len())
+        || removed_rows.iter().any(|row| {
+            (*row & INSERTED_ROW_ID == 0 && *row >= total_rows as u64)
+                || (*row & INSERTED_ROW_ID != 0 && !inserted_rows.contains_key(row))
+        })
+        || overlay.values.keys().any(|address| {
+            (address.source_row >= total_rows as u64
+                && !inserted_rows.contains_key(&address.source_row))
+                || (!headers.contains(&address.column)
+                    && !added_columns
+                        .iter()
+                        .any(|column| column.key() == address.column))
+        })
+    {
         return Err("edit overlay contains a row or column outside this source".into());
     }
-    let output_fields = input_schema
-        .fields()
+    let output_fields = output_indices
         .iter()
-        .zip(&types)
-        .map(|(field, kind)| {
-            let target = arrow_editor_type(kind, field.data_type())?;
+        .map(|index| {
+            let field = input_schema.field(*index);
+            let kind = column_type_overrides
+                .get(&headers[*index])
+                .map_or(types[*index], String::as_str);
+            let target = conversion_arrow_type(kind, field.data_type())?;
             Ok::<Field, String>(
-                Field::new(field.name(), target, field.is_nullable())
+                Field::new(&output_names[*index], target, field.is_nullable())
                     .with_metadata(field.metadata().clone()),
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let mut output_fields = output_fields;
+    let active_added = added_columns
+        .iter()
+        .filter(|column| active_added_columns.contains(&column.id))
+        .collect::<Vec<_>>();
+    let mut output_names_seen = output_fields
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<BTreeSet<_>>();
+    for column in &active_added {
+        if !output_names_seen.insert(column.name.clone()) {
+            return Err("added column names must be unique in the exported schema".into());
+        }
+        output_fields.push(Field::new(
+            &column.name,
+            added_column_arrow_type(&column.kind)?,
+            true,
+        ));
+    }
     let output_schema = Arc::new(Schema::new_with_metadata(
         output_fields,
         input_schema.metadata().clone(),
@@ -910,22 +1840,77 @@ fn export_edited_copy(
     for batch in reader {
         job.check().map_err(|error| error.to_string())?;
         let batch = batch.map_err(|error| error.to_string())?;
-        let mut arrays = Vec::with_capacity(headers.len());
-        for index in 0..headers.len() {
-            arrays.push(write_edited_column(
-                &batch.column(index).clone(),
-                types[index],
-                &headers[index],
+        let mut arrays = Vec::with_capacity(output_indices.len());
+        for index in &output_indices {
+            let edited = write_edited_column(
+                &batch.column(*index).clone(),
+                types[*index],
+                &headers[*index],
                 source_offset as u64,
                 overlay,
-                input_schema.field(index).is_nullable(),
+                input_schema.field(*index).is_nullable(),
+            )?;
+            let target = output_schema.field(arrays.len()).data_type();
+            // Arrow dictionary keys are category indices, not the semantic
+            // values. Decode categorical labels before any conversion to a
+            // non-categorical type, otherwise e.g. `alpha` can silently cast
+            // as integer key 0 instead of failing validation.
+            let semantic_values = if matches!(edited.data_type(), DataType::Dictionary(_, _))
+                && !matches!(target, DataType::Dictionary(_, _))
+            {
+                arrow_cast::cast(edited.as_ref(), &DataType::Utf8).map_err(|error| {
+                    format!(
+                        "could not decode categorical column {:?}: {error}",
+                        headers[*index]
+                    )
+                })?
+            } else {
+                edited
+            };
+            let source_null_count = semantic_values.null_count();
+            let converted = if semantic_values.data_type() == target {
+                semantic_values
+            } else {
+                arrow_cast::cast(semantic_values.as_ref(), target).map_err(|error| {
+                    format!(
+                        "could not safely convert column {:?}: {error}",
+                        headers[*index]
+                    )
+                })?
+            };
+            if converted.null_count() > source_null_count {
+                return Err(format!(
+                    "type conversion for column {:?} would turn invalid values into nulls",
+                    headers[*index]
+                ));
+            }
+            arrays.push(converted);
+        }
+        for column in &active_added {
+            arrays.push(write_added_column(
+                batch.num_rows(),
+                source_offset as u64,
+                column,
+                overlay,
             )?);
         }
         let transformed = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
             .map_err(|error| error.to_string())?;
-        writer
-            .write(&transformed)
-            .map_err(|error| error.to_string())?;
+        let keep = (0..batch.num_rows())
+            .map(|row| !removed_rows.contains(&((source_offset + row) as u64)))
+            .collect::<Vec<_>>();
+        if keep.iter().any(|keep| !*keep) {
+            let filtered =
+                arrow_select::filter::filter_record_batch(&transformed, &BooleanArray::from(keep))
+                    .map_err(|error| error.to_string())?;
+            if filtered.num_rows() > 0 {
+                writer.write(&filtered).map_err(|error| error.to_string())?;
+            }
+        } else {
+            writer
+                .write(&transformed)
+                .map_err(|error| error.to_string())?;
+        }
         source_offset = source_offset.saturating_add(batch.num_rows());
         job.progress(source_offset as u64, total_rows as u64);
         progress(source_offset as u64, total_rows as u64);
@@ -942,13 +1927,111 @@ fn export_edited_copy(
     if source_offset != total_rows {
         return Err("source row count changed during export".into());
     }
+    let active_inserted = inserted_rows
+        .iter()
+        .filter(|(id, _)| !removed_rows.contains(*id))
+        .collect::<Vec<_>>();
+    if !active_inserted.is_empty() {
+        job.check().map_err(|error| error.to_string())?;
+        let mut arrays = Vec::with_capacity(output_indices.len());
+        for index in &output_indices {
+            let source_name = &headers[*index];
+            let values = active_inserted
+                .iter()
+                .map(|(id, base)| {
+                    let value = overlay
+                        .get(&CellAddress {
+                            source_row: **id,
+                            column: source_name.clone(),
+                        })
+                        .unwrap_or(&base[*index]);
+                    match value {
+                        EditedValue::Null => Ok(None),
+                        EditedValue::Boolean(value) => Ok(Some(value.to_string())),
+                        EditedValue::Int64(value) => Ok(Some(value.to_string())),
+                        EditedValue::UInt64(value) => Ok(Some(value.to_string())),
+                        EditedValue::Float64(value) => Ok(Some(value.clone())),
+                        EditedValue::Text(value) | EditedValue::Temporal(value) => {
+                            Ok(Some(value.clone()))
+                        }
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let text = StringArray::from(values);
+            let source_null_count = text.null_count();
+            let target = output_schema.field(arrays.len()).data_type();
+            let converted = if let DataType::Dictionary(key, value) = target {
+                if key.as_ref() != &DataType::Int32 || value.as_ref() != &DataType::Utf8 {
+                    return Err(format!(
+                        "unsupported inserted dictionary type for {source_name:?}"
+                    ));
+                }
+                let mut ids = std::collections::HashMap::<String, i32>::new();
+                let mut categories = Vec::<String>::new();
+                let keys = (0..text.len())
+                    .map(|row| {
+                        if text.is_null(row) {
+                            Ok(None)
+                        } else {
+                            let label = text.value(row).to_owned();
+                            let id = if let Some(id) = ids.get(&label) {
+                                *id
+                            } else {
+                                let id = i32::try_from(categories.len())
+                                    .map_err(|_| "inserted categorical values exceed Int32 keys")?;
+                                categories.push(label.clone());
+                                ids.insert(label, id);
+                                id
+                            };
+                            Ok(Some(id))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Arc::new(
+                    DictionaryArray::<Int32Type>::try_new(
+                        Int32Array::from(keys),
+                        Arc::new(StringArray::from(categories)),
+                    )
+                    .map_err(|error| error.to_string())?,
+                ) as ArrayRef
+            } else if target == &DataType::Utf8 {
+                Arc::new(text) as ArrayRef
+            } else {
+                arrow_cast::cast(&text, target).map_err(|error| {
+                    format!("could not encode inserted row for column {source_name:?}: {error}")
+                })?
+            };
+            if converted.null_count() > source_null_count {
+                return Err(format!(
+                    "conversion for inserted values in {source_name:?} would turn invalid values into nulls"
+                ));
+            }
+            arrays.push(converted);
+        }
+        for column in &active_added {
+            let data = active_inserted
+                .iter()
+                .map(|(id, _)| {
+                    overlay.get(&CellAddress {
+                        source_row: **id,
+                        column: column.key(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            arrays.push(write_added_values(&column.kind, &data)?);
+        }
+        let batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+            .map_err(|error| error.to_string())?;
+        writer.write(&batch).map_err(|error| error.to_string())?;
+        progress(total_rows as u64, total_rows as u64);
+    }
     writer.close().map_err(|error| error.to_string())?;
     job.check().map_err(|error| error.to_string())?;
     if fs::metadata(source)
         .map_err(|error| error.to_string())?
         .len()
-        != expected_size
-        || modified_nanos(source)? != expected_modified
+        != fingerprint.size
+        || modified_nanos(source)? != fingerprint.modified_at_nanos
     {
         return Err("source changed while exporting; output was not published".into());
     }
@@ -969,6 +2052,14 @@ fn json_from_edit(value: &EditedValue) -> Value {
     }
 }
 
+fn display_row_identity(id: u64) -> String {
+    if id & INSERTED_ROW_ID != 0 {
+        format!("new row {}", (id & !INSERTED_ROW_ID).saturating_add(1))
+    } else {
+        format!("source row {}", id.saturating_add(1))
+    }
+}
+
 fn display(value: &Value, kind: &str) -> String {
     if value.is_null() {
         return "(null)".into();
@@ -982,12 +2073,157 @@ fn display(value: &Value, kind: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn load_report(source: PathBuf, offset: usize) -> Result<Page, String> {
+fn selection_bounds(
+    anchor: (usize, usize),
+    endpoint: (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    (
+        (anchor.0.min(endpoint.0), anchor.1.min(endpoint.1)),
+        (anchor.0.max(endpoint.0), anchor.1.max(endpoint.1)),
+    )
+}
+
+fn clipboard_cell(value: &Value, kind: &str) -> String {
+    if value.is_null() {
+        return "\\N".into();
+    }
+    let text = display(value, kind);
+    if matches!(kind, "string" | "categorical") && text.starts_with('\\') {
+        format!("\\{text}")
+    } else {
+        text
+    }
+}
+
+fn encode_selection(
+    page: &Page,
+    anchor: (usize, usize),
+    endpoint: (usize, usize),
+) -> Result<String, String> {
+    let (start, end) = selection_bounds(anchor, endpoint);
+    if end.0 >= page.rows.len() || end.1 >= page.headers.len() {
+        return Err("selection is outside the loaded page".into());
+    }
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .from_writer(Vec::new());
+    for row in start.0..=end.0 {
+        let cells = (start.1..=end.1)
+            .map(|column| clipboard_cell(&page.rows[row][column], &page.types[column]))
+            .collect::<Vec<_>>();
+        writer
+            .write_record(cells)
+            .map_err(|error| error.to_string())?;
+    }
+    let bytes = writer.into_inner().map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn decode_clipboard_cell(value: &str, kind: &str, nullable: bool) -> Result<EditedValue, String> {
+    if value == "\\N" {
+        return if nullable {
+            Ok(EditedValue::Null)
+        } else {
+            Err("clipboard contains null for a non-nullable column".into())
+        };
+    }
+    let value = if matches!(kind, "string" | "categorical") && value.starts_with("\\\\") {
+        &value[1..]
+    } else {
+        value
+    };
+    typed_value_from_input(value, kind, nullable)
+}
+
+fn parse_clipboard_table(value: &str) -> Result<Vec<Vec<String>>, String> {
+    const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+    const MAX_CLIPBOARD_CELLS: usize = 10_000;
+    if value.len() > MAX_CLIPBOARD_BYTES {
+        return Err("clipboard input is limited to 1 MiB".into());
+    }
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .flexible(false)
+        .from_reader(value.as_bytes());
+    let mut table = Vec::new();
+    let mut width = None;
+    let mut cells = 0usize;
+    for record in reader.records() {
+        let record = record.map_err(|error| format!("invalid tabular clipboard data: {error}"))?;
+        if record.is_empty() {
+            continue;
+        }
+        if width.is_some_and(|width| width != record.len()) {
+            return Err("clipboard rows must have the same number of columns".into());
+        }
+        width = Some(record.len());
+        cells = cells.saturating_add(record.len());
+        if cells > MAX_CLIPBOARD_CELLS {
+            return Err("clipboard input is limited to 10,000 cells".into());
+        }
+        table.push(record.iter().map(str::to_owned).collect());
+    }
+    if table.is_empty() {
+        return Err("clipboard does not contain a table".into());
+    }
+    Ok(table)
+}
+
+fn apply_clipboard_table(
+    page: &mut Page,
+    overlay: &mut EditOverlay,
+    start: (usize, usize),
+    table: &[Vec<String>],
+) -> Result<usize, String> {
+    if table.is_empty() || table.iter().any(Vec::is_empty) {
+        return Err("clipboard does not contain a rectangular table".into());
+    }
+    let width = table[0].len();
+    if table.iter().any(|row| row.len() != width)
+        || start.0.saturating_add(table.len()) > page.rows.len()
+        || start.1.saturating_add(width) > page.headers.len()
+    {
+        return Err("clipboard table does not fit within the loaded page".into());
+    }
+
+    // Validate every value and build a candidate overlay first. Invalid cells or
+    // resource-limit failures leave both the visible page and project unchanged.
+    let mut changes = Vec::new();
+    for (row_offset, cells) in table.iter().enumerate() {
+        for (column_offset, value) in cells.iter().enumerate() {
+            let row = start.0 + row_offset;
+            let column = start.1 + column_offset;
+            let parsed = decode_clipboard_cell(value, &page.types[column], page.nullable[column])?;
+            changes.push((
+                row,
+                column,
+                CellAddress {
+                    source_row: page.source_row_indices[row],
+                    column: page.column_keys[column].clone(),
+                },
+                parsed,
+            ));
+        }
+    }
+    let mut candidate = overlay.clone();
+    for (_, _, address, value) in &changes {
+        candidate.set(address.clone(), value.clone())?;
+    }
+    for (row, column, _, value) in &changes {
+        page.rows[*row][*column] = json_from_edit(value);
+    }
+    *overlay = candidate;
+    Ok(changes.len())
+}
+
+fn load_report(source: PathBuf, offset: usize, query: &ViewQuery) -> Result<Page, String> {
     let outcome = data_studio::handle(
         localwright_core::Request {
             operation: "inspect-table".into(),
             input: source,
-            parameter: serde_json::json!({"offset": offset, "limit": PAGE_ROWS}).to_string(),
+            parameter: query.parameter(offset)?,
             ..localwright_core::Request::default()
         },
         localwright_core::Job::new(),
@@ -996,13 +2232,14 @@ fn load_report(source: PathBuf, offset: usize) -> Result<Page, String> {
     Page::from_report(&outcome.preview)
 }
 
-fn page_load_task(source: PathBuf, offset: usize) -> Task<Message> {
+fn page_load_task(source: PathBuf, offset: usize, query: ViewQuery) -> Task<Message> {
     let (sender, receiver) = futures::channel::mpsc::unbounded();
     let error_sender = sender.clone();
     let spawn = std::thread::Builder::new()
         .name("data-studio-editor-page".into())
         .spawn(move || {
-            let _ = sender.unbounded_send(Message::PageLoaded(load_report(source, offset)));
+            let page = load_report(source, offset, &query).map(|page| (Box::new(page), query));
+            let _ = sender.unbounded_send(Message::PageLoaded(page));
         });
     if let Err(error) = spawn {
         let _ = error_sender.unbounded_send(Message::PageLoaded(Err(format!(
@@ -1032,7 +2269,11 @@ impl Editor {
         let page = Page {
             offset: 0,
             total: 0,
+            query_total: 0,
+            source_total: 0,
+            source_row_indices: Vec::new(),
             headers: Vec::new(),
+            column_keys: Vec::new(),
             types: Vec::new(),
             nullable: Vec::new(),
             rows: Vec::new(),
@@ -1062,17 +2303,98 @@ impl Editor {
         } else {
             None
         };
+        let active_query = pending_project
+            .as_ref()
+            .and_then(|project| project.view_query.clone())
+            .unwrap_or_default();
+        let column_renames = pending_project
+            .as_ref()
+            .map(|project| project.column_renames.clone())
+            .unwrap_or_default();
+        let column_rename_undo = pending_project
+            .as_ref()
+            .map(|project| project.column_rename_undo.clone())
+            .unwrap_or_default();
+        let column_rename_redo = pending_project
+            .as_ref()
+            .map(|project| project.column_rename_redo.clone())
+            .unwrap_or_default();
+        let removed_columns = pending_project
+            .as_ref()
+            .map(|project| project.removed_columns.clone())
+            .unwrap_or_default();
+        let column_type_overrides = pending_project
+            .as_ref()
+            .map(|project| project.column_type_overrides.clone())
+            .unwrap_or_default();
+        let added_columns = pending_project
+            .as_ref()
+            .map(|project| project.added_columns.clone())
+            .unwrap_or_default();
+        let active_added_columns = pending_project
+            .as_ref()
+            .map(|project| project.active_added_columns.clone())
+            .unwrap_or_default();
+        let added_column_undo = pending_project
+            .as_ref()
+            .map(|project| project.added_column_undo.clone())
+            .unwrap_or_default();
+        let added_column_redo = pending_project
+            .as_ref()
+            .map(|project| project.added_column_redo.clone())
+            .unwrap_or_default();
+        let next_added_column_id = pending_project
+            .as_ref()
+            .map(|project| project.next_added_column_id)
+            .unwrap_or(0);
+        let type_undo = pending_project
+            .as_ref()
+            .map(|project| project.type_undo.clone())
+            .unwrap_or_default();
+        let type_redo = pending_project
+            .as_ref()
+            .map(|project| project.type_redo.clone())
+            .unwrap_or_default();
         Ok(Self {
             source,
             page,
+            source_headers: Vec::new(),
+            source_types: Vec::new(),
+            source_nullable: Vec::new(),
             base_rows: Vec::new(),
+            base_source_row_indices: Vec::new(),
             overlay: EditOverlay::default(),
             pending_project,
+            active_query: active_query.clone(),
+            draft_query: active_query,
             selected: None,
+            selection_anchor: None,
+            extend_selection: false,
             draft: String::new(),
             status: "Source is read-only; edits are stored in a versioned sidecar project.".into(),
             project_path: sidecar,
             destination: destination.to_string_lossy().into_owned(),
+            rename_draft: String::new(),
+            column_renames,
+            column_rename_undo,
+            column_rename_redo,
+            removed_columns,
+            column_type_overrides,
+            type_undo,
+            type_redo,
+            inserted_rows: BTreeMap::new(),
+            removed_rows: BTreeSet::new(),
+            row_undo: Vec::new(),
+            row_redo: Vec::new(),
+            next_insert_id: 0,
+            added_columns,
+            active_added_columns,
+            added_column_undo,
+            added_column_redo,
+            next_added_column_id,
+            added_column_name: String::new(),
+            added_column_type: "string".into(),
+            type_draft: "string".into(),
             saved_source_size: metadata.len(),
             saved_source_modified_nanos: modified,
             export_job: None,
@@ -1081,10 +2403,32 @@ impl Editor {
     }
 
     fn apply_overlay_to_page(&mut self) {
+        self.page.headers.clone_from(&self.source_headers);
+        self.page.column_keys.clone_from(&self.source_headers);
+        self.page.types.clone_from(&self.source_types);
+        self.page.nullable.clone_from(&self.source_nullable);
         self.page.rows.clone_from(&self.base_rows);
+        self.page
+            .source_row_indices
+            .clone_from(&self.base_source_row_indices);
+        for added in self
+            .added_columns
+            .iter()
+            .filter(|column| self.active_added_columns.contains(&column.id))
+        {
+            self.page.headers.push(added.name.clone());
+            self.page.column_keys.push(added.key());
+            self.page.types.push(added.kind.clone());
+            self.page.nullable.push(true);
+            for row in &mut self.page.rows {
+                row.push(Value::Null);
+            }
+        }
         for (row_index, row) in self.page.rows.iter_mut().enumerate() {
-            let source_row = self.page.offset.saturating_add(row_index) as u64;
-            for (column_index, column) in self.page.headers.iter().enumerate() {
+            let Some(source_row) = self.page.source_row_indices.get(row_index).copied() else {
+                continue;
+            };
+            for (column_index, column) in self.page.column_keys.iter().enumerate() {
                 let address = CellAddress {
                     source_row,
                     column: column.clone(),
@@ -1096,6 +2440,112 @@ impl Editor {
                 }
             }
         }
+        self.page.total = self.page.query_total;
+        if self.active_query.is_empty()
+            && self.page.offset.saturating_add(self.base_rows.len()) == self.page.query_total
+        {
+            for (id, values) in &self.inserted_rows {
+                let mut row = values.iter().map(json_from_edit).collect::<Vec<_>>();
+                for _ in self.source_headers.len()..self.page.column_keys.len() {
+                    row.push(Value::Null);
+                }
+                for (column_index, column) in self.page.column_keys.iter().enumerate() {
+                    if let Some(value) = self.overlay.get(&CellAddress {
+                        source_row: *id,
+                        column: column.clone(),
+                    }) {
+                        row[column_index] = json_from_edit(value);
+                    }
+                }
+                self.page.rows.push(row);
+                self.page.source_row_indices.push(*id);
+            }
+            self.page.total = self
+                .page
+                .query_total
+                .saturating_add(self.inserted_rows.len());
+        }
+    }
+
+    fn commit_row_state(&mut self, delta: RowDelta, undo: bool) {
+        let removed = if undo {
+            delta.before_removed
+        } else {
+            delta.after_removed
+        };
+        if removed {
+            self.removed_rows.insert(delta.id);
+        } else {
+            self.removed_rows.remove(&delta.id);
+        }
+        self.apply_overlay_to_page();
+    }
+
+    fn apply_row_change(&mut self, delta: RowDelta) -> Result<(), String> {
+        let exists = if delta.id & INSERTED_ROW_ID != 0 {
+            self.inserted_rows.contains_key(&delta.id)
+        } else {
+            delta.id < self.page.source_total as u64
+        };
+        if !exists {
+            return Err("row change refers to an unknown stable row identity".into());
+        }
+        if self.row_undo.len() >= MAX_ROW_HISTORY {
+            return Err(
+                "row history is limited to 100 changes; save and start a new editing session"
+                    .into(),
+            );
+        }
+        self.commit_row_state(delta.clone(), false);
+        self.row_undo.push(delta);
+        self.row_redo.clear();
+        Ok(())
+    }
+
+    fn apply_added_column_state(&mut self, delta: &AddedColumnDelta, undo: bool) {
+        let active = if undo {
+            delta.before_active
+        } else {
+            delta.after_active
+        };
+        if active {
+            self.active_added_columns.insert(delta.id);
+        } else {
+            self.active_added_columns.remove(&delta.id);
+            let key = self
+                .added_columns
+                .iter()
+                .find(|column| column.id == delta.id)
+                .map(AddedColumn::key);
+            if self.selected.is_some_and(|(_, column)| {
+                key.as_deref() == self.page.column_keys.get(column).map(String::as_str)
+            }) {
+                self.selected = None;
+                self.selection_anchor = None;
+                self.draft.clear();
+            }
+        }
+        self.apply_overlay_to_page();
+    }
+
+    fn validate_source_schema(
+        &self,
+        renames: &BTreeMap<String, String>,
+        removed: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let names = validate_column_schema(&self.source_headers, renames, removed)?;
+        let active_names = self
+            .added_columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect::<BTreeSet<_>>();
+        if names
+            .iter()
+            .any(|name| active_names.contains(name.as_str()))
+        {
+            return Err("source and added output column names must be unique".into());
+        }
+        Ok(names)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1108,19 +2558,573 @@ impl Editor {
                     .and_then(|values| values.get(column))
                 {
                     self.selected = Some((row, column));
+                    if !self.extend_selection || self.selection_anchor.is_none() {
+                        self.selection_anchor = Some((row, column));
+                    }
                     self.draft = display(value, &self.page.types[column]);
+                    let source_name = &self.page.column_keys[column];
+                    self.rename_draft = self
+                        .column_renames
+                        .get(source_name)
+                        .cloned()
+                        .unwrap_or_else(|| self.page.headers[column].clone());
+                    self.type_draft = self
+                        .column_type_overrides
+                        .get(source_name)
+                        .cloned()
+                        .unwrap_or_else(|| self.page.types[column].clone());
                 }
+            }
+            Message::ToggleRangeSelection => {
+                self.extend_selection = !self.extend_selection;
+                if let Some(selected) = self.selected {
+                    self.selection_anchor = Some(selected);
+                }
+                self.status = if self.extend_selection {
+                    "Range selection enabled: click another cell to extend the rectangle.".into()
+                } else {
+                    "Range selection disabled.".into()
+                };
+            }
+            Message::CopySelection => {
+                if let (Some(anchor), Some(endpoint)) = (self.selection_anchor, self.selected) {
+                    match encode_selection(&self.page, anchor, endpoint) {
+                        Ok(contents) => {
+                            return iced::clipboard::write(contents)
+                                .map(|_: ()| Message::ClipboardWritten);
+                        }
+                        Err(error) => self.status = format!("Could not copy selection: {error}"),
+                    }
+                } else {
+                    self.status = "Select one cell or a range before copying.".into();
+                }
+            }
+            Message::PasteSelection => return iced::clipboard::read().map(Message::ClipboardRead),
+            Message::ClipboardRead(contents) => {
+                match contents
+                    .ok_or_else(|| "clipboard does not contain text".to_owned())
+                    .and_then(|contents| parse_clipboard_table(&contents))
+                    .and_then(|table| {
+                        let start = self
+                            .selection_anchor
+                            .zip(self.selected)
+                            .map(|(anchor, endpoint)| selection_bounds(anchor, endpoint).0)
+                            .ok_or_else(|| "select a destination cell before pasting".to_owned())?;
+                        apply_clipboard_table(&mut self.page, &mut self.overlay, start, &table)
+                    }) {
+                    Ok(count) => {
+                        self.status = format!(
+                            "Pasted {count} typed cells atomically. Undo reverses cell edits individually."
+                        );
+                    }
+                    Err(error) => self.status = format!("Clipboard paste was rejected: {error}"),
+                }
+            }
+            Message::ClipboardWritten => {
+                self.status = "Selection copied as typed tab-separated text.".into()
             }
             Message::Draft(value) => self.draft = value,
             Message::Destination(value) => self.destination = value,
+            Message::RenameDraft(value) => self.rename_draft = value,
+            Message::TypeDraft(value) => self.type_draft = value,
+            Message::AddedColumnName(value) => self.added_column_name = value,
+            Message::AddedColumnType(value) => self.added_column_type = value,
+            Message::AddColumn => {
+                if self.source_headers.is_empty() {
+                    self.status =
+                        "Wait for the source schema to load before adding a column.".into();
+                    return Task::none();
+                }
+                let name = self.added_column_name.trim().to_owned();
+                let kind = self.added_column_type.trim().to_ascii_lowercase();
+                let mut existing = match self
+                    .validate_source_schema(&self.column_renames, &self.removed_columns)
+                {
+                    Ok(names) => names,
+                    Err(error) => {
+                        self.status = error;
+                        return Task::none();
+                    }
+                };
+                existing.extend(self.added_columns.iter().map(|column| column.name.clone()));
+                let validation = validate_added_column_name(&name, &existing)
+                    .and_then(|()| added_column_arrow_type(&kind).map(|_| ()))
+                    .and_then(|()| {
+                        if self.added_columns.len() >= MAX_ADDED_COLUMNS {
+                            Err(format!("Added columns are limited to {MAX_ADDED_COLUMNS} per project."))
+                        } else if self.added_column_undo.len() >= MAX_COLUMN_HISTORY {
+                            Err("Added-column history is limited to 100 changes; save and start a new editing session.".into())
+                        } else if self.added_columns.iter().any(|column| {
+                            self.active_added_columns.contains(&column.id) && column.name == name
+                        }) {
+                            Err("added column names must be unique".into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                match validation {
+                    Err(error) => self.status = error,
+                    Ok(()) => {
+                        let id = self.next_added_column_id;
+                        if id >= INSERTED_ROW_ID {
+                            self.status = "Added-column identity space is exhausted.".into();
+                            return Task::none();
+                        }
+                        let column = AddedColumn {
+                            id,
+                            name: name.clone(),
+                            kind,
+                        };
+                        if self.source_headers.contains(&column.key()) {
+                            self.status =
+                                "Could not allocate a stable added-column identity.".into();
+                            return Task::none();
+                        }
+                        self.next_added_column_id += 1;
+                        self.added_columns.push(column);
+                        let delta = AddedColumnDelta {
+                            id,
+                            before_active: false,
+                            after_active: true,
+                        };
+                        self.apply_added_column_state(&delta, false);
+                        self.added_column_undo.push(delta);
+                        self.added_column_redo.clear();
+                        self.added_column_name.clear();
+                        self.status = format!("Added nullable {:?} column {:?}; existing and inserted rows start null. Added columns are not available in filtering or sorting yet.", self.added_columns.last().map_or("string", |column| column.kind.as_str()), name);
+                    }
+                }
+            }
+            Message::UndoAddedColumn => {
+                if let Some(delta) = self.added_column_undo.pop() {
+                    self.apply_added_column_state(&delta, true);
+                    self.added_column_redo.push(delta);
+                    self.status = "Last added-column change undone.".into();
+                }
+            }
+            Message::RedoAddedColumn => {
+                if let Some(delta) = self.added_column_redo.pop() {
+                    self.apply_added_column_state(&delta, false);
+                    self.added_column_undo.push(delta);
+                    self.status = "Added-column change restored.".into();
+                }
+            }
+            Message::ConvertColumn => {
+                if let Some((_, column)) = self.selected {
+                    if self.page.column_keys[column].starts_with(ADDED_COLUMN_PREFIX) {
+                        self.status =
+                            "Added-column types are fixed when the nullable column is created."
+                                .into();
+                        return Task::none();
+                    }
+                    let source_name = self.page.column_keys[column].clone();
+                    let requested = self.type_draft.trim().to_ascii_lowercase();
+                    if !EDITOR_CONVERSION_TYPES.contains(&requested.as_str()) {
+                        self.status = format!(
+                            "Output type must be one of: {}.",
+                            EDITOR_CONVERSION_TYPES.join(", ")
+                        );
+                    } else {
+                        let source_type = &self.page.types[column];
+                        let before = self.column_type_overrides.get(&source_name).cloned();
+                        let after = (requested != *source_type).then(|| requested.clone());
+                        if before != after {
+                            let delta = TypeDelta {
+                                source_column: source_name.clone(),
+                                before,
+                                after: after.clone(),
+                            };
+                            let mut candidate = self.column_type_overrides.clone();
+                            let result = apply_type_delta(
+                                &mut candidate,
+                                &delta,
+                                delta.before.as_deref(),
+                                delta.after.as_deref(),
+                            )
+                            .and_then(|()| {
+                                validate_type_overrides(
+                                    &self.page.headers,
+                                    &self.page.types,
+                                    &candidate,
+                                )
+                            });
+                            match result {
+                                Ok(()) => {
+                                    self.column_type_overrides = candidate;
+                                    self.type_undo.push(delta);
+                                    if self.type_undo.len() > MAX_UNDO {
+                                        self.type_undo.remove(0);
+                                    }
+                                    self.type_redo.clear();
+                                    self.status = format!(
+                                        "Output conversion for {source_name:?} is set to {requested}; every batch will be safely validated during export."
+                                    );
+                                }
+                                Err(error) => self.status = error,
+                            }
+                        }
+                    }
+                }
+            }
+            Message::UndoType => {
+                if let Some(delta) = self.type_undo.pop() {
+                    let mut candidate = self.column_type_overrides.clone();
+                    let result = apply_type_delta(
+                        &mut candidate,
+                        &delta,
+                        delta.after.as_deref(),
+                        delta.before.as_deref(),
+                    )
+                    .and_then(|()| {
+                        validate_type_overrides(&self.page.headers, &self.page.types, &candidate)
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.column_type_overrides = candidate;
+                            self.type_redo.push(delta);
+                            self.status = "Last column type conversion undone.".into();
+                        }
+                        Err(error) => {
+                            self.type_undo.push(delta);
+                            self.status = format!("Could not undo type conversion: {error}");
+                        }
+                    }
+                }
+            }
+            Message::RedoType => {
+                if let Some(delta) = self.type_redo.pop() {
+                    let mut candidate = self.column_type_overrides.clone();
+                    let result = apply_type_delta(
+                        &mut candidate,
+                        &delta,
+                        delta.before.as_deref(),
+                        delta.after.as_deref(),
+                    )
+                    .and_then(|()| {
+                        validate_type_overrides(&self.page.headers, &self.page.types, &candidate)
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.column_type_overrides = candidate;
+                            self.type_undo.push(delta);
+                            self.status = "Column type conversion restored.".into();
+                        }
+                        Err(error) => {
+                            self.type_redo.push(delta);
+                            self.status = format!("Could not redo type conversion: {error}");
+                        }
+                    }
+                }
+            }
+            Message::InsertRow => {
+                if self.page.headers.is_empty() {
+                    self.status =
+                        "Wait for the source schema to load before inserting a row.".into();
+                } else if !self.active_query.is_empty() {
+                    self.status = "Clear filtering and sorting before inserting a row.".into();
+                } else if self.page.offset.saturating_add(self.base_rows.len())
+                    != self.page.query_total
+                {
+                    self.status = "Go to the final source page before inserting a row.".into();
+                } else if self.inserted_rows.len() >= MAX_INSERTED_ROWS {
+                    self.status = format!(
+                        "Inserted rows are limited to {MAX_INSERTED_ROWS} per edit project."
+                    );
+                } else if self.page.source_total as u64 >= INSERTED_ROW_ID {
+                    self.status =
+                        "Source row identity space is exhausted; insertion is unavailable.".into();
+                } else if self.page.nullable.iter().any(|nullable| !nullable) {
+                    self.status = "A blank row can be inserted only when every source column is nullable. Non-nullable defaults are not guessed.".into();
+                } else if self.row_undo.len() >= MAX_ROW_HISTORY {
+                    self.status = "Row history is limited to 100 changes; save and start a new editing session.".into();
+                } else if self.next_insert_id >= INSERTED_ROW_ID {
+                    self.status = "Inserted-row identity space is exhausted.".into();
+                } else {
+                    let id = INSERTED_ROW_ID | self.next_insert_id;
+                    self.next_insert_id += 1;
+                    let values = vec![EditedValue::Null; self.source_headers.len()];
+                    self.inserted_rows.insert(id, values);
+                    let delta = RowDelta {
+                        id,
+                        before_removed: true,
+                        after_removed: false,
+                    };
+                    match self.apply_row_change(delta) {
+                        Ok(()) => {
+                            self.selected = Some((self.page.rows.len() - 1, 0));
+                            self.status = "Inserted a blank row at the end; its fields are null until edited. Row undo/redo preserves its identity.".into();
+                        }
+                        Err(error) => {
+                            self.inserted_rows.remove(&id);
+                            self.status = error;
+                        }
+                    }
+                }
+            }
+            Message::RemoveRow => {
+                if let Some((row, _)) = self.selected {
+                    if let Some(id) = self.page.source_row_indices.get(row).copied() {
+                        let was_removed = self.removed_rows.contains(&id);
+                        let delta = RowDelta {
+                            id,
+                            before_removed: was_removed,
+                            after_removed: !was_removed,
+                        };
+                        match self.apply_row_change(delta) {
+                            Ok(()) => {
+                                self.status = if was_removed {
+                                    format!(
+                                        "{} restored for the exported copy.",
+                                        display_row_identity(id)
+                                    )
+                                } else {
+                                    format!("{} is marked for removal from new exports; source remains unchanged.", display_row_identity(id))
+                                };
+                            }
+                            Err(error) => self.status = error,
+                        }
+                    }
+                }
+            }
+            Message::UndoRow => {
+                if let Some(delta) = self.row_undo.pop() {
+                    self.commit_row_state(delta.clone(), true);
+                    self.row_redo.push(delta);
+                    self.status =
+                        "Last row insertion/removal undone; stable row identities are retained."
+                            .into();
+                }
+            }
+            Message::RedoRow => {
+                if let Some(delta) = self.row_redo.pop() {
+                    self.commit_row_state(delta.clone(), false);
+                    self.row_undo.push(delta);
+                    self.status = "Row insertion/removal restored.".into();
+                }
+            }
+            Message::RenameColumn => {
+                if let Some((_, column)) = self.selected {
+                    if self.page.column_keys[column].starts_with(ADDED_COLUMN_PREFIX) {
+                        self.status = "Added-column renaming is not yet supported.".into();
+                        return Task::none();
+                    }
+                    let source_name = self.page.column_keys[column].clone();
+                    let requested = self.rename_draft.trim();
+                    let invalid = requested.is_empty()
+                        || requested.len() > 256
+                        || requested.chars().any(char::is_control)
+                        || self.page.headers.iter().enumerate().any(|(index, name)| {
+                            index != column
+                                && self
+                                    .column_renames
+                                    .get(name)
+                                    .map_or(name.as_str(), String::as_str)
+                                    .eq(requested)
+                        })
+                        || self.added_columns.iter().any(|added| {
+                            self.active_added_columns.contains(&added.id) && added.name == requested
+                        });
+                    if invalid {
+                        self.status = "Column names must be nonempty, at most 256 bytes, free of control characters, and unique.".into();
+                    } else {
+                        let before = self.column_renames.get(&source_name).cloned();
+                        let after = (requested != source_name).then(|| requested.to_owned());
+                        if before != after {
+                            let delta = SchemaDelta {
+                                source_column: source_name.clone(),
+                                before,
+                                after: after.clone(),
+                                before_removed: self.removed_columns.contains(&source_name),
+                                after_removed: self.removed_columns.contains(&source_name),
+                            };
+                            let mut candidate = self.column_renames.clone();
+                            let mut candidate_removed = self.removed_columns.clone();
+                            let result = apply_schema_delta(
+                                &mut candidate,
+                                &mut candidate_removed,
+                                &delta,
+                                delta.before.as_deref(),
+                                delta.after.as_deref(),
+                                delta.before_removed,
+                                delta.after_removed,
+                            )
+                            .and_then(|()| {
+                                self.validate_source_schema(&candidate, &candidate_removed)
+                                    .map(|_| ())
+                            });
+                            match result {
+                                Ok(()) => {
+                                    self.column_renames = candidate;
+                                    self.removed_columns = candidate_removed;
+                                    self.column_rename_undo.push(delta);
+                                    if self.column_rename_undo.len() > MAX_UNDO {
+                                        self.column_rename_undo.remove(0);
+                                    }
+                                    self.column_rename_redo.clear();
+                                    self.status = after.map_or_else(
+                                        || "Column name restored to its source name.".into(),
+                                        |name| {
+                                            format!("Column will be exported as {name:?}; the source remains unchanged.")
+                                        },
+                                    );
+                                }
+                                Err(error) => self.status = error,
+                            }
+                        }
+                    }
+                }
+            }
+            Message::ToggleColumnRemoved => {
+                if let Some((_, column)) = self.selected {
+                    if self.page.column_keys[column].starts_with(ADDED_COLUMN_PREFIX) {
+                        self.status = "Remove an added column with Undo column; source columns can be excluded separately.".into();
+                        return Task::none();
+                    }
+                    let source_name = self.page.column_keys[column].clone();
+                    let before_removed = self.removed_columns.contains(&source_name);
+                    let delta = SchemaDelta {
+                        source_column: source_name.clone(),
+                        before: self.column_renames.get(&source_name).cloned(),
+                        after: self.column_renames.get(&source_name).cloned(),
+                        before_removed,
+                        after_removed: !before_removed,
+                    };
+                    let mut candidate = self.column_renames.clone();
+                    let mut candidate_removed = self.removed_columns.clone();
+                    let result = apply_schema_delta(
+                        &mut candidate,
+                        &mut candidate_removed,
+                        &delta,
+                        delta.before.as_deref(),
+                        delta.after.as_deref(),
+                        delta.before_removed,
+                        delta.after_removed,
+                    )
+                    .and_then(|()| {
+                        self.validate_source_schema(&candidate, &candidate_removed)
+                            .map(|_| ())
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.column_renames = candidate;
+                            self.removed_columns = candidate_removed;
+                            self.column_rename_undo.push(delta);
+                            if self.column_rename_undo.len() > MAX_UNDO {
+                                self.column_rename_undo.remove(0);
+                            }
+                            self.column_rename_redo.clear();
+                            self.status = if self.removed_columns.contains(&source_name) {
+                                format!("Column {source_name:?} is excluded from new exports; the source is unchanged.")
+                            } else {
+                                format!("Column {source_name:?} is included in new exports again.")
+                            };
+                        }
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::UndoRename => {
+                if let Some(delta) = self.column_rename_undo.pop() {
+                    let mut candidate = self.column_renames.clone();
+                    let mut candidate_removed = self.removed_columns.clone();
+                    let result = apply_schema_delta(
+                        &mut candidate,
+                        &mut candidate_removed,
+                        &delta,
+                        delta.after.as_deref(),
+                        delta.before.as_deref(),
+                        delta.after_removed,
+                        delta.before_removed,
+                    )
+                    .and_then(|()| {
+                        self.validate_source_schema(&candidate, &candidate_removed)
+                            .map(|_| ())
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.column_renames = candidate;
+                            self.removed_columns = candidate_removed;
+                            self.column_rename_redo.push(delta);
+                            self.status = "Last schema change undone.".into();
+                        }
+                        Err(error) => {
+                            self.column_rename_undo.push(delta);
+                            self.status = format!("Could not undo schema rename: {error}");
+                        }
+                    }
+                }
+            }
+            Message::RedoRename => {
+                if let Some(delta) = self.column_rename_redo.pop() {
+                    let mut candidate = self.column_renames.clone();
+                    let mut candidate_removed = self.removed_columns.clone();
+                    let result = apply_schema_delta(
+                        &mut candidate,
+                        &mut candidate_removed,
+                        &delta,
+                        delta.before.as_deref(),
+                        delta.after.as_deref(),
+                        delta.before_removed,
+                        delta.after_removed,
+                    )
+                    .and_then(|()| {
+                        self.validate_source_schema(&candidate, &candidate_removed)
+                            .map(|_| ())
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.column_renames = candidate;
+                            self.removed_columns = candidate_removed;
+                            self.column_rename_undo.push(delta);
+                            self.status = "Schema rename restored.".into();
+                        }
+                        Err(error) => {
+                            self.column_rename_redo.push(delta);
+                            self.status = format!("Could not redo schema rename: {error}");
+                        }
+                    }
+                }
+            }
+            Message::FilterColumn(value) => self.draft_query.filter_column = value,
+            Message::FilterComparison(value) => self.draft_query.filter_comparison = value,
+            Message::FilterValue(value) => self.draft_query.filter_value = value,
+            Message::SortColumn(value) => self.draft_query.sort_column = value,
+            Message::ToggleSortDirection => {
+                self.draft_query.sort_descending = !self.draft_query.sort_descending;
+            }
+            Message::ApplyView => {
+                if let Err(error) = self.draft_query.parameter(0) {
+                    self.status = error;
+                    return Task::none();
+                }
+                if self.added_columns.iter().any(|column| {
+                    self.active_added_columns.contains(&column.id)
+                        && (self.draft_query.filter_column == column.name
+                            || self.draft_query.sort_column == column.name)
+                }) {
+                    self.status =
+                        "Added columns are not available to the dataset filter or sort engine yet."
+                            .into();
+                    return Task::none();
+                }
+                if !self.inserted_rows.is_empty() && !self.draft_query.is_empty() {
+                    self.status = "Undo inserted rows before applying a filtered or sorted view; structural rows are kept in source order.".into();
+                    return Task::none();
+                }
+                return page_load_task(self.source.clone(), 0, self.draft_query.clone());
+            }
+            Message::ClearView => {
+                self.draft_query = ViewQuery::default();
+                return page_load_task(self.source.clone(), 0, self.draft_query.clone());
+            }
             Message::Apply => {
                 if let Some((row, column)) = self.selected {
                     let kind = self.page.types[column].as_str();
                     match typed_value_from_input(&self.draft, kind, self.page.nullable[column]) {
                         Ok(value) => {
                             let address = CellAddress {
-                                source_row: self.page.offset.saturating_add(row) as u64,
-                                column: self.page.headers[column].clone(),
+                                source_row: self.page.source_row_indices[row],
+                                column: self.page.column_keys[column].clone(),
                             };
                             match self.overlay.set(address, value.clone()) {
                                 Ok(()) => {
@@ -1141,8 +3145,8 @@ impl Editor {
                         self.status = "This column is not nullable.".into();
                     } else {
                         let address = CellAddress {
-                            source_row: self.page.offset.saturating_add(row) as u64,
-                            column: self.page.headers[column].clone(),
+                            source_row: self.page.source_row_indices[row],
+                            column: self.page.column_keys[column].clone(),
                         };
                         match self.overlay.set(address, EditedValue::Null) {
                             Ok(()) => {
@@ -1170,13 +3174,13 @@ impl Editor {
             Message::Previous => {
                 let offset = self.page.offset.saturating_sub(PAGE_ROWS);
                 let source = self.source.clone();
-                return page_load_task(source, offset);
+                return page_load_task(source, offset, self.active_query.clone());
             }
             Message::Next => {
                 if self.page.offset.saturating_add(self.page.rows.len()) < self.page.total {
                     let offset = self.page.offset.saturating_add(PAGE_ROWS);
                     let source = self.source.clone();
-                    return page_load_task(source, offset);
+                    return page_load_task(source, offset, self.active_query.clone());
                 }
             }
             Message::Save => match self.save_project() {
@@ -1190,8 +3194,15 @@ impl Editor {
                 Err(error) => self.status = format!("Could not save edit project: {error}"),
             },
             Message::Export => {
-                if self.overlay.values.is_empty() {
-                    self.status = "Apply at least one validated edit before exporting.".into();
+                if self.overlay.values.is_empty()
+                    && self.column_renames.is_empty()
+                    && self.removed_columns.is_empty()
+                    && self.column_type_overrides.is_empty()
+                    && self.inserted_rows.is_empty()
+                    && self.removed_rows.is_empty()
+                    && self.active_added_columns.is_empty()
+                {
+                    self.status = "Apply an edit or schema change before exporting.".into();
                     return Task::none();
                 }
                 if self.export_job.is_some() {
@@ -1199,9 +3210,18 @@ impl Editor {
                 }
                 let output = PathBuf::from(self.destination.trim());
                 let source = self.source.clone();
-                let expected_size = self.saved_source_size;
-                let expected_modified = self.saved_source_modified_nanos;
+                let fingerprint = SourceFingerprint {
+                    size: self.saved_source_size,
+                    modified_at_nanos: self.saved_source_modified_nanos,
+                };
                 let overlay = self.overlay.clone();
+                let column_renames = self.column_renames.clone();
+                let removed_columns = self.removed_columns.clone();
+                let column_type_overrides = self.column_type_overrides.clone();
+                let inserted_rows = self.inserted_rows.clone();
+                let removed_rows = self.removed_rows.clone();
+                let added_columns = self.added_columns.clone();
+                let active_added_columns = self.active_added_columns.clone();
                 let job = localwright_core::Job::new();
                 self.export_job = Some(job.clone());
                 let worker_job = job.clone();
@@ -1209,13 +3229,21 @@ impl Editor {
                 let spawned = std::thread::Builder::new()
                     .name("data-studio-edit-export".into())
                     .spawn(move || {
-                        let result = export_edited_copy(
-                            &source,
-                            &output,
-                            expected_size,
-                            expected_modified,
-                            &overlay,
-                            &worker_job,
+                        let result = export_edited_copy_with_schema(
+                            EditedExport {
+                                source: &source,
+                                output: &output,
+                                fingerprint,
+                                overlay: &overlay,
+                                column_renames: &column_renames,
+                                removed_columns: &removed_columns,
+                                column_type_overrides: &column_type_overrides,
+                                inserted_rows: &inserted_rows,
+                                removed_rows: &removed_rows,
+                                added_columns: &added_columns,
+                                active_added_columns: &active_added_columns,
+                                job: &worker_job,
+                            },
                             |done, total| {
                                 let _ = sender.unbounded_send(Message::ExportProgress(done, total));
                             },
@@ -1254,29 +3282,144 @@ impl Editor {
                     Err(error) => format!("Export did not publish an output: {error}"),
                 };
             }
-            Message::PageLoaded(Ok(page)) => {
+            Message::PageLoaded(Ok((page, query))) => {
                 let mut project_status = None;
                 if let Some(project) = self.pending_project.take() {
                     if project.headers != page.headers || project.types != page.types {
                         project_status =
                             Some("Saved edit project schema does not match the source.".into());
+                        self.added_columns.clear();
+                        self.active_added_columns.clear();
+                        self.added_column_undo.clear();
+                        self.added_column_redo.clear();
+                        self.next_added_column_id = 0;
                     } else {
-                        match EditOverlay::restore(project.edits, project.undo, project.redo) {
-                            Ok(overlay) => self.overlay = overlay,
+                        // Validate the complete persisted row overlay before moving any
+                        // of the other project fields into editor state.
+                        let row_validation =
+                            validate_row_project(&project, page.source_total, &page.nullable);
+                        match validate_column_schema(
+                            &page.headers,
+                            &project.column_renames,
+                            &project.removed_columns,
+                        ) {
+                            Ok(_) => {
+                                match validate_column_rename_history(
+                                    &page.headers,
+                                    &project.column_renames,
+                                    &project.removed_columns,
+                                    &project.column_rename_undo,
+                                    &project.column_rename_redo,
+                                ) {
+                                    Ok(()) => {
+                                        self.column_renames = project.column_renames;
+                                        self.removed_columns = project.removed_columns;
+                                        self.column_rename_undo = project.column_rename_undo;
+                                        self.column_rename_redo = project.column_rename_redo;
+                                    }
+                                    Err(error) => {
+                                        project_status = Some(error);
+                                        self.column_rename_undo.clear();
+                                        self.column_rename_redo.clear();
+                                    }
+                                }
+                            }
                             Err(error) => {
+                                self.column_renames.clear();
+                                self.removed_columns.clear();
+                                self.column_rename_undo.clear();
+                                self.column_rename_redo.clear();
+                                project_status = Some(error);
+                            }
+                        }
+                        match (
+                            row_validation.as_ref(),
+                            EditOverlay::restore(project.edits, project.undo, project.redo),
+                        ) {
+                            (Ok(()), Ok(overlay)) => self.overlay = overlay,
+                            (Err(error), _) => {
+                                self.overlay = EditOverlay::default();
                                 project_status =
-                                    Some(format!("Saved edit project is invalid: {error}"))
+                                    Some(format!("Saved edit project is invalid: {error}"));
+                            }
+                            (_, Err(error)) => {
+                                project_status =
+                                    Some(format!("Saved edit project is invalid: {error}"));
+                            }
+                        }
+                        match validate_type_overrides(
+                            &project.headers,
+                            &project.types,
+                            &project.column_type_overrides,
+                        )
+                        .and_then(|()| {
+                            validate_type_history(
+                                &project.headers,
+                                &project.types,
+                                &project.column_type_overrides,
+                                &project.type_undo,
+                                &project.type_redo,
+                            )
+                        }) {
+                            Ok(()) => {
+                                self.column_type_overrides = project.column_type_overrides;
+                                self.type_undo = project.type_undo;
+                                self.type_redo = project.type_redo;
+                            }
+                            Err(error) => {
+                                self.column_type_overrides.clear();
+                                self.type_undo.clear();
+                                self.type_redo.clear();
+                                project_status = Some(error);
+                            }
+                        }
+                        match row_validation {
+                            Ok(()) => {
+                                self.added_columns = project.added_columns.clone();
+                                self.active_added_columns = project.active_added_columns.clone();
+                                self.added_column_undo = project.added_column_undo.clone();
+                                self.added_column_redo = project.added_column_redo.clone();
+                                self.next_added_column_id = project.next_added_column_id;
+                                self.inserted_rows = project
+                                    .inserted_rows
+                                    .iter()
+                                    .map(|row| (row.id, row.values.clone()))
+                                    .collect();
+                                self.removed_rows = project.removed_rows.clone();
+                                self.row_undo = project.row_undo.clone();
+                                self.row_redo = project.row_redo.clone();
+                                self.next_insert_id = project.next_insert_id;
+                            }
+                            Err(error) => {
+                                self.added_columns.clear();
+                                self.active_added_columns.clear();
+                                self.added_column_undo.clear();
+                                self.added_column_redo.clear();
+                                self.next_added_column_id = 0;
+                                self.inserted_rows.clear();
+                                self.removed_rows.clear();
+                                self.row_undo.clear();
+                                self.row_redo.clear();
+                                project_status = Some(error);
                             }
                         }
                     }
                 }
-                self.page = page;
+                self.page = *page;
+                self.source_headers = self.page.headers.clone();
+                self.source_types = self.page.types.clone();
+                self.source_nullable = self.page.nullable.clone();
+                self.active_query = query.clone();
+                self.draft_query = query;
                 self.base_rows = self.page.rows.clone();
+                self.base_source_row_indices = self.page.source_row_indices.clone();
                 self.selected = None;
+                self.selection_anchor = None;
+                self.extend_selection = false;
                 self.draft.clear();
                 self.apply_overlay_to_page();
                 self.status = project_status.unwrap_or_else(|| {
-                    "Loaded bounded source page; logical row IDs remain source-relative.".into()
+                    "Loaded bounded query page; edits retain original source-row identities.".into()
                 });
             }
             Message::PageLoaded(Err(error)) => self.status = format!("Page load failed: {error}"),
@@ -1294,6 +3437,9 @@ impl Editor {
     }
 
     fn save_project(&self) -> Result<(), String> {
+        if self.source_headers.is_empty() {
+            return Err("wait for the source schema to load before saving edits".into());
+        }
         let source_path = self
             .source
             .to_str()
@@ -1308,11 +3454,36 @@ impl Editor {
             source_path: source_path.to_owned(),
             source_size: self.saved_source_size,
             source_modified_nanos: self.saved_source_modified_nanos,
-            headers: self.page.headers.clone(),
-            types: self.page.types.clone(),
+            headers: self.source_headers.clone(),
+            types: self.source_types.clone(),
             edits: self.overlay.entries(),
             undo: self.overlay.undo.clone(),
             redo: self.overlay.redo.clone(),
+            view_query: Some(self.active_query.clone()),
+            column_renames: self.column_renames.clone(),
+            column_rename_undo: self.column_rename_undo.clone(),
+            column_rename_redo: self.column_rename_redo.clone(),
+            removed_columns: self.removed_columns.clone(),
+            column_type_overrides: self.column_type_overrides.clone(),
+            type_undo: self.type_undo.clone(),
+            type_redo: self.type_redo.clone(),
+            inserted_rows: self
+                .inserted_rows
+                .iter()
+                .map(|(id, values)| InsertedRow {
+                    id: *id,
+                    values: values.clone(),
+                })
+                .collect(),
+            removed_rows: self.removed_rows.clone(),
+            row_undo: self.row_undo.clone(),
+            row_redo: self.row_redo.clone(),
+            next_insert_id: self.next_insert_id,
+            added_columns: self.added_columns.clone(),
+            active_added_columns: self.active_added_columns.clone(),
+            added_column_undo: self.added_column_undo.clone(),
+            added_column_redo: self.added_column_redo.clone(),
+            next_added_column_id: self.next_added_column_id,
         };
         let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
@@ -1344,6 +3515,23 @@ impl Editor {
         let mut controls = row![
             button("Undo").on_press(Message::Undo),
             button("Redo").on_press(Message::Redo),
+            button("Undo schema").on_press(Message::UndoRename),
+            button("Redo schema").on_press(Message::RedoRename),
+            button("Undo type").on_press(Message::UndoType),
+            button("Redo type").on_press(Message::RedoType),
+            button("Undo row").on_press(Message::UndoRow),
+            button("Redo row").on_press(Message::RedoRow),
+            button("Insert blank row").on_press(Message::InsertRow),
+            button("Undo column").on_press(Message::UndoAddedColumn),
+            button("Redo column").on_press(Message::RedoAddedColumn),
+            button(if self.extend_selection {
+                "Range selection: on"
+            } else {
+                "Range selection"
+            })
+            .on_press(Message::ToggleRangeSelection),
+            button("Copy cells").on_press(Message::CopySelection),
+            button("Paste cells").on_press(Message::PasteSelection),
             button("Save edit project").on_press(Message::Save),
             button("Previous page").on_press(Message::Previous),
             button("Next page").on_press(Message::Next),
@@ -1352,6 +3540,37 @@ impl Editor {
         if self.page.offset == 0 {
             controls = controls.push(text("First page"));
         }
+        let query_controls = column![
+            row![
+                text_input("Filter column", &self.draft_query.filter_column)
+                    .on_input(Message::FilterColumn)
+                    .width(Length::Fixed(150.0)),
+                text_input("eq / ne / lt / lte / gt / gte", &self.draft_query.filter_comparison)
+                    .on_input(Message::FilterComparison)
+                    .width(Length::Fixed(190.0)),
+                text_input("Typed filter value (blank = null)", &self.draft_query.filter_value)
+                    .on_input(Message::FilterValue)
+                    .width(Length::Fixed(210.0)),
+            ]
+            .spacing(6),
+            row![
+                text_input("Sort column", &self.draft_query.sort_column)
+                    .on_input(Message::SortColumn)
+                    .width(Length::Fixed(180.0)),
+                button(if self.draft_query.sort_descending {
+                    "Descending"
+                } else {
+                    "Ascending"
+                })
+                .on_press(Message::ToggleSortDirection),
+                button("Apply dataset view").on_press(Message::ApplyView),
+                button("Clear filter and sort").on_press(Message::ClearView),
+            ]
+            .spacing(6),
+            text("Filtered or sorted views run through bounded typed materialization; source-order pages read Parquet batches. Edits retain source-row identity. Added columns are excluded from filtering and sorting.")
+                .size(12),
+        ]
+        .spacing(4);
         let range = if self.page.rows.is_empty() {
             "no rows".into()
         } else {
@@ -1364,20 +3583,52 @@ impl Editor {
         };
         let mut header = row![text("Row").width(Length::Fixed(90.0))].spacing(4);
         for (name, kind) in self.page.headers.iter().zip(&self.page.types) {
+            let display_name = self
+                .column_renames
+                .get(name)
+                .map_or(name.as_str(), String::as_str);
+            let display_name = if self.removed_columns.contains(name) {
+                format!("{display_name} (excluded)")
+            } else {
+                display_name.to_owned()
+            };
+            let output_type = self
+                .column_type_overrides
+                .get(name)
+                .map_or(kind.as_str(), String::as_str);
             header = header.push(
-                container(column![text(name).size(14), text(kind).size(11)])
-                    .width(Length::Fixed(180.0)),
+                container(column![
+                    text(display_name).size(14),
+                    text(if output_type == kind {
+                        kind.clone()
+                    } else {
+                        format!("{kind} → {output_type}")
+                    })
+                    .size(11)
+                ])
+                .width(Length::Fixed(180.0)),
             );
         }
         let mut table = column![header].spacing(3);
         for (row_index, cells) in self.page.rows.iter().enumerate() {
-            let mut line = row![
-                text((self.page.offset + row_index + 1).to_string()).width(Length::Fixed(90.0))
-            ]
-            .spacing(4);
+            let id = self.page.source_row_indices[row_index];
+            let label = display_row_identity(id);
+            let label = if self.removed_rows.contains(&id) {
+                format!("{label} (pending removal)")
+            } else {
+                label
+            };
+            let mut line = row![text(label).width(Length::Fixed(90.0))].spacing(4);
             for (column, value) in cells.iter().enumerate() {
                 let label = display(value, &self.page.types[column]);
-                let selected = self.selected == Some((row_index, column));
+                let selected =
+                    self.selection_anchor
+                        .zip(self.selected)
+                        .is_some_and(|(anchor, endpoint)| {
+                            let (start, end) = selection_bounds(anchor, endpoint);
+                            (start.0..=end.0).contains(&row_index)
+                                && (start.1..=end.1).contains(&column)
+                        });
                 let label = if selected {
                     format!("› {label}")
                 } else {
@@ -1394,10 +3645,11 @@ impl Editor {
         let editor = if let Some((row, column)) = self.selected {
             let type_label = &self.page.types[column];
             let nullable = self.page.nullable[column];
+            let row_id = self.page.source_row_indices[row];
+            let row_caption = format!("Edit {}", display_row_identity(row_id));
             row![
                 text(format!(
-                    "Edit source row {}, {} ({type_label})",
-                    self.page.offset + row + 1,
+                    "{row_caption}, {} ({type_label})",
                     self.page.headers[column]
                 )),
                 text_input("Typed value", &self.draft)
@@ -1408,6 +3660,12 @@ impl Editor {
                 button("Set null")
                     .on_press(Message::SetNull)
                     .width(Length::Shrink),
+                button(if self.removed_rows.contains(&row_id) {
+                    "Restore row"
+                } else {
+                    "Remove row"
+                })
+                .on_press(Message::RemoveRow),
                 text(if nullable { "nullable" } else { "required" }),
             ]
             .spacing(8)
@@ -1415,6 +3673,53 @@ impl Editor {
         } else {
             row![text("Select a cell to edit. Empty text remains distinct from null; use Set null for a nullable cell.")]
         };
+        let schema_editor = if let Some((_, column)) = self.selected {
+            row![
+                text(format!("Source column: {}", self.page.headers[column])),
+                text_input("Output column name", &self.rename_draft)
+                    .on_input(Message::RenameDraft)
+                    .on_submit(Message::RenameColumn)
+                    .width(Length::Fixed(260.0)),
+                button("Rename column").on_press(Message::RenameColumn),
+                button(if self.removed_columns.contains(&self.page.headers[column]) {
+                    "Restore column"
+                } else {
+                    "Exclude column"
+                })
+                .on_press(Message::ToggleColumnRemoved),
+                text_input("Output type", &self.type_draft)
+                    .on_input(Message::TypeDraft)
+                    .on_submit(Message::ConvertColumn)
+                    .width(Length::Fixed(130.0)),
+                button("Set output type").on_press(Message::ConvertColumn),
+                text(
+                    "Rename/type changes affect the exported copy. Conversion is checked across all rows during streamed export."
+                )
+                .size(12),
+            ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+        } else {
+            row![text(
+                "Select a cell to rename or convert its column in the exported copy."
+            )]
+        };
+        let added_column_controls = row![
+            text_input("New nullable column name", &self.added_column_name)
+                .on_input(Message::AddedColumnName)
+                .width(Length::Fixed(220.0)),
+            text_input(
+                "Type: string, int64, uint64, float64, boolean, date, time, datetime, categorical",
+                &self.added_column_type
+            )
+            .on_input(Message::AddedColumnType)
+            .width(Length::Fixed(420.0)),
+            button("Add nullable column").on_press(Message::AddColumn),
+            text("Defaults to null; values remain in the bounded sidecar until streamed export.")
+                .size(12),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
         let export = row![
             text_input("New Parquet output path", &self.destination)
                 .on_input(Message::Destination)
@@ -1453,8 +3758,11 @@ impl Editor {
                     range
                 )),
                 controls,
+                query_controls,
                 scrollable(table).height(Length::Fill),
                 editor,
+                schema_editor,
+                added_column_controls,
                 export,
                 text(&self.status).wrapping(text::Wrapping::WordOrGlyph),
             ]
@@ -1478,7 +3786,7 @@ pub fn run(source: PathBuf, destination: Option<PathBuf>) -> Result<(), String> 
     if let Some(destination) = destination {
         editor.destination = destination.to_string_lossy().into_owned();
     }
-    let page_task = page_load_task(editor.source.clone(), 0);
+    let page_task = page_load_task(editor.source.clone(), 0, editor.active_query.clone());
     iced::application("Data Studio — Typed Editor", Editor::update, Editor::view)
         .run_with(move || (editor, page_task))
         .map_err(|error| error.to_string())
@@ -1511,6 +3819,84 @@ mod tests {
         assert!(datetime_nanos("2024-02-29T12:00:00Z", true).is_ok());
         assert!(datetime_nanos("2024-02-29T12:00:00Z", false).is_err());
         assert!(typed_value_from_input("", "string", false).is_ok());
+    }
+
+    #[test]
+    fn schema_rename_validation_preserves_source_names_and_rejects_collisions() {
+        let headers = vec!["sample_id".to_owned(), "measure".to_owned()];
+        let mut renames = BTreeMap::new();
+        renames.insert("measure".into(), "response".into());
+        assert_eq!(
+            validate_column_renames(&headers, &renames).unwrap(),
+            vec!["sample_id", "response"]
+        );
+        renames.insert("sample_id".into(), "response".into());
+        assert!(validate_column_renames(&headers, &renames).is_err());
+        renames.clear();
+        renames.insert("missing".into(), "response".into());
+        assert!(validate_column_renames(&headers, &renames).is_err());
+        renames.clear();
+        renames.insert("measure".into(), "  ".into());
+        assert!(validate_column_renames(&headers, &renames).is_err());
+    }
+
+    #[test]
+    fn schema_rename_history_round_trips_undo_redo_and_rejects_inconsistent_state() {
+        let headers = vec!["measure".to_owned(), "label".to_owned()];
+        let first = SchemaDelta {
+            source_column: "measure".into(),
+            before: None,
+            after: Some("response".into()),
+            before_removed: false,
+            after_removed: false,
+        };
+        let second = SchemaDelta {
+            source_column: "measure".into(),
+            before: Some("response".into()),
+            after: Some("outcome".into()),
+            before_removed: false,
+            after_removed: false,
+        };
+        let current = BTreeMap::from([("measure".into(), "outcome".into())]);
+        assert!(validate_column_rename_history(
+            &headers,
+            &current,
+            &BTreeSet::new(),
+            &[first.clone(), second.clone()],
+            &[]
+        )
+        .is_ok());
+        let undone = BTreeMap::from([("measure".into(), "response".into())]);
+        assert!(validate_column_rename_history(
+            &headers,
+            &undone,
+            &BTreeSet::new(),
+            std::slice::from_ref(&first),
+            std::slice::from_ref(&second)
+        )
+        .is_ok());
+        assert!(validate_column_rename_history(
+            &headers,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &[second],
+            &[]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn schema_column_exclusion_must_leave_one_column_and_reject_unknown_names() {
+        let headers = vec!["left".to_owned(), "right".to_owned()];
+        let all_removed = headers.iter().cloned().collect::<BTreeSet<_>>();
+        assert!(validate_column_schema(&headers, &BTreeMap::new(), &all_removed).is_err());
+        let one_removed = BTreeSet::from(["left".to_owned()]);
+        assert_eq!(
+            validate_column_schema(&headers, &BTreeMap::new(), &one_removed).unwrap(),
+            headers
+        );
+        let unknown = BTreeSet::from(["missing".to_owned()]);
+        assert!(validate_column_schema(&headers, &BTreeMap::new(), &unknown).is_err());
     }
 
     #[test]
@@ -1555,10 +3941,371 @@ mod tests {
         assert_eq!(page.rows[0][0].as_u64(), Some(u64::MAX));
         assert_eq!(page.rows[0][1].as_str(), Some(""));
         let address = CellAddress {
-            source_row: (page.offset) as u64,
+            source_row: page.source_row_indices[0],
             column: "id".into(),
         };
         assert_eq!(address.source_row, 300);
+    }
+
+    #[test]
+    fn filtered_sorted_view_maps_edits_to_original_source_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("source.csv");
+        let source = directory.path().join("source.parquet");
+        fs::write(&csv, "id,score\n10,1\n20,5\n30,3\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let query = ViewQuery {
+            filter_column: "score".into(),
+            filter_comparison: "gte".into(),
+            filter_value: "3".into(),
+            sort_column: "score".into(),
+            sort_descending: true,
+        };
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &query).unwrap();
+        assert_eq!(page.source_row_indices, vec![1, 2]);
+        let _ = editor.update(Message::PageLoaded(Ok((Box::new(page), query.clone()))));
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::Draft("21".into()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: 1,
+                column: "id".into(),
+            }),
+            Some(&EditedValue::Int64(21))
+        );
+        assert_eq!(editor.page.rows[0][0].as_i64(), Some(21));
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::RemoveRow);
+        assert!(editor.removed_rows.contains(&1));
+        assert!(!editor.removed_rows.contains(&0));
+        let _ = editor.update(Message::UndoRow);
+        assert!(!editor.removed_rows.contains(&1));
+
+        editor.save_project().unwrap();
+        let mut restored = Editor::new(source.clone()).unwrap();
+        assert_eq!(restored.active_query.filter_column, "score");
+        assert_eq!(restored.active_query.sort_column, "score");
+        let restored_query = restored.active_query.clone();
+        let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((
+            Box::new(restored_page),
+            restored_query,
+        ))));
+        assert_eq!(restored.page.source_row_indices, vec![1, 2]);
+        assert_eq!(restored.page.rows[0][0].as_i64(), Some(21));
+
+        let output = directory.path().join("edited.parquet");
+        export_edited_copy(
+            &source,
+            &output,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
+            &editor.overlay,
+            &localwright_core::Job::new(),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let export_query = ViewQuery::default();
+        let exported = load_report(output, 0, &export_query).unwrap();
+        assert_eq!(exported.rows[1][0].as_i64(), Some(21));
+    }
+
+    #[test]
+    fn native_structural_rows_keep_identity_through_undo_save_and_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("source.csv");
+        let source = directory.path().join("source.parquet");
+        fs::write(&csv, "id,label\n-1,alpha\n2,beta\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
+        assert!(page.nullable.iter().all(|nullable| *nullable));
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(page),
+            ViewQuery::default(),
+        ))));
+
+        editor.page.nullable[1] = false;
+        let _ = editor.update(Message::InsertRow);
+        assert!(editor.inserted_rows.is_empty());
+        assert!(editor.status.contains("every source column is nullable"));
+        editor.page.nullable[1] = true;
+
+        let _ = editor.update(Message::InsertRow);
+        let inserted_id = *editor.inserted_rows.keys().next().unwrap();
+        assert_ne!(inserted_id & INSERTED_ROW_ID, 0);
+        assert_eq!(editor.page.source_row_indices.last(), Some(&inserted_id));
+        let _ = editor.update(Message::UndoRow);
+        assert!(editor.removed_rows.contains(&inserted_id));
+        let _ = editor.update(Message::RedoRow);
+        assert!(!editor.removed_rows.contains(&inserted_id));
+        let inserted_view_row = editor.page.rows.len() - 1;
+        let _ = editor.update(Message::Select(inserted_view_row, 0));
+        let _ = editor.update(Message::Draft("3".into()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: inserted_id,
+                column: "id".into(),
+            }),
+            Some(&EditedValue::Int64(3))
+        );
+
+        let _ = editor.update(Message::Select(0, 0));
+        let source_identity = editor.page.source_row_indices[0];
+        let _ = editor.update(Message::RemoveRow);
+        assert!(editor.removed_rows.contains(&source_identity));
+        let _ = editor.update(Message::UndoRow);
+        assert!(!editor.removed_rows.contains(&source_identity));
+        let _ = editor.update(Message::RedoRow);
+        assert!(editor.removed_rows.contains(&source_identity));
+        let _ = editor.update(Message::UndoRow);
+
+        editor.save_project().unwrap();
+        let mut restored = Editor::new(source.clone()).unwrap();
+        let restored_page = load_report(source.clone(), 0, &restored.active_query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((
+            Box::new(restored_page),
+            restored.active_query.clone(),
+        ))));
+        assert_eq!(restored.page.source_row_indices.last(), Some(&inserted_id));
+        assert_eq!(restored.row_undo.len(), 1);
+        assert_eq!(restored.row_redo.len(), 1);
+        assert_eq!(
+            restored.overlay.get(&CellAddress {
+                source_row: inserted_id,
+                column: "id".into(),
+            }),
+            Some(&EditedValue::Int64(3))
+        );
+        let _ = restored.update(Message::RedoRow);
+        assert!(restored.removed_rows.contains(&source_identity));
+
+        let output = directory.path().join("edited.parquet");
+        export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: restored.saved_source_size,
+                    modified_at_nanos: restored.saved_source_modified_nanos,
+                },
+                overlay: &restored.overlay,
+                column_renames: &restored.column_renames,
+                removed_columns: &restored.removed_columns,
+                column_type_overrides: &restored.column_type_overrides,
+                inserted_rows: &restored.inserted_rows,
+                removed_rows: &restored.removed_rows,
+                added_columns: &restored.added_columns,
+                active_added_columns: &restored.active_added_columns,
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let exported = load_report(output, 0, &ViewQuery::default()).unwrap();
+        assert_eq!(exported.total, 2);
+        assert_eq!(exported.rows[0][0].as_i64(), Some(2));
+        assert_eq!(exported.rows[0][1].as_str(), Some("beta"));
+        assert_eq!(exported.rows[1][0].as_i64(), Some(3));
+        assert!(exported.rows[1][1].is_null());
+    }
+
+    #[test]
+    fn native_added_typed_columns_persist_edit_undo_and_stream_to_parquet() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("added-source.csv");
+        let source = directory.path().join("added-source.parquet");
+        let output = directory.path().join("added-output.parquet");
+        fs::write(&csv, "id,label\n1,alpha\n2,beta\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(page),
+            ViewQuery::default(),
+        ))));
+
+        let _ = editor.update(Message::AddedColumnName("score".into()));
+        let _ = editor.update(Message::AddedColumnType("unsupported".into()));
+        let _ = editor.update(Message::AddColumn);
+        assert!(editor.added_columns.is_empty());
+        let _ = editor.update(Message::AddedColumnType("float64".into()));
+        let _ = editor.update(Message::AddColumn);
+        assert_eq!(
+            editor.page.headers.last().map(String::as_str),
+            Some("score")
+        );
+        assert!(editor.page.nullable.last().copied().unwrap());
+        assert!(editor.page.rows.iter().all(|row| row[2].is_null()));
+        let score = editor.added_columns.last().unwrap().clone();
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::Draft("NaN".into()));
+        let _ = editor.update(Message::Apply);
+        assert!(editor.status.contains("NaN and infinity"));
+        assert!(editor.overlay.values.is_empty());
+        let _ = editor.update(Message::Draft("1.25".into()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: 0,
+                column: score.key(),
+            }),
+            Some(&EditedValue::Float64("1.25".into()))
+        );
+
+        let _ = editor.update(Message::AddedColumnName("count_exact".into()));
+        let _ = editor.update(Message::AddedColumnType("uint64".into()));
+        let _ = editor.update(Message::AddColumn);
+        let count = editor.added_columns.last().unwrap().clone();
+        let _ = editor.update(Message::Select(1, 3));
+        let _ = editor.update(Message::Draft(u64::MAX.to_string()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(editor.page.rows[1][3].as_u64(), Some(u64::MAX));
+
+        let _ = editor.update(Message::UndoAddedColumn);
+        assert!(!editor.active_added_columns.contains(&count.id));
+        let _ = editor.update(Message::RedoAddedColumn);
+        assert!(editor.active_added_columns.contains(&count.id));
+        editor.draft_query.sort_column = "id".into();
+        editor.draft_query.sort_descending = true;
+        let _ = editor.update(Message::ApplyView);
+        let sorted_query = editor.draft_query.clone();
+        let sorted_page = load_report(source.clone(), 0, &sorted_query).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(sorted_page),
+            sorted_query,
+        ))));
+        assert_eq!(editor.page.rows[0][0].as_i64(), Some(2));
+        assert_eq!(editor.page.source_row_indices[0], 1);
+        assert_eq!(editor.page.rows[0][3].as_u64(), Some(u64::MAX));
+
+        let _ = editor.update(Message::ClearView);
+        let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(page),
+            ViewQuery::default(),
+        ))));
+        let _ = editor.update(Message::InsertRow);
+        assert!(editor.page.rows[2][2].is_null());
+        let _ = editor.update(Message::Select(2, 2));
+        let _ = editor.update(Message::Draft("9.5".into()));
+        let _ = editor.update(Message::Apply);
+        editor.save_project().unwrap();
+
+        let mut restored = Editor::new(source.clone()).unwrap();
+        let query = restored.active_query.clone();
+        let page = load_report(source.clone(), 0, &query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((Box::new(page), query))));
+        assert_eq!(
+            restored.page.headers,
+            vec!["id", "label", "score", "count_exact"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(restored.page.rows[0][0].as_i64(), Some(1));
+        assert_eq!(restored.page.rows[0][2].as_str(), Some("1.25"));
+        assert!(restored.page.rows[0][3].is_null());
+        assert_eq!(restored.page.rows[1][0].as_i64(), Some(2));
+        assert!(restored.page.rows[1][2].is_null());
+        assert_eq!(restored.page.rows[1][3].as_u64(), Some(u64::MAX));
+        assert_eq!(restored.page.rows[2][2].as_str(), Some("9.5"));
+        assert!(validate_added_column_history(
+            &restored.added_columns,
+            &restored.active_added_columns,
+            &restored.added_column_undo,
+            &restored.added_column_redo,
+        ));
+
+        export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: restored.saved_source_size,
+                    modified_at_nanos: restored.saved_source_modified_nanos,
+                },
+                overlay: &restored.overlay,
+                column_renames: &restored.column_renames,
+                removed_columns: &restored.removed_columns,
+                column_type_overrides: &restored.column_type_overrides,
+                inserted_rows: &restored.inserted_rows,
+                removed_rows: &restored.removed_rows,
+                added_columns: &restored.added_columns,
+                active_added_columns: &restored.active_added_columns,
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let exported = load_report(output.clone(), 0, &ViewQuery::default()).unwrap();
+        assert_eq!(exported.total, 3);
+        assert_eq!(exported.headers, ["id", "label", "score", "count_exact"]);
+        assert_eq!(exported.types[2], "float64");
+        assert_eq!(exported.types[3], "uint64");
+        assert_eq!(exported.rows[0][2].as_f64(), Some(1.25));
+        assert!(exported.rows[1][2].is_null());
+        assert_eq!(exported.rows[1][3].as_u64(), Some(u64::MAX));
+        assert_eq!(exported.rows[2][2].as_f64(), Some(9.5));
+        assert!(export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: restored.saved_source_size,
+                    modified_at_nanos: restored.saved_source_modified_nanos,
+                },
+                overlay: &restored.overlay,
+                column_renames: &restored.column_renames,
+                removed_columns: &restored.removed_columns,
+                column_type_overrides: &restored.column_type_overrides,
+                inserted_rows: &restored.inserted_rows,
+                removed_rows: &restored.removed_rows,
+                added_columns: &restored.added_columns,
+                active_added_columns: &restored.active_added_columns,
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .is_err());
     }
 
     #[test]
@@ -1584,9 +4331,33 @@ mod tests {
         ).unwrap();
         let original = fs::read(&source).unwrap();
         let mut editor = Editor::new(source.clone()).unwrap();
-        let _ = editor.update(Message::PageLoaded(Ok(
-            load_report(source.clone(), 0).unwrap()
-        )));
+        let initial_query = ViewQuery::default();
+        let initial_page = load_report(source.clone(), 0, &initial_query).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(initial_page),
+            initial_query,
+        ))));
+
+        // Exercise the same selection messages emitted by the native cell
+        // buttons, including a multi-row/multi-column selection rectangle.
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::ToggleRangeSelection);
+        let _ = editor.update(Message::Select(1, 2));
+        assert_eq!(editor.selection_anchor, Some((0, 0)));
+        assert_eq!(editor.selected, Some((1, 2)));
+        assert_eq!(
+            encode_selection(
+                &editor.page,
+                editor.selection_anchor.unwrap(),
+                editor.selected.unwrap()
+            )
+            .unwrap()
+            .lines()
+            .count(),
+            2
+        );
+        let _ = editor.update(Message::ToggleRangeSelection);
+        assert!(!editor.extend_selection);
 
         // Use the same messages as the native widgets: select, edit, validate, apply.
         let _ = editor.update(Message::Select(0, 0));
@@ -1620,37 +4391,124 @@ mod tests {
         let _ = editor.update(Message::Select(1, 2));
         let _ = editor.update(Message::SetNull);
         assert!(editor.page.rows[1][2].is_null());
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::RenameDraft("category_label".into()));
+        let _ = editor.update(Message::RenameColumn);
+        assert_eq!(
+            editor.column_renames.get("label").map(String::as_str),
+            Some("category_label")
+        );
+        assert_eq!(editor.column_rename_undo.len(), 1);
+        let _ = editor.update(Message::UndoRename);
+        assert!(!editor.column_renames.contains_key("label"));
+        let _ = editor.update(Message::RedoRename);
+        assert_eq!(
+            editor.column_renames.get("label").map(String::as_str),
+            Some("category_label")
+        );
+        let _ = editor.update(Message::Select(0, 3));
+        let _ = editor.update(Message::ToggleColumnRemoved);
+        assert!(editor.removed_columns.contains("void"));
+        let _ = editor.update(Message::UndoRename);
+        assert!(!editor.removed_columns.contains("void"));
+        let _ = editor.update(Message::RedoRename);
+        assert!(editor.removed_columns.contains("void"));
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::TypeDraft("string".into()));
+        let _ = editor.update(Message::ConvertColumn);
+        assert_eq!(
+            editor
+                .column_type_overrides
+                .get("label")
+                .map(String::as_str),
+            Some("string")
+        );
+        assert!(editor.status.contains("safely validated during export"));
+        let _ = editor.update(Message::UndoType);
+        assert!(!editor.column_type_overrides.contains_key("label"));
+        let _ = editor.update(Message::RedoType);
+        assert_eq!(editor.type_undo.len(), 1);
         editor.save_project().unwrap();
         let mut restored = Editor::new(source.clone()).unwrap();
-        let _ = restored.update(Message::PageLoaded(Ok(
-            load_report(source.clone(), 0).unwrap()
-        )));
+        let restored_query = restored.active_query.clone();
+        let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((
+            Box::new(restored_page),
+            restored_query,
+        ))));
         assert_eq!(restored.page.rows[0][0].as_u64(), Some(1));
         assert_eq!(restored.page.rows[0][2].as_str(), Some(""));
+        assert_eq!(
+            restored.column_renames.get("label").map(String::as_str),
+            Some("category_label")
+        );
+        assert!(restored.removed_columns.contains("void"));
+        assert_eq!(
+            restored
+                .column_type_overrides
+                .get("label")
+                .map(String::as_str),
+            Some("string")
+        );
+        assert_eq!(restored.type_undo.len(), 1);
+        let _ = restored.update(Message::UndoType);
+        assert!(!restored.column_type_overrides.contains_key("label"));
+        let _ = restored.update(Message::RedoType);
+        assert_eq!(
+            restored
+                .column_type_overrides
+                .get("label")
+                .map(String::as_str),
+            Some("string")
+        );
+        assert_eq!(restored.column_rename_undo.len(), 2);
+        let _ = restored.update(Message::UndoRename);
+        assert!(!restored.removed_columns.contains("void"));
+        assert!(restored.column_renames.contains_key("label"));
+        let _ = restored.update(Message::UndoRename);
+        assert!(!restored.column_renames.contains_key("label"));
+        let _ = restored.update(Message::RedoRename);
+        assert_eq!(
+            restored.column_renames.get("label").map(String::as_str),
+            Some("category_label")
+        );
+        let _ = restored.update(Message::RedoRename);
+        assert!(restored.removed_columns.contains("void"));
         assert!(restored.page.rows[1][2].is_null());
 
-        export_edited_copy(
-            &source,
-            &output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
-            &editor.overlay,
-            &localwright_core::Job::new(),
+        export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: editor.saved_source_size,
+                    modified_at_nanos: editor.saved_source_modified_nanos,
+                },
+                overlay: &editor.overlay,
+                column_renames: &editor.column_renames,
+                removed_columns: &editor.removed_columns,
+                column_type_overrides: &editor.column_type_overrides,
+                inserted_rows: &editor.inserted_rows,
+                removed_rows: &editor.removed_rows,
+                added_columns: &editor.added_columns,
+                active_added_columns: &editor.active_added_columns,
+                job: &localwright_core::Job::new(),
+            },
             |_, _| {},
         )
         .unwrap();
         assert_eq!(fs::read(&source).unwrap(), original);
-        let exported = load_report(output.clone(), 0).unwrap();
+        let export_query = ViewQuery::default();
+        let exported = load_report(output.clone(), 0, &export_query).unwrap();
         assert_eq!(exported.rows[0][0].as_u64(), Some(1));
         assert_eq!(exported.rows[0][2].as_str(), Some(""));
         assert_eq!(exported.rows[1][2], Value::Null);
-        assert!(exported.rows.iter().all(|row| row[3].is_null()));
+        assert!(!exported.headers.contains(&"void".to_owned()));
         assert_eq!(exported.types[2], "categorical");
-        assert_eq!(exported.types[3], "null");
-        assert_eq!(exported.rows[0][4].as_str(), Some("2024-02-29"));
-        assert_eq!(exported.rows[0][5].as_str(), Some("12:34:56.123456789"));
+        assert_eq!(exported.rows[0][3].as_str(), Some("2024-02-29"));
+        assert_eq!(exported.rows[0][4].as_str(), Some("12:34:56.123456789"));
         assert_eq!(
-            exported.rows[0][6].as_str(),
+            exported.rows[0][5].as_str(),
             Some("2024-02-29T12:34:56.123456789")
         );
         let source_schema =
@@ -1663,19 +4521,52 @@ mod tests {
                 .unwrap()
                 .schema()
                 .clone();
+        assert_eq!(output_schema.field(0), source_schema.field(0));
+        assert_eq!(output_schema.field(1), source_schema.field(1));
+        assert_eq!(output_schema.field(2).name(), "category_label");
+        assert_eq!(output_schema.field(2).data_type(), &DataType::Utf8);
         assert_eq!(
-            output_schema, source_schema,
-            "export must preserve source schema and temporal units"
+            output_schema.field(2).metadata(),
+            source_schema.field(2).metadata()
         );
-        assert_eq!(output_schema.field(4).data_type(), &DataType::Date32);
+        assert_eq!(output_schema.field(3), source_schema.field(4));
+        assert_eq!(output_schema.field(4), source_schema.field(5));
+        assert_eq!(output_schema.field(5), source_schema.field(6));
+        assert_eq!(output_schema.metadata(), source_schema.metadata());
+        assert_eq!(output_schema.field(3).data_type(), &DataType::Date32);
         assert_eq!(
-            output_schema.field(5).data_type(),
+            output_schema.field(4).data_type(),
             &DataType::Time64(TimeUnit::Nanosecond)
         );
         assert_eq!(
-            output_schema.field(6).data_type(),
+            output_schema.field(5).data_type(),
             &DataType::Timestamp(TimeUnit::Nanosecond, None)
         );
+        let invalid_conversion_output = directory.path().join("invalid-conversion.parquet");
+        let mut invalid_conversion = BTreeMap::new();
+        invalid_conversion.insert("label".into(), "int64".into());
+        assert!(export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &invalid_conversion_output,
+                fingerprint: SourceFingerprint {
+                    size: editor.saved_source_size,
+                    modified_at_nanos: editor.saved_source_modified_nanos,
+                },
+                overlay: &editor.overlay,
+                column_renames: &editor.column_renames,
+                removed_columns: &editor.removed_columns,
+                column_type_overrides: &invalid_conversion,
+                inserted_rows: &BTreeMap::new(),
+                removed_rows: &BTreeSet::new(),
+                added_columns: &[],
+                active_added_columns: &BTreeSet::new(),
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .is_err());
+        assert!(!invalid_conversion_output.exists());
         let mut invalid_null_overlay = EditOverlay::default();
         invalid_null_overlay
             .set(
@@ -1690,8 +4581,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &invalid_null_output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &invalid_null_overlay,
             &localwright_core::Job::new(),
             |_, _| {},
@@ -1701,8 +4594,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &localwright_core::Job::new(),
             |_, _| {},
@@ -1715,8 +4610,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &cancelled_output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &cancelled,
             |_, _| {},
@@ -1735,13 +4632,82 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &changed_output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &localwright_core::Job::new(),
             |_, _| {},
         )
         .is_err());
         assert!(!changed_output.exists());
+    }
+
+    #[test]
+    fn typed_clipboard_round_trips_nulls_full_range_integers_and_escaped_text() {
+        let page = Page {
+            offset: 0,
+            total: 2,
+            query_total: 2,
+            source_total: 2,
+            source_row_indices: vec![4, 9],
+            headers: vec!["wide".into(), "signed".into(), "label".into()],
+            column_keys: vec!["wide".into(), "signed".into(), "label".into()],
+            types: vec!["uint64".into(), "int64".into(), "string".into()],
+            nullable: vec![false, true, true],
+            rows: vec![
+                vec![
+                    serde_json::json!(u64::MAX),
+                    serde_json::json!(i64::MIN),
+                    Value::String("\\N".into()),
+                ],
+                vec![
+                    serde_json::json!(0),
+                    Value::Null,
+                    Value::String(String::new()),
+                ],
+            ],
+        };
+        let clipboard = encode_selection(&page, (0, 0), (1, 2)).unwrap();
+        let parsed = parse_clipboard_table(&clipboard).unwrap();
+        let mut target = page.clone();
+        target.rows = vec![
+            vec![Value::Null, Value::Null, Value::Null],
+            vec![Value::Null, Value::Null, Value::Null],
+        ];
+        let mut overlay = EditOverlay::default();
+        assert_eq!(
+            apply_clipboard_table(&mut target, &mut overlay, (0, 0), &parsed).unwrap(),
+            6
+        );
+        assert_eq!(target.rows, page.rows);
+        assert_eq!(target.source_row_indices, page.source_row_indices);
+        assert_eq!(overlay.values.len(), 6);
+        assert!(clipboard.contains("\\\\N"));
+        assert!(clipboard.contains("\\N"));
+    }
+
+    #[test]
+    fn typed_clipboard_paste_rejects_invalid_rectangle_atomically() {
+        let mut page = Page {
+            offset: 0,
+            total: 1,
+            query_total: 1,
+            source_total: 1,
+            source_row_indices: vec![11],
+            headers: vec!["count".into(), "id".into()],
+            column_keys: vec!["count".into(), "id".into()],
+            types: vec!["int64".into(), "uint64".into()],
+            nullable: vec![false, false],
+            rows: vec![vec![serde_json::json!(3), serde_json::json!(4)]],
+        };
+        let original_rows = page.rows.clone();
+        let mut overlay = EditOverlay::default();
+        let input = vec![vec!["5".into(), "18446744073709551616".into()]];
+        assert!(apply_clipboard_table(&mut page, &mut overlay, (0, 0), &input).is_err());
+        assert!(overlay.values.is_empty());
+        assert_eq!(page.rows, original_rows);
+        assert!(parse_clipboard_table("a\tb\n1\n").is_err());
     }
 }
