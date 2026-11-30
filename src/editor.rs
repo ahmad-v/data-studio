@@ -11,7 +11,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use iced::{
-    widget::{button, column, container, row, scrollable, text, text_input},
+    widget::{button, checkbox, column, container, row, scrollable, text, text_input},
     Alignment, Element, Length, Task,
 };
 use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter};
@@ -100,11 +100,23 @@ struct InsertedRow {
     values: Vec<EditedValue>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+fn default_added_column_nullability() -> bool {
+    true
+}
+
+fn null_edit_value() -> EditedValue {
+    EditedValue::Null
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct AddedColumn {
     id: u64,
     name: String,
     kind: String,
+    #[serde(default = "default_added_column_nullability")]
+    nullable: bool,
+    #[serde(default = "null_edit_value")]
+    default_value: EditedValue,
 }
 
 impl AddedColumn {
@@ -375,10 +387,9 @@ fn validate_row_project(
     let mut added_keys = BTreeMap::new();
     for column in &project.added_columns {
         if column.id >= project.next_added_column_id
-            || added_keys
-                .insert(column.key(), column.kind.clone())
-                .is_some()
+            || added_keys.insert(column.key(), column).is_some()
             || added_column_arrow_type(&column.kind).is_err()
+            || !saved_edit_matches_type(&column.default_value, &column.kind, column.nullable)
             || column.name.trim().is_empty()
             || column.name.len() > 256
             || column.name.chars().any(char::is_control)
@@ -446,9 +457,9 @@ fn validate_row_project(
         {
             !saved_edit_matches_type(&entry.value, &project.types[column], nullable[column])
         } else {
-            added_keys
-                .get(&entry.address.column)
-                .is_none_or(|kind| !saved_edit_matches_type(&entry.value, kind, true))
+            added_keys.get(&entry.address.column).is_none_or(|column| {
+                !saved_edit_matches_type(&entry.value, &column.kind, column.nullable)
+            })
         }
     }) {
         return Err("saved cell edit does not match its declared type or nullability".into());
@@ -706,6 +717,8 @@ enum Message {
     RedoAddedColumn,
     AddedColumnName(String),
     AddedColumnType(String),
+    AddedColumnDefault(String),
+    AddedColumnNullable(bool),
     FilterColumn(String),
     FilterComparison(String),
     FilterValue(String),
@@ -766,6 +779,8 @@ struct Editor {
     next_added_column_id: u64,
     added_column_name: String,
     added_column_type: String,
+    added_column_default: String,
+    added_column_nullable: bool,
     type_draft: String,
     saved_source_size: u64,
     saved_source_modified_nanos: Option<u128>,
@@ -1580,16 +1595,29 @@ fn write_added_column(
 ) -> Result<ArrayRef, String> {
     let values = (0..rows)
         .map(|row| {
-            overlay.get(&CellAddress {
-                source_row: source_offset.saturating_add(row as u64),
-                column: column.key(),
-            })
+            overlay
+                .get(&CellAddress {
+                    source_row: source_offset.saturating_add(row as u64),
+                    column: column.key(),
+                })
+                .or(Some(&column.default_value))
         })
         .collect::<Vec<_>>();
-    write_added_values(&column.kind, &values)
+    write_added_values(&column.kind, column.nullable, &values)
 }
 
-fn write_added_values(kind: &str, values: &[Option<&EditedValue>]) -> Result<ArrayRef, String> {
+fn write_added_values(
+    kind: &str,
+    nullable: bool,
+    values: &[Option<&EditedValue>],
+) -> Result<ArrayRef, String> {
+    if !nullable
+        && values
+            .iter()
+            .any(|value| value.is_none_or(|value| matches!(value, EditedValue::Null)))
+    {
+        return Err("non-nullable added column contains a null value".into());
+    }
     macro_rules! typed {
         ($variant:ident, $array:ty, $convert:expr) => {{
             let data = values
@@ -1815,7 +1843,7 @@ fn export_edited_copy_with_schema(
         output_fields.push(Field::new(
             &column.name,
             added_column_arrow_type(&column.kind)?,
-            true,
+            column.nullable,
         ));
     }
     let output_schema = Arc::new(Schema::new_with_metadata(
@@ -2012,13 +2040,15 @@ fn export_edited_copy_with_schema(
             let data = active_inserted
                 .iter()
                 .map(|(id, _)| {
-                    overlay.get(&CellAddress {
-                        source_row: **id,
-                        column: column.key(),
-                    })
+                    overlay
+                        .get(&CellAddress {
+                            source_row: **id,
+                            column: column.key(),
+                        })
+                        .or(Some(&column.default_value))
                 })
                 .collect::<Vec<_>>();
-            arrays.push(write_added_values(&column.kind, &data)?);
+            arrays.push(write_added_values(&column.kind, column.nullable, &data)?);
         }
         let batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
             .map_err(|error| error.to_string())?;
@@ -2394,6 +2424,8 @@ impl Editor {
             next_added_column_id,
             added_column_name: String::new(),
             added_column_type: "string".into(),
+            added_column_default: String::new(),
+            added_column_nullable: true,
             type_draft: "string".into(),
             saved_source_size: metadata.len(),
             saved_source_modified_nanos: modified,
@@ -2419,9 +2451,9 @@ impl Editor {
             self.page.headers.push(added.name.clone());
             self.page.column_keys.push(added.key());
             self.page.types.push(added.kind.clone());
-            self.page.nullable.push(true);
+            self.page.nullable.push(added.nullable);
             for row in &mut self.page.rows {
-                row.push(Value::Null);
+                row.push(json_from_edit(&added.default_value));
             }
         }
         for (row_index, row) in self.page.rows.iter_mut().enumerate() {
@@ -2446,8 +2478,12 @@ impl Editor {
         {
             for (id, values) in &self.inserted_rows {
                 let mut row = values.iter().map(json_from_edit).collect::<Vec<_>>();
-                for _ in self.source_headers.len()..self.page.column_keys.len() {
-                    row.push(Value::Null);
+                for added in self
+                    .added_columns
+                    .iter()
+                    .filter(|column| self.active_added_columns.contains(&column.id))
+                {
+                    row.push(json_from_edit(&added.default_value));
                 }
                 for (column_index, column) in self.page.column_keys.iter().enumerate() {
                     if let Some(value) = self.overlay.get(&CellAddress {
@@ -2629,6 +2665,8 @@ impl Editor {
             Message::TypeDraft(value) => self.type_draft = value,
             Message::AddedColumnName(value) => self.added_column_name = value,
             Message::AddedColumnType(value) => self.added_column_type = value,
+            Message::AddedColumnDefault(value) => self.added_column_default = value,
+            Message::AddedColumnNullable(value) => self.added_column_nullable = value,
             Message::AddColumn => {
                 if self.source_headers.is_empty() {
                     self.status =
@@ -2637,6 +2675,12 @@ impl Editor {
                 }
                 let name = self.added_column_name.trim().to_owned();
                 let kind = self.added_column_type.trim().to_ascii_lowercase();
+                let nullable = self.added_column_nullable;
+                let default_value = if nullable && self.added_column_default.is_empty() {
+                    Ok(EditedValue::Null)
+                } else {
+                    typed_value_from_input(&self.added_column_default, &kind, nullable)
+                };
                 let mut existing = match self
                     .validate_source_schema(&self.column_renames, &self.removed_columns)
                 {
@@ -2649,6 +2693,7 @@ impl Editor {
                 existing.extend(self.added_columns.iter().map(|column| column.name.clone()));
                 let validation = validate_added_column_name(&name, &existing)
                     .and_then(|()| added_column_arrow_type(&kind).map(|_| ()))
+                    .and_then(|()| default_value.clone().map(|_| ()))
                     .and_then(|()| {
                         if self.added_columns.len() >= MAX_ADDED_COLUMNS {
                             Err(format!("Added columns are limited to {MAX_ADDED_COLUMNS} per project."))
@@ -2674,6 +2719,8 @@ impl Editor {
                             id,
                             name: name.clone(),
                             kind,
+                            nullable,
+                            default_value: default_value.expect("validated default value"),
                         };
                         if self.source_headers.contains(&column.key()) {
                             self.status =
@@ -2691,7 +2738,13 @@ impl Editor {
                         self.added_column_undo.push(delta);
                         self.added_column_redo.clear();
                         self.added_column_name.clear();
-                        self.status = format!("Added nullable {:?} column {:?}; existing and inserted rows start null. Added columns are not available in filtering or sorting yet.", self.added_columns.last().map_or("string", |column| column.kind.as_str()), name);
+                        self.added_column_default.clear();
+                        self.status = format!(
+                            "Added {} {:?} column {:?}; the validated default is applied to existing and inserted rows. Added columns are not available in filtering or sorting yet.",
+                            if nullable { "nullable" } else { "required" },
+                            self.added_columns.last().map_or("string", |column| column.kind.as_str()),
+                            name
+                        );
                     }
                 }
             }
@@ -2833,7 +2886,7 @@ impl Editor {
                 } else if self.page.source_total as u64 >= INSERTED_ROW_ID {
                     self.status =
                         "Source row identity space is exhausted; insertion is unavailable.".into();
-                } else if self.page.nullable.iter().any(|nullable| !nullable) {
+                } else if self.source_nullable.iter().any(|nullable| !nullable) {
                     self.status = "A blank row can be inserted only when every source column is nullable. Non-nullable defaults are not guessed.".into();
                 } else if self.row_undo.len() >= MAX_ROW_HISTORY {
                     self.status = "Row history is limited to 100 changes; save and start a new editing session.".into();
@@ -3704,8 +3757,9 @@ impl Editor {
                 "Select a cell to rename or convert its column in the exported copy."
             )]
         };
-        let added_column_controls = row![
-            text_input("New nullable column name", &self.added_column_name)
+        let added_column_controls =
+            row![
+            text_input("New column name", &self.added_column_name)
                 .on_input(Message::AddedColumnName)
                 .width(Length::Fixed(220.0)),
             text_input(
@@ -3714,12 +3768,17 @@ impl Editor {
             )
             .on_input(Message::AddedColumnType)
             .width(Length::Fixed(420.0)),
-            button("Add nullable column").on_press(Message::AddColumn),
-            text("Defaults to null; values remain in the bounded sidecar until streamed export.")
+            checkbox("Allow nulls", self.added_column_nullable)
+                .on_toggle(Message::AddedColumnNullable),
+            text_input("Default (blank = null when nullable)", &self.added_column_default)
+                .on_input(Message::AddedColumnDefault)
+                .width(Length::Fixed(240.0)),
+            button("Add typed column").on_press(Message::AddColumn),
+            text("Defaults are type-checked, saved in the sidecar, and streamed to export.")
                 .size(12),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+            .spacing(8)
+            .align_y(Alignment::Center);
         let export = row![
             text_input("New Parquet output path", &self.destination)
                 .on_input(Message::Destination)
@@ -4050,11 +4109,11 @@ mod tests {
             ViewQuery::default(),
         ))));
 
-        editor.page.nullable[1] = false;
+        editor.source_nullable[1] = false;
         let _ = editor.update(Message::InsertRow);
         assert!(editor.inserted_rows.is_empty());
         assert!(editor.status.contains("every source column is nullable"));
-        editor.page.nullable[1] = true;
+        editor.source_nullable[1] = true;
 
         let _ = editor.update(Message::InsertRow);
         let inserted_id = *editor.inserted_rows.keys().next().unwrap();
@@ -4306,6 +4365,220 @@ mod tests {
             |_, _| {},
         )
         .is_err());
+    }
+
+    #[test]
+    fn native_added_columns_validate_nullability_defaults_and_stream_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("required-default-source.csv");
+        let source = directory.path().join("required-default-source.parquet");
+        let output = directory.path().join("required-default-output.parquet");
+        fs::write(&csv, "id,label\n1,alpha\n2,beta\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(page),
+            ViewQuery::default(),
+        ))));
+
+        let _ = editor.update(Message::AddedColumnName("missing_default".into()));
+        let _ = editor.update(Message::AddedColumnType("uint64".into()));
+        let _ = editor.update(Message::AddedColumnNullable(false));
+        let _ = editor.update(Message::AddColumn);
+        assert!(editor.status.contains("unsigned"));
+        assert!(editor.added_columns.is_empty());
+
+        let _ = editor.update(Message::AddedColumnName("exact_count".into()));
+        let _ = editor.update(Message::AddedColumnDefault(u64::MAX.to_string()));
+        let _ = editor.update(Message::AddColumn);
+        assert!(editor.status.contains("required"), "{}", editor.status);
+        assert!(!editor.page.nullable[2]);
+        assert_eq!(editor.page.rows[0][2].as_u64(), Some(u64::MAX));
+        assert_eq!(editor.page.rows[1][2].as_u64(), Some(u64::MAX));
+
+        let required = editor.added_columns.last().unwrap().clone();
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::SetNull);
+        assert!(editor.status.contains("not nullable"));
+        assert!(editor.overlay.values.is_empty());
+        let _ = editor.update(Message::Draft("-1".into()));
+        let _ = editor.update(Message::Apply);
+        assert!(editor.status.contains("unsigned"));
+        assert!(editor.overlay.values.is_empty());
+
+        let _ = editor.update(Message::AddedColumnName("tag".into()));
+        let _ = editor.update(Message::AddedColumnType("string".into()));
+        let _ = editor.update(Message::AddedColumnNullable(true));
+        let _ = editor.update(Message::AddedColumnDefault("baseline".into()));
+        let _ = editor.update(Message::AddColumn);
+        let tag = editor.added_columns.last().unwrap().clone();
+        assert!(editor.page.nullable[3]);
+        assert_eq!(editor.page.rows[0][3].as_str(), Some("baseline"));
+        assert_eq!(editor.page.rows[1][3].as_str(), Some("baseline"));
+
+        let _ = editor.update(Message::Select(1, 3));
+        let _ = editor.update(Message::Draft(String::new()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(editor.page.rows[1][3], Value::String(String::new()));
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: 1,
+                column: tag.key(),
+            }),
+            Some(&EditedValue::Text(String::new()))
+        );
+
+        let _ = editor.update(Message::InsertRow);
+        assert_eq!(editor.page.rows.len(), 3);
+        assert_eq!(editor.page.rows[2][2].as_u64(), Some(u64::MAX));
+        assert_eq!(editor.page.rows[2][3].as_str(), Some("baseline"));
+
+        editor.save_project().unwrap();
+        let mut restored = Editor::new(source.clone()).unwrap();
+        let query = restored.active_query.clone();
+        let page = load_report(source.clone(), 0, &query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((Box::new(page), query))));
+        assert!(!restored.added_columns[0].nullable);
+        assert_eq!(
+            restored.added_columns[0].default_value,
+            EditedValue::UInt64(u64::MAX)
+        );
+        assert_eq!(
+            restored.added_columns[1].default_value,
+            EditedValue::Text("baseline".into())
+        );
+        assert_eq!(restored.page.rows[0][2].as_u64(), Some(u64::MAX));
+        assert_eq!(restored.page.rows[0][3].as_str(), Some("baseline"));
+        assert_eq!(restored.page.rows[1][3].as_str(), Some(""));
+        assert_eq!(restored.page.rows[2][2].as_u64(), Some(u64::MAX));
+        assert_eq!(restored.page.rows[2][3].as_str(), Some("baseline"));
+
+        // Older v1 sidecars had only nullable, null-default added columns.
+        let mut legacy_project: Value =
+            serde_json::from_slice(&fs::read(&restored.project_path).unwrap()).unwrap();
+        for column in legacy_project["added_columns"].as_array_mut().unwrap() {
+            column.as_object_mut().unwrap().remove("nullable");
+            column.as_object_mut().unwrap().remove("default_value");
+        }
+        let legacy: EditorProject = serde_json::from_value(legacy_project).unwrap();
+        assert!(legacy.added_columns.iter().all(|column| column.nullable));
+        assert!(legacy
+            .added_columns
+            .iter()
+            .all(|column| column.default_value == EditedValue::Null));
+
+        let batch = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&source).unwrap())
+            .unwrap()
+            .with_batch_size(32)
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: restored.saved_source_size,
+                    modified_at_nanos: restored.saved_source_modified_nanos,
+                },
+                overlay: &restored.overlay,
+                column_renames: &restored.column_renames,
+                removed_columns: &restored.removed_columns,
+                column_type_overrides: &restored.column_type_overrides,
+                inserted_rows: &restored.inserted_rows,
+                removed_rows: &restored.removed_rows,
+                added_columns: &restored.added_columns,
+                active_added_columns: &restored.active_added_columns,
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let exported = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&output).unwrap())
+            .unwrap()
+            .with_batch_size(32)
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(!exported.schema().field(2).is_nullable());
+        assert_eq!(
+            exported
+                .column(2)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(0),
+            u64::MAX
+        );
+        assert_eq!(
+            exported
+                .column(2)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(1),
+            u64::MAX
+        );
+        let tags = exported
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(tags.value(0), "baseline");
+        assert_eq!(tags.value(1), "");
+        assert_eq!(exported.schema().field(3).is_nullable(), true);
+        assert_eq!(exported.num_rows(), 3);
+        assert_eq!(
+            exported
+                .column(2)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(2),
+            u64::MAX
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(batch.num_rows(), 2);
+        let before_no_overwrite = fs::read(&output).unwrap();
+        assert!(export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: restored.saved_source_size,
+                    modified_at_nanos: restored.saved_source_modified_nanos,
+                },
+                overlay: &restored.overlay,
+                column_renames: &restored.column_renames,
+                removed_columns: &restored.removed_columns,
+                column_type_overrides: &restored.column_type_overrides,
+                inserted_rows: &restored.inserted_rows,
+                removed_rows: &restored.removed_rows,
+                added_columns: &restored.added_columns,
+                active_added_columns: &restored.active_added_columns,
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .is_err());
+        assert_eq!(fs::read(&output).unwrap(), before_no_overwrite);
+        assert!(matches!(required.default_value, EditedValue::UInt64(value) if value == u64::MAX));
     }
 
     #[test]
