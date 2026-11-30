@@ -33,7 +33,10 @@ const MAX_EDIT_OVERLAY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_BYTES: usize = 64 * 1024;
 const MAX_INSERTED_ROW_CELLS: usize = 50_000;
 const MAX_INSERTED_ROW_BYTES: usize = 8 * 1024 * 1024;
+/// Row history stores fixed-size identity/removal deltas, never row payloads.
 const MAX_ROW_HISTORY: usize = 10_000;
+/// Also cap the serialized undo+redo metadata, independent of inserted values.
+const MAX_ROW_HISTORY_BYTES: usize = 512 * 1024;
 const MAX_ADDED_COLUMNS: usize = 128;
 const MAX_COLUMN_HISTORY: usize = 100;
 const INSERTED_ROW_ID: u64 = 1 << 63;
@@ -93,6 +96,65 @@ struct RowDelta {
     id: u64,
     before_removed: bool,
     after_removed: bool,
+}
+
+fn row_delta_history_bytes(delta: &RowDelta) -> usize {
+    serde_json::to_vec(delta).map_or(std::mem::size_of::<RowDelta>(), |bytes| bytes.len())
+}
+
+fn row_history_usage(undo: &[RowDelta], redo: &[RowDelta]) -> (usize, usize) {
+    let entries = undo.len().saturating_add(redo.len());
+    let bytes = undo.iter().chain(redo).map(row_delta_history_bytes).sum();
+    (entries, bytes)
+}
+
+fn push_bounded_row_history(
+    undo: &mut Vec<RowDelta>,
+    redo: &mut Vec<RowDelta>,
+    retained_bytes: usize,
+    delta: RowDelta,
+) -> Result<usize, String> {
+    let delta_bytes = row_delta_history_bytes(&delta);
+    if delta_bytes > MAX_ROW_HISTORY_BYTES {
+        return Err("row history entry exceeds the 512 KiB aggregate history budget".into());
+    }
+    let mut bytes =
+        retained_bytes.saturating_sub(redo.iter().map(row_delta_history_bytes).sum::<usize>());
+    redo.clear();
+
+    let target_entries = MAX_ROW_HISTORY * 9 / 10;
+    let target_bytes = MAX_ROW_HISTORY_BYTES * 9 / 10;
+    if undo.len().saturating_add(1) > MAX_ROW_HISTORY
+        || bytes.saturating_add(delta_bytes) > MAX_ROW_HISTORY_BYTES
+    {
+        let mut drop_count = 0usize;
+        let mut dropped_bytes = 0usize;
+        while undo.len().saturating_sub(drop_count).saturating_add(1) > target_entries
+            || bytes
+                .saturating_sub(dropped_bytes)
+                .saturating_add(delta_bytes)
+                > target_bytes
+        {
+            let Some(oldest) = undo.get(drop_count) else {
+                break;
+            };
+            dropped_bytes = dropped_bytes.saturating_add(row_delta_history_bytes(oldest));
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            undo.drain(..drop_count);
+            bytes = bytes.saturating_sub(dropped_bytes);
+        }
+    }
+    if undo.len().saturating_add(1) > MAX_ROW_HISTORY
+        || bytes.saturating_add(delta_bytes) > MAX_ROW_HISTORY_BYTES
+    {
+        return Err(
+            "row history exceeds its bounded entry or 512 KiB aggregate byte budget".into(),
+        );
+    }
+    undo.push(delta);
+    Ok(bytes.saturating_add(delta_bytes))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -341,9 +403,11 @@ fn validate_row_project(
     nullable: &[bool],
     types: &[String],
 ) -> Result<(), String> {
+    let (row_history_entries, row_history_bytes) =
+        row_history_usage(&project.row_undo, &project.row_redo);
     if source_total as u64 >= INSERTED_ROW_ID
-        || project.row_undo.len() > MAX_ROW_HISTORY
-        || project.row_redo.len() > MAX_ROW_HISTORY
+        || row_history_entries > MAX_ROW_HISTORY
+        || row_history_bytes > MAX_ROW_HISTORY_BYTES
         || project.next_insert_id >= INSERTED_ROW_ID
     {
         return Err("saved row edits exceed the editor's bounded limits".into());
@@ -920,6 +984,7 @@ struct Editor {
     removed_rows: BTreeSet<u64>,
     row_undo: Vec<RowDelta>,
     row_redo: Vec<RowDelta>,
+    row_history_bytes: usize,
     next_insert_id: u64,
     row_defaults: BTreeMap<String, EditedValue>,
     row_default_draft: String,
@@ -1856,27 +1921,32 @@ fn write_added_values(
     })
 }
 
+struct InsertedRowExportContext<'a> {
+    schema: &'a Arc<Schema>,
+    headers: &'a [String],
+    output_indices: &'a [usize],
+    inserted_rows: &'a BTreeMap<u64, Vec<EditedValue>>,
+    overlay: &'a EditOverlay,
+    added_columns: &'a [&'a AddedColumn],
+}
+
 fn inserted_record_batch(
     ids: &[u64],
-    schema: &Arc<Schema>,
-    headers: &[String],
-    output_indices: &[usize],
-    inserted_rows: &BTreeMap<u64, Vec<EditedValue>>,
-    overlay: &EditOverlay,
-    added_columns: &[&AddedColumn],
-    active_added_columns: &BTreeSet<u64>,
+    context: &InsertedRowExportContext<'_>,
 ) -> Result<arrow_array::RecordBatch, String> {
-    let mut arrays = Vec::with_capacity(schema.fields().len());
-    for (output_index, source_index) in output_indices.iter().enumerate() {
-        let name = &headers[*source_index];
+    let mut arrays = Vec::with_capacity(context.schema.fields().len());
+    for (output_index, source_index) in context.output_indices.iter().enumerate() {
+        let name = &context.headers[*source_index];
         let values = ids
             .iter()
             .map(|id| {
-                let base = inserted_rows
+                let base = context
+                    .inserted_rows
                     .get(id)
                     .and_then(|row| row.get(*source_index))
                     .ok_or("inserted row is missing a source value")?;
-                let value = overlay
+                let value = context
+                    .overlay
                     .get(&CellAddress {
                         source_row: *id,
                         column: name.clone(),
@@ -1895,7 +1965,7 @@ fn inserted_record_batch(
             .collect::<Result<Vec<_>, String>>()?;
         let text = StringArray::from(values);
         let null_count = text.null_count();
-        let target = schema.field(output_index).data_type();
+        let target = context.schema.field(output_index).data_type();
         let converted = if let DataType::Dictionary(key, value) = target {
             if key.as_ref() != &DataType::Int32 || value.as_ref() != &DataType::Utf8 {
                 return Err(format!("unsupported inserted dictionary type for {name:?}"));
@@ -1942,14 +2012,12 @@ fn inserted_record_batch(
         }
         arrays.push(converted);
     }
-    for column in added_columns
-        .iter()
-        .filter(|column| active_added_columns.contains(&column.id))
-    {
+    for column in context.added_columns {
         let values = ids
             .iter()
             .map(|id| {
-                overlay
+                context
+                    .overlay
                     .get(&CellAddress {
                         source_row: *id,
                         column: column.key(),
@@ -1959,7 +2027,8 @@ fn inserted_record_batch(
             .collect::<Vec<_>>();
         arrays.push(write_added_values(&column.kind, column.nullable, &values)?);
     }
-    arrow_array::RecordBatch::try_new(schema.clone(), arrays).map_err(|error| error.to_string())
+    arrow_array::RecordBatch::try_new(context.schema.clone(), arrays)
+        .map_err(|error| error.to_string())
 }
 
 fn flush_selected_source_rows(
@@ -2132,6 +2201,14 @@ fn export_edited_copy_with_schema(
         output_fields,
         input_schema.metadata().clone(),
     ));
+    let inserted_export = InsertedRowExportContext {
+        schema: &output_schema,
+        headers: &headers,
+        output_indices: &output_indices,
+        inserted_rows,
+        overlay,
+        added_columns: &active_added,
+    };
     let parent = output
         .parent()
         .ok_or("output path must include a parent directory")?;
@@ -2265,16 +2342,7 @@ fn export_edited_copy_with_schema(
                         .collect::<Vec<_>>();
                     if !active.is_empty() {
                         job.check().map_err(|error| error.to_string())?;
-                        let inserted = inserted_record_batch(
-                            &active,
-                            &output_schema,
-                            &headers,
-                            &output_indices,
-                            inserted_rows,
-                            overlay,
-                            &active_added,
-                            active_added_columns,
-                        )?;
+                        let inserted = inserted_record_batch(&active, &inserted_export)?;
                         writer.write(&inserted).map_err(|error| error.to_string())?;
                     }
                 }
@@ -2304,16 +2372,7 @@ fn export_edited_copy_with_schema(
         .collect::<Vec<_>>();
     if !active_trailing.is_empty() {
         job.check().map_err(|error| error.to_string())?;
-        let batch = inserted_record_batch(
-            &active_trailing,
-            &output_schema,
-            &headers,
-            &output_indices,
-            inserted_rows,
-            overlay,
-            &active_added,
-            active_added_columns,
-        )?;
+        let batch = inserted_record_batch(&active_trailing, &inserted_export)?;
         writer.write(&batch).map_err(|error| error.to_string())?;
         progress(total_rows as u64, total_rows as u64);
     }
@@ -2679,6 +2738,7 @@ impl Editor {
             removed_rows: BTreeSet::new(),
             row_undo: Vec::new(),
             row_redo: Vec::new(),
+            row_history_bytes: 0,
             next_insert_id: 0,
             row_defaults: BTreeMap::new(),
             row_default_draft: String::new(),
@@ -2821,14 +2881,13 @@ impl Editor {
         if !exists {
             return Err("row change refers to an unknown stable row identity".into());
         }
-        if self.row_undo.len() >= MAX_ROW_HISTORY {
-            return Err(format!(
-                "structural row history is limited to {MAX_ROW_HISTORY} changes; save and start a new editing session"
-            ));
-        }
+        self.row_history_bytes = push_bounded_row_history(
+            &mut self.row_undo,
+            &mut self.row_redo,
+            self.row_history_bytes,
+            delta.clone(),
+        )?;
         self.commit_row_state(delta.clone(), false);
-        self.row_undo.push(delta);
-        self.row_redo.clear();
         Ok(())
     }
 
@@ -3245,8 +3304,6 @@ impl Editor {
                         .collect::<Vec<_>>()
                         .join(", ");
                     self.status = format!("Set a validated inserted-row default for required source columns first: {required}.");
-                } else if self.row_undo.len() >= MAX_ROW_HISTORY {
-                    self.status = format!("Structural row history is limited to {MAX_ROW_HISTORY} changes; save and start a new editing session.");
                 } else if self.next_insert_id >= INSERTED_ROW_ID {
                     self.status = "Inserted-row identity space is exhausted.".into();
                 } else {
@@ -3845,6 +3902,8 @@ impl Editor {
                                 self.removed_rows = project.removed_rows.clone();
                                 self.row_undo = project.row_undo.clone();
                                 self.row_redo = project.row_redo.clone();
+                                self.row_history_bytes =
+                                    row_history_usage(&self.row_undo, &self.row_redo).1;
                                 self.next_insert_id = project.next_insert_id;
                                 self.row_defaults = project.row_defaults.clone();
                             }
@@ -3859,6 +3918,7 @@ impl Editor {
                                 self.removed_rows.clear();
                                 self.row_undo.clear();
                                 self.row_redo.clear();
+                                self.row_history_bytes = 0;
                                 self.row_defaults.clear();
                                 project_status = Some(error);
                             }
@@ -4741,7 +4801,7 @@ mod tests {
         let _ = editor.update(Message::UndoRow);
         assert!(editor
             .removed_rows
-            .contains(&(*editor.inserted_rows.keys().next_back().unwrap())));
+            .contains(editor.inserted_rows.keys().next_back().unwrap()));
         let _ = editor.update(Message::RedoRow);
         assert!(!editor
             .removed_rows
@@ -4797,6 +4857,51 @@ mod tests {
             vec![EditedValue::Null; MAX_INSERTED_ROW_CELLS + 1].as_slice()
         ))
         .is_err());
+    }
+
+    #[test]
+    fn row_undo_redo_metadata_stays_within_aggregate_memory_bounds() {
+        let mut undo = Vec::new();
+        let mut redo = Vec::new();
+        let mut retained_bytes = 0usize;
+        for index in 0..MAX_ROW_HISTORY {
+            let delta = RowDelta {
+                id: INSERTED_ROW_ID | index as u64,
+                before_removed: index % 2 == 0,
+                after_removed: index % 2 != 0,
+            };
+            retained_bytes =
+                push_bounded_row_history(&mut undo, &mut redo, retained_bytes, delta).unwrap();
+        }
+        let (entries, measured_bytes) = row_history_usage(&undo, &redo);
+        assert_eq!(measured_bytes, retained_bytes);
+        assert!(entries <= MAX_ROW_HISTORY);
+        assert!(measured_bytes <= MAX_ROW_HISTORY_BYTES);
+        // The byte cap is intentionally stricter than the entry cap for this
+        // serialized history shape, demonstrating a real aggregate limit.
+        assert!(entries < MAX_ROW_HISTORY);
+
+        let redo_entry = undo.pop().unwrap();
+        redo.push(redo_entry);
+        let (entries_after_undo, bytes_after_undo) = row_history_usage(&undo, &redo);
+        assert_eq!(entries_after_undo, entries);
+        assert_eq!(bytes_after_undo, retained_bytes);
+        retained_bytes = push_bounded_row_history(
+            &mut undo,
+            &mut redo,
+            retained_bytes,
+            RowDelta {
+                id: INSERTED_ROW_ID | (MAX_ROW_HISTORY as u64 + 1),
+                before_removed: false,
+                after_removed: true,
+            },
+        )
+        .unwrap();
+        let (entries_after_new_action, bytes_after_new_action) = row_history_usage(&undo, &redo);
+        assert_eq!(entries_after_new_action, undo.len());
+        assert_eq!(bytes_after_new_action, retained_bytes);
+        assert!(bytes_after_new_action <= MAX_ROW_HISTORY_BYTES);
+        assert!(entries_after_new_action <= MAX_ROW_HISTORY);
     }
 
     #[test]
