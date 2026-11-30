@@ -468,6 +468,16 @@ struct SourceFingerprint {
     modified_at_nanos: Option<u128>,
 }
 
+struct EditedExport<'a> {
+    source: &'a Path,
+    output: &'a Path,
+    fingerprint: SourceFingerprint,
+    overlay: &'a EditOverlay,
+    column_renames: &'a BTreeMap<String, String>,
+    removed_columns: &'a BTreeSet<String>,
+    job: &'a localwright_core::Job,
+}
+
 fn project_path(source: &Path) -> PathBuf {
     let mut name = source.as_os_str().to_os_string();
     name.push(".dse.json");
@@ -1103,6 +1113,7 @@ fn apply_column_rename(
     Ok(())
 }
 
+#[cfg(test)]
 fn export_edited_copy_with_names(
     source: &Path,
     output: &Path,
@@ -1113,27 +1124,32 @@ fn export_edited_copy_with_names(
     progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     export_edited_copy_with_schema(
-        source,
-        output,
-        fingerprint,
-        overlay,
-        column_renames,
-        &BTreeSet::new(),
-        job,
+        EditedExport {
+            source,
+            output,
+            fingerprint,
+            overlay,
+            column_renames,
+            removed_columns: &BTreeSet::new(),
+            job,
+        },
         progress,
     )
 }
 
 fn export_edited_copy_with_schema(
-    source: &Path,
-    output: &Path,
-    fingerprint: SourceFingerprint,
-    overlay: &EditOverlay,
-    column_renames: &BTreeMap<String, String>,
-    removed_columns: &BTreeSet<String>,
-    job: &localwright_core::Job,
+    export: EditedExport<'_>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    let EditedExport {
+        source,
+        output,
+        fingerprint,
+        overlay,
+        column_renames,
+        removed_columns,
+        job,
+    } = export;
     if output.as_os_str().is_empty() || output.exists() {
         return Err("choose a new output path that does not already exist".into());
     }
@@ -1749,13 +1765,15 @@ impl Editor {
                     .name("data-studio-edit-export".into())
                     .spawn(move || {
                         let result = export_edited_copy_with_schema(
-                            &source,
-                            &output,
-                            fingerprint,
-                            &overlay,
-                            &column_renames,
-                            &removed_columns,
-                            &worker_job,
+                            EditedExport {
+                                source: &source,
+                                output: &output,
+                                fingerprint,
+                                overlay: &overlay,
+                                column_renames: &column_renames,
+                                removed_columns: &removed_columns,
+                                job: &worker_job,
+                            },
                             |done, total| {
                                 let _ = sender.unbounded_send(Message::ExportProgress(done, total));
                             },
@@ -2481,16 +2499,18 @@ mod tests {
         assert!(restored.page.rows[1][2].is_null());
 
         export_edited_copy_with_schema(
-            &source,
-            &output,
-            SourceFingerprint {
-                size: editor.saved_source_size,
-                modified_at_nanos: editor.saved_source_modified_nanos,
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: editor.saved_source_size,
+                    modified_at_nanos: editor.saved_source_modified_nanos,
+                },
+                overlay: &editor.overlay,
+                column_renames: &editor.column_renames,
+                removed_columns: &editor.removed_columns,
+                job: &localwright_core::Job::new(),
             },
-            &editor.overlay,
-            &editor.column_renames,
-            &editor.removed_columns,
-            &localwright_core::Job::new(),
             |_, _| {},
         )
         .unwrap();
