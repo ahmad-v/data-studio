@@ -314,6 +314,10 @@ struct EditorProject {
     row_redo: Vec<RowDelta>,
     #[serde(default)]
     next_insert_id: u64,
+    /// Typed values used only for future inserted rows. Keyed by immutable
+    /// source field identity; absent entries remain null for nullable fields.
+    #[serde(default)]
+    row_defaults: BTreeMap<String, EditedValue>,
     #[serde(default)]
     added_columns: Vec<AddedColumn>,
     #[serde(default)]
@@ -330,6 +334,7 @@ fn validate_row_project(
     project: &EditorProject,
     source_total: usize,
     nullable: &[bool],
+    types: &[String],
 ) -> Result<(), String> {
     if source_total as u64 >= INSERTED_ROW_ID
         || project.inserted_rows.len() > MAX_INSERTED_ROWS
@@ -344,10 +349,15 @@ fn validate_row_project(
         if row.id & INSERTED_ROW_ID == 0
             || row.values.len() != project.headers.len()
             || !inserted.insert(row.id)
-            || row
-                .values
-                .iter()
-                .any(|value| !matches!(value, EditedValue::Null))
+            || row.values.iter().enumerate().any(|(index, value)| {
+                types.get(index).is_none_or(|kind| {
+                    !saved_edit_matches_type(
+                        value,
+                        kind,
+                        nullable.get(index).copied().unwrap_or(false),
+                    )
+                })
+            })
         {
             return Err("saved inserted-row data is invalid".into());
         }
@@ -446,8 +456,24 @@ fn validate_row_project(
     }) {
         return Err("saved cell edit refers to a row or column outside the project schema".into());
     }
-    if !project.inserted_rows.is_empty() && nullable.iter().any(|nullable| !nullable) {
-        return Err("saved inserted rows require nullable source columns".into());
+    if project.row_defaults.iter().any(|(column, value)| {
+        let Some(index) = project.headers.iter().position(|header| header == column) else {
+            return true;
+        };
+        types.get(index).is_none_or(|kind| {
+            !saved_edit_matches_type(value, kind, nullable.get(index).copied().unwrap_or(false))
+        })
+    }) {
+        return Err("saved inserted-row defaults do not match the source schema".into());
+    }
+    if !project.inserted_rows.is_empty()
+        && project.inserted_rows.iter().any(|row| {
+            row.values.iter().enumerate().any(|(index, value)| {
+                !nullable.get(index).copied().unwrap_or(false) && matches!(value, EditedValue::Null)
+            })
+        })
+    {
+        return Err("saved inserted rows leave a required source field empty".into());
     }
     if project.edits.iter().any(|entry| {
         if let Some(column) = project
@@ -712,6 +738,9 @@ enum Message {
     RemoveRow,
     UndoRow,
     RedoRow,
+    RowDefaultDraft(String),
+    SetRowDefault,
+    ClearRowDefault,
     AddColumn,
     UndoAddedColumn,
     RedoAddedColumn,
@@ -772,6 +801,8 @@ struct Editor {
     row_undo: Vec<RowDelta>,
     row_redo: Vec<RowDelta>,
     next_insert_id: u64,
+    row_defaults: BTreeMap<String, EditedValue>,
+    row_default_draft: String,
     added_columns: Vec<AddedColumn>,
     active_added_columns: BTreeSet<u64>,
     added_column_undo: Vec<AddedColumnDelta>,
@@ -2417,6 +2448,8 @@ impl Editor {
             row_undo: Vec::new(),
             row_redo: Vec::new(),
             next_insert_id: 0,
+            row_defaults: BTreeMap::new(),
+            row_default_draft: String::new(),
             added_columns,
             active_added_columns,
             added_column_undo,
@@ -2609,6 +2642,14 @@ impl Editor {
                         .get(source_name)
                         .cloned()
                         .unwrap_or_else(|| self.page.types[column].clone());
+                    self.row_default_draft = self
+                        .row_defaults
+                        .get(source_name)
+                        .map(|value| match value {
+                            EditedValue::Null => String::new(),
+                            _ => display(&json_from_edit(value), &self.source_types[column]),
+                        })
+                        .unwrap_or_default();
                 }
             }
             Message::ToggleRangeSelection => {
@@ -2663,6 +2704,55 @@ impl Editor {
             Message::Destination(value) => self.destination = value,
             Message::RenameDraft(value) => self.rename_draft = value,
             Message::TypeDraft(value) => self.type_draft = value,
+            Message::RowDefaultDraft(value) => self.row_default_draft = value,
+            Message::SetRowDefault => {
+                if let Some((_, column)) = self.selected {
+                    let Some(source_name) = self.page.column_keys.get(column).cloned() else {
+                        self.status = "Select a source column first.".into();
+                        return Task::none();
+                    };
+                    if source_name.starts_with(ADDED_COLUMN_PREFIX) {
+                        self.status =
+                            "Added-column defaults are configured when the column is created."
+                                .into();
+                        return Task::none();
+                    }
+                    match typed_value_from_input(
+                        &self.row_default_draft,
+                        &self.source_types[column],
+                        self.source_nullable[column],
+                    ) {
+                        Ok(EditedValue::Null) => {
+                            self.row_defaults.remove(&source_name);
+                            self.status = format!(
+                                "Inserted rows will use null for nullable column {source_name:?}."
+                            );
+                        }
+                        Ok(value) => {
+                            self.row_defaults.insert(source_name.clone(), value);
+                            self.status = format!("Validated default saved for future inserted rows in {source_name:?}.");
+                        }
+                        Err(error) => self.status = error,
+                    }
+                } else {
+                    self.status =
+                        "Select a source column before setting its inserted-row default.".into();
+                }
+            }
+            Message::ClearRowDefault => {
+                if let Some((_, column)) = self.selected {
+                    if let Some(source_name) = self.page.column_keys.get(column).cloned() {
+                        if self.row_defaults.remove(&source_name).is_some() {
+                            self.status =
+                                format!("Inserted-row default cleared for {source_name:?}.");
+                        } else {
+                            self.status =
+                                "No explicit inserted-row default was set for this column.".into();
+                        }
+                        self.row_default_draft.clear();
+                    }
+                }
+            }
             Message::AddedColumnName(value) => self.added_column_name = value,
             Message::AddedColumnType(value) => self.added_column_type = value,
             Message::AddedColumnDefault(value) => self.added_column_default = value,
@@ -2886,8 +2976,22 @@ impl Editor {
                 } else if self.page.source_total as u64 >= INSERTED_ROW_ID {
                     self.status =
                         "Source row identity space is exhausted; insertion is unavailable.".into();
-                } else if self.source_nullable.iter().any(|nullable| !nullable) {
-                    self.status = "A blank row can be inserted only when every source column is nullable. Non-nullable defaults are not guessed.".into();
+                } else if self.source_headers.iter().enumerate().any(|(index, name)| {
+                    !self.source_nullable.get(index).copied().unwrap_or(false)
+                        && !self.row_defaults.contains_key(name)
+                }) {
+                    let required = self
+                        .source_headers
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, name)| {
+                            !self.source_nullable.get(*index).copied().unwrap_or(false)
+                                && !self.row_defaults.contains_key(*name)
+                        })
+                        .map(|(_, name)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.status = format!("Set a validated inserted-row default for required source columns first: {required}.");
                 } else if self.row_undo.len() >= MAX_ROW_HISTORY {
                     self.status = "Row history is limited to 100 changes; save and start a new editing session.".into();
                 } else if self.next_insert_id >= INSERTED_ROW_ID {
@@ -2895,7 +2999,16 @@ impl Editor {
                 } else {
                     let id = INSERTED_ROW_ID | self.next_insert_id;
                     self.next_insert_id += 1;
-                    let values = vec![EditedValue::Null; self.source_headers.len()];
+                    let values = self
+                        .source_headers
+                        .iter()
+                        .map(|name| {
+                            self.row_defaults
+                                .get(name)
+                                .cloned()
+                                .unwrap_or(EditedValue::Null)
+                        })
+                        .collect::<Vec<_>>();
                     self.inserted_rows.insert(id, values);
                     let delta = RowDelta {
                         id,
@@ -2905,7 +3018,7 @@ impl Editor {
                     match self.apply_row_change(delta) {
                         Ok(()) => {
                             self.selected = Some((self.page.rows.len() - 1, 0));
-                            self.status = "Inserted a blank row at the end; its fields are null until edited. Row undo/redo preserves its identity.".into();
+                            self.status = "Inserted a typed row using validated column defaults and nulls for nullable fields. Row undo/redo preserves its identity.".into();
                         }
                         Err(error) => {
                             self.inserted_rows.remove(&id);
@@ -3346,11 +3459,16 @@ impl Editor {
                         self.added_column_undo.clear();
                         self.added_column_redo.clear();
                         self.next_added_column_id = 0;
+                        self.row_defaults.clear();
                     } else {
                         // Validate the complete persisted row overlay before moving any
                         // of the other project fields into editor state.
-                        let row_validation =
-                            validate_row_project(&project, page.source_total, &page.nullable);
+                        let row_validation = validate_row_project(
+                            &project,
+                            page.source_total,
+                            &page.nullable,
+                            &page.types,
+                        );
                         match validate_column_schema(
                             &page.headers,
                             &project.column_renames,
@@ -3442,6 +3560,7 @@ impl Editor {
                                 self.row_undo = project.row_undo.clone();
                                 self.row_redo = project.row_redo.clone();
                                 self.next_insert_id = project.next_insert_id;
+                                self.row_defaults = project.row_defaults.clone();
                             }
                             Err(error) => {
                                 self.added_columns.clear();
@@ -3453,6 +3572,7 @@ impl Editor {
                                 self.removed_rows.clear();
                                 self.row_undo.clear();
                                 self.row_redo.clear();
+                                self.row_defaults.clear();
                                 project_status = Some(error);
                             }
                         }
@@ -3532,6 +3652,7 @@ impl Editor {
             row_undo: self.row_undo.clone(),
             row_redo: self.row_redo.clone(),
             next_insert_id: self.next_insert_id,
+            row_defaults: self.row_defaults.clone(),
             added_columns: self.added_columns.clone(),
             active_added_columns: self.active_added_columns.clone(),
             added_column_undo: self.added_column_undo.clone(),
@@ -3757,6 +3878,40 @@ impl Editor {
                 "Select a cell to rename or convert its column in the exported copy."
             )]
         };
+        let row_default_controls = if let Some((_, column)) = self.selected {
+            let source_column = self.page.column_keys.get(column);
+            let is_added = source_column.is_some_and(|name| name.starts_with(ADDED_COLUMN_PREFIX));
+            row![
+                text("Default for future inserted rows"),
+                text_input(
+                    "Typed default (blank = null if nullable)",
+                    &self.row_default_draft
+                )
+                .on_input(Message::RowDefaultDraft)
+                .on_submit(Message::SetRowDefault)
+                .width(Length::Fixed(280.0)),
+                button("Set row default")
+                    .on_press_maybe((!is_added).then_some(Message::SetRowDefault)),
+                button("Clear row default")
+                    .on_press_maybe((!is_added).then_some(Message::ClearRowDefault)),
+                text(
+                    source_column
+                        .and_then(|name| self.row_defaults.get(name))
+                        .map(|value| format!(
+                            "Saved: {}",
+                            display(&json_from_edit(value), &self.page.types[column])
+                        ))
+                        .unwrap_or_else(|| "No explicit default".into())
+                )
+                .size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        } else {
+            row![text(
+                "Select a source column to configure the typed default for future inserted rows."
+            )]
+        };
         let added_column_controls =
             row![
             text_input("New column name", &self.added_column_name)
@@ -3821,6 +3976,7 @@ impl Editor {
                 scrollable(table).height(Length::Fill),
                 editor,
                 schema_editor,
+                row_default_controls,
                 added_column_controls,
                 export,
                 text(&self.status).wrapping(text::Wrapping::WordOrGlyph),
@@ -4109,16 +4265,39 @@ mod tests {
             ViewQuery::default(),
         ))));
 
+        editor.source_nullable[0] = false;
         editor.source_nullable[1] = false;
         let _ = editor.update(Message::InsertRow);
         assert!(editor.inserted_rows.is_empty());
-        assert!(editor.status.contains("every source column is nullable"));
-        editor.source_nullable[1] = true;
+        assert!(editor
+            .status
+            .contains("Set a validated inserted-row default"));
+
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::RowDefaultDraft("not-an-integer".into()));
+        let _ = editor.update(Message::SetRowDefault);
+        assert!(editor.status.contains("signed 64-bit integer range"));
+        assert!(!editor.row_defaults.contains_key("id"));
+        let _ = editor.update(Message::RowDefaultDraft("7".into()));
+        let _ = editor.update(Message::SetRowDefault);
+        assert_eq!(editor.row_defaults.get("id"), Some(&EditedValue::Int64(7)));
+        let _ = editor.update(Message::Select(0, 1));
+        let _ = editor.update(Message::RowDefaultDraft("inserted".into()));
+        let _ = editor.update(Message::SetRowDefault);
+        assert_eq!(
+            editor.row_defaults.get("label"),
+            Some(&EditedValue::Text("inserted".into()))
+        );
 
         let _ = editor.update(Message::InsertRow);
         let inserted_id = *editor.inserted_rows.keys().next().unwrap();
         assert_ne!(inserted_id & INSERTED_ROW_ID, 0);
         assert_eq!(editor.page.source_row_indices.last(), Some(&inserted_id));
+        assert_eq!(editor.page.rows.last().unwrap()[0].as_i64(), Some(7));
+        assert_eq!(
+            editor.page.rows.last().unwrap()[1].as_str(),
+            Some("inserted")
+        );
         let _ = editor.update(Message::UndoRow);
         assert!(editor.removed_rows.contains(&inserted_id));
         let _ = editor.update(Message::RedoRow);
@@ -4146,6 +4325,16 @@ mod tests {
         let _ = editor.update(Message::UndoRow);
 
         editor.save_project().unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(&editor.project_path).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<EditedValue>(saved["row_defaults"]["id"].clone()).unwrap(),
+            EditedValue::Int64(7)
+        );
+        let mut legacy: Value = saved;
+        legacy.as_object_mut().unwrap().remove("row_defaults");
+        let legacy: EditorProject = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.row_defaults.is_empty());
         let mut restored = Editor::new(source.clone()).unwrap();
         let restored_page = load_report(source.clone(), 0, &restored.active_query).unwrap();
         let _ = restored.update(Message::PageLoaded(Ok((
@@ -4155,6 +4344,7 @@ mod tests {
         assert_eq!(restored.page.source_row_indices.last(), Some(&inserted_id));
         assert_eq!(restored.row_undo.len(), 1);
         assert_eq!(restored.row_redo.len(), 1);
+        assert_eq!(restored.row_defaults, editor.row_defaults);
         assert_eq!(
             restored.overlay.get(&CellAddress {
                 source_row: inserted_id,
@@ -4193,7 +4383,7 @@ mod tests {
         assert_eq!(exported.rows[0][0].as_i64(), Some(2));
         assert_eq!(exported.rows[0][1].as_str(), Some("beta"));
         assert_eq!(exported.rows[1][0].as_i64(), Some(3));
-        assert!(exported.rows[1][1].is_null());
+        assert_eq!(exported.rows[1][1].as_str(), Some("inserted"));
     }
 
     #[test]
