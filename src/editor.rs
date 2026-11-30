@@ -2235,7 +2235,7 @@ mod tests {
     #[test]
     fn schema_column_exclusion_must_leave_one_column_and_reject_unknown_names() {
         let headers = vec!["left".to_owned(), "right".to_owned()];
-        let all_removed = BTreeSet::from(headers.clone());
+        let all_removed = headers.iter().cloned().collect::<BTreeSet<_>>();
         assert!(validate_column_schema(&headers, &BTreeMap::new(), &all_removed).is_err());
         let one_removed = BTreeSet::from(["left".to_owned()]);
         assert_eq!(
