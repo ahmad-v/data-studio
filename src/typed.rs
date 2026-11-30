@@ -10986,6 +10986,35 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&output).unwrap(), output_before);
+
+        let failed_output = directory.path().join("failed.csv");
+        let invalid_parameter = serde_json::to_string(&json!({
+            "join": {
+                "right_path":"right.csv",
+                "left_keys":["k"],
+                "right_keys":["lookup"],
+                "kind":"inner"
+            },
+            "query": {
+                "columns":["k"],
+                "filter":{"column":"unknown","comparison":"eq","value":"x"}
+            }
+        }))
+        .unwrap();
+        assert!(TypedTable::stream_typed_join_pipeline_to_output(
+            &left,
+            &failed_output,
+            b',',
+            &invalid_parameter,
+            &Job::new(),
+        )
+        .is_err());
+        assert!(
+            !failed_output.exists(),
+            "a failed post-join query must not publish output"
+        );
+        assert_eq!(std::fs::read(&left).unwrap(), left_before);
+        assert_eq!(std::fs::read(&right).unwrap(), right_before);
     }
 
     #[test]
