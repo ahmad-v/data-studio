@@ -299,26 +299,29 @@ fn validate_row_project(
         if row.id & INSERTED_ROW_ID == 0
             || row.values.len() != project.headers.len()
             || !inserted.insert(row.id)
-            || row.values.iter().any(|value| !matches!(value, EditedValue::Null))
+            || row
+                .values
+                .iter()
+                .any(|value| !matches!(value, EditedValue::Null))
         {
             return Err("saved inserted-row data is invalid".into());
         }
     }
-    if project
-        .removed_rows
+    if project.removed_rows.iter().any(|id| {
+        (*id & INSERTED_ROW_ID == 0 && *id >= source_total as u64)
+            || (*id & INSERTED_ROW_ID != 0 && !inserted.contains(id))
+    }) || project
+        .row_undo
         .iter()
-        .any(|id| (*id & INSERTED_ROW_ID == 0 && *id >= source_total as u64)
-            || (*id & INSERTED_ROW_ID != 0 && !inserted.contains(id)))
-        || project
-            .row_undo
-            .iter()
-            .chain(&project.row_redo)
-            .any(|delta| {
-                delta.id & INSERTED_ROW_ID == 0 && delta.id >= source_total as u64
-                    || delta.id & INSERTED_ROW_ID != 0 && !inserted.contains(&delta.id)
-            })
+        .chain(&project.row_redo)
+        .any(|delta| {
+            delta.id & INSERTED_ROW_ID == 0 && delta.id >= source_total as u64
+                || delta.id & INSERTED_ROW_ID != 0 && !inserted.contains(&delta.id)
+        })
     {
-        return Err("saved row history refers to a row outside the source or inserted-row overlay".into());
+        return Err(
+            "saved row history refers to a row outside the source or inserted-row overlay".into(),
+        );
     }
     let max_counter = inserted
         .iter()
@@ -367,7 +370,9 @@ fn saved_edit_matches_type(value: &EditedValue, kind: &str, nullable: bool) -> b
         EditedValue::Boolean(_) => kind == "boolean",
         EditedValue::Int64(_) => kind == "int64",
         EditedValue::UInt64(_) => kind == "uint64",
-        EditedValue::Float64(value) => kind == "float64" && value.parse::<f64>().is_ok_and(f64::is_finite),
+        EditedValue::Float64(value) => {
+            kind == "float64" && value.parse::<f64>().is_ok_and(f64::is_finite)
+        }
         EditedValue::Text(_) => matches!(kind, "string" | "categorical"),
         EditedValue::Temporal(value) => match kind {
             "date" => valid_date(value),
@@ -511,10 +516,8 @@ impl Page {
                 .ok_or("row count is missing")?,
         )
         .map_err(|_| "row count exceeds platform limits")?;
-        let source_total = usize::try_from(
-            report["source_rows"].as_u64().unwrap_or(total as u64),
-        )
-        .map_err(|_| "source row count exceeds platform limits")?;
+        let source_total = usize::try_from(report["source_rows"].as_u64().unwrap_or(total as u64))
+            .map_err(|_| "source row count exceeds platform limits")?;
         if source_total < total || offset.saturating_add(rows.len()) > total {
             return Err("page rows exceed the dataset bounds".into());
         }
@@ -1492,9 +1495,9 @@ fn export_edited_copy_with_schema(
         .collect::<Vec<_>>();
     if total_rows as u64 >= INSERTED_ROW_ID
         || inserted_rows.len() > MAX_INSERTED_ROWS
-        || inserted_rows.iter().any(|(id, values)| {
-            *id & INSERTED_ROW_ID == 0 || values.len() != headers.len()
-        })
+        || inserted_rows
+            .iter()
+            .any(|(id, values)| *id & INSERTED_ROW_ID == 0 || values.len() != headers.len())
         || removed_rows.iter().any(|row| {
             (*row & INSERTED_ROW_ID == 0 && *row >= total_rows as u64)
                 || (*row & INSERTED_ROW_ID != 0 && !inserted_rows.contains_key(row))
@@ -1595,11 +1598,9 @@ fn export_edited_copy_with_schema(
             .map(|row| !removed_rows.contains(&((source_offset + row) as u64)))
             .collect::<Vec<_>>();
         if keep.iter().any(|keep| !*keep) {
-            let filtered = arrow_select::filter::filter_record_batch(
-                &transformed,
-                &BooleanArray::from(keep),
-            )
-            .map_err(|error| error.to_string())?;
+            let filtered =
+                arrow_select::filter::filter_record_batch(&transformed, &BooleanArray::from(keep))
+                    .map_err(|error| error.to_string())?;
             if filtered.num_rows() > 0 {
                 writer.write(&filtered).map_err(|error| error.to_string())?;
             }
@@ -1659,7 +1660,9 @@ fn export_edited_copy_with_schema(
             let target = output_schema.field(arrays.len()).data_type();
             let converted = if let DataType::Dictionary(key, value) = target {
                 if key.as_ref() != &DataType::Int32 || value.as_ref() != &DataType::Utf8 {
-                    return Err(format!("unsupported inserted dictionary type for {source_name:?}"));
+                    return Err(format!(
+                        "unsupported inserted dictionary type for {source_name:?}"
+                    ));
                 }
                 let mut ids = std::collections::HashMap::<String, i32>::new();
                 let mut categories = Vec::<String>::new();
@@ -2077,11 +2080,7 @@ impl Editor {
         }
         self.page.total = self.page.query_total;
         if self.active_query.is_empty()
-            && self
-                .page
-                .offset
-                .saturating_add(self.base_rows.len())
-                == self.page.query_total
+            && self.page.offset.saturating_add(self.base_rows.len()) == self.page.query_total
         {
             for (id, values) in &self.inserted_rows {
                 let mut row = values.iter().map(json_from_edit).collect::<Vec<_>>();
@@ -2099,7 +2098,7 @@ impl Editor {
             self.page.total = self
                 .page
                 .query_total
-            .saturating_add(self.inserted_rows.len());
+                .saturating_add(self.inserted_rows.len());
         }
     }
 
@@ -2127,7 +2126,10 @@ impl Editor {
             return Err("row change refers to an unknown stable row identity".into());
         }
         if self.row_undo.len() >= MAX_ROW_HISTORY {
-            return Err("row history is limited to 100 changes; save and start a new editing session".into());
+            return Err(
+                "row history is limited to 100 changes; save and start a new editing session"
+                    .into(),
+            );
         }
         self.commit_row_state(delta.clone(), false);
         self.row_undo.push(delta);
@@ -2317,7 +2319,8 @@ impl Editor {
             }
             Message::InsertRow => {
                 if self.page.headers.is_empty() {
-                    self.status = "Wait for the source schema to load before inserting a row.".into();
+                    self.status =
+                        "Wait for the source schema to load before inserting a row.".into();
                 } else if !self.active_query.is_empty() {
                     self.status = "Clear filtering and sorting before inserting a row.".into();
                 } else if self.page.offset.saturating_add(self.base_rows.len())
@@ -2325,9 +2328,12 @@ impl Editor {
                 {
                     self.status = "Go to the final source page before inserting a row.".into();
                 } else if self.inserted_rows.len() >= MAX_INSERTED_ROWS {
-                    self.status = format!("Inserted rows are limited to {MAX_INSERTED_ROWS} per edit project.");
+                    self.status = format!(
+                        "Inserted rows are limited to {MAX_INSERTED_ROWS} per edit project."
+                    );
                 } else if self.page.source_total as u64 >= INSERTED_ROW_ID {
-                    self.status = "Source row identity space is exhausted; insertion is unavailable.".into();
+                    self.status =
+                        "Source row identity space is exhausted; insertion is unavailable.".into();
                 } else if self.page.nullable.iter().any(|nullable| !nullable) {
                     self.status = "A blank row can be inserted only when every source column is nullable. Non-nullable defaults are not guessed.".into();
                 } else if self.row_undo.len() >= MAX_ROW_HISTORY {
@@ -2368,7 +2374,10 @@ impl Editor {
                         match self.apply_row_change(delta) {
                             Ok(()) => {
                                 self.status = if was_removed {
-                                    format!("{} restored for the exported copy.", display_row_identity(id))
+                                    format!(
+                                        "{} restored for the exported copy.",
+                                        display_row_identity(id)
+                                    )
                                 } else {
                                     format!("{} is marked for removal from new exports; source remains unchanged.", display_row_identity(id))
                                 };
@@ -2382,7 +2391,9 @@ impl Editor {
                 if let Some(delta) = self.row_undo.pop() {
                     self.commit_row_state(delta.clone(), true);
                     self.row_redo.push(delta);
-                    self.status = "Last row insertion/removal undone; stable row identities are retained.".into();
+                    self.status =
+                        "Last row insertion/removal undone; stable row identities are retained."
+                            .into();
                 }
             }
             Message::RedoRow => {
@@ -2793,18 +2804,19 @@ impl Editor {
                         }
                         let row_validation =
                             validate_row_project(&project, page.source_total, &page.nullable);
-                        match (row_validation.as_ref(), EditOverlay::restore(
-                            project.edits,
-                            project.undo,
-                            project.redo,
-                        )) {
+                        match (
+                            row_validation.as_ref(),
+                            EditOverlay::restore(project.edits, project.undo, project.redo),
+                        ) {
                             (Ok(()), Ok(overlay)) => self.overlay = overlay,
                             (Err(error), _) => {
                                 self.overlay = EditOverlay::default();
-                                project_status = Some(format!("Saved edit project is invalid: {error}"));
+                                project_status =
+                                    Some(format!("Saved edit project is invalid: {error}"));
                             }
                             (_, Err(error)) => {
-                                project_status = Some(format!("Saved edit project is invalid: {error}"));
+                                project_status =
+                                    Some(format!("Saved edit project is invalid: {error}"));
                             }
                         }
                         match validate_type_overrides(
@@ -3055,8 +3067,7 @@ impl Editor {
             } else {
                 label
             };
-            let mut line = row![text(label).width(Length::Fixed(90.0))]
-            .spacing(4);
+            let mut line = row![text(label).width(Length::Fixed(90.0))].spacing(4);
             for (column, value) in cells.iter().enumerate() {
                 let label = display(value, &self.page.types[column]);
                 let selected =
@@ -3086,7 +3097,10 @@ impl Editor {
             let row_id = self.page.source_row_indices[row];
             let row_caption = format!("Edit {}", display_row_identity(row_id));
             row![
-                text(format!("{row_caption}, {} ({type_label})", self.page.headers[column])),
+                text(format!(
+                    "{row_caption}, {} ({type_label})",
+                    self.page.headers[column]
+                )),
                 text_input("Typed value", &self.draft)
                     .on_input(Message::Draft)
                     .on_submit(Message::Apply)
@@ -3463,7 +3477,10 @@ mod tests {
         let mut editor = Editor::new(source.clone()).unwrap();
         let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
         assert!(page.nullable.iter().all(|nullable| *nullable));
-        let _ = editor.update(Message::PageLoaded(Ok((Box::new(page), ViewQuery::default()))));
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(page),
+            ViewQuery::default(),
+        ))));
 
         editor.page.nullable[1] = false;
         let _ = editor.update(Message::InsertRow);
@@ -3511,10 +3528,13 @@ mod tests {
         assert_eq!(restored.page.source_row_indices.last(), Some(&inserted_id));
         assert_eq!(restored.row_undo.len(), 1);
         assert_eq!(restored.row_redo.len(), 1);
-        assert_eq!(restored.overlay.get(&CellAddress {
-            source_row: inserted_id,
-            column: "id".into(),
-        }), Some(&EditedValue::Int64(3)));
+        assert_eq!(
+            restored.overlay.get(&CellAddress {
+                source_row: inserted_id,
+                column: "id".into(),
+            }),
+            Some(&EditedValue::Int64(3))
+        );
         let _ = restored.update(Message::RedoRow);
         assert!(restored.removed_rows.contains(&source_identity));
 
