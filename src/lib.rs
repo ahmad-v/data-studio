@@ -3025,6 +3025,38 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                 "Inspect typed table does not write an output file",
             ));
         }
+        if r.parameter.len() <= 16 * 1024 * 1024
+            && serde_json::from_str::<serde_json::Value>(&r.parameter)
+                .ok()
+                .is_some_and(|value| value.get("editor_query").is_some())
+        {
+            let editor_query = serde_json::from_str::<serde_json::Value>(&r.parameter)?
+                .get("editor_query")
+                .cloned()
+                .ok_or_else(|| Error::input("Native editor query payload is missing"))?;
+            let request = typed::WorkspaceEditorQueryRequest::from_json(&serde_json::to_string(
+                &editor_query,
+            )?)?;
+            if request.query.worksheet.is_some()
+                || !r
+                    .input
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"))
+            {
+                return Err(Error::input(
+                    "Pending editor overlays are supported only for Parquet editor projects",
+                ));
+            }
+            let mut table =
+                typed::TypedTable::from_path(&r.input, None, typed::SchemaRequest::default(), &j)?;
+            let report = table.workspace_editor_query_report(request, &j)?;
+            return Ok(Outcome {
+                preview: serde_json::to_string(&report)?,
+                warnings: vec!["Filtered and sorted editor views incorporate pending typed edits, inserted and removed rows, and added-column defaults before paging while retaining stable source identities. This route uses bounded in-memory Parquet query processing subject to typed-table cell limits; it is not out-of-core editing. The source remains unchanged.".into()],
+                ..Outcome::default()
+            });
+        }
         let is_xlsx = r
             .input
             .extension()

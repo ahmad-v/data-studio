@@ -737,6 +737,10 @@ struct ViewQuery {
     filter_value: String,
     sort_column: String,
     sort_descending: bool,
+    /// Ephemeral per-request overlay. It is deliberately excluded from the
+    /// saved view query; the sidecar remains the source of persisted edits.
+    #[serde(skip)]
+    editor_overlay: Option<Value>,
 }
 
 impl ViewQuery {
@@ -773,13 +777,24 @@ impl ViewQuery {
                 "descending": self.sort_descending,
             })
         });
-        serde_json::to_string(&serde_json::json!({
+        let query = serde_json::json!({
             "offset": offset,
             "limit": PAGE_ROWS,
             "filters": filters,
             "sort": sort,
-        }))
-        .map_err(|error| error.to_string())
+        });
+        let parameter = self
+            .editor_overlay
+            .as_ref()
+            .map_or(query.clone(), |overlay| {
+                serde_json::json!({
+                    "editor_query": {
+                        "query": query,
+                        "overlay": overlay,
+                    }
+                })
+            });
+        serde_json::to_string(&parameter).map_err(|error| error.to_string())
     }
 }
 
@@ -790,6 +805,7 @@ struct Page {
     query_total: usize,
     source_total: usize,
     source_row_indices: Vec<u64>,
+    editor_overlay_applied: bool,
     headers: Vec<String>,
     column_keys: Vec<String>,
     types: Vec<String>,
@@ -865,7 +881,10 @@ impl Page {
         .map_err(|_| "row count exceeds platform limits")?;
         let source_total = usize::try_from(report["source_rows"].as_u64().unwrap_or(total as u64))
             .map_err(|_| "source row count exceeds platform limits")?;
-        if source_total < total || offset.saturating_add(rows.len()) > total {
+        let editor_overlay_applied = report["editor_overlay_applied"] == Value::Bool(true);
+        if offset.saturating_add(rows.len()) > total
+            || (!editor_overlay_applied && source_total < total)
+        {
             return Err("page rows exceed the dataset bounds".into());
         }
         let source_row_indices = match report.get("source_row_indices") {
@@ -889,6 +908,7 @@ impl Page {
             query_total: total,
             source_total,
             source_row_indices,
+            editor_overlay_applied,
             headers,
             column_keys,
             types,
@@ -2601,6 +2621,56 @@ fn page_load_task(source: PathBuf, offset: usize, query: ViewQuery) -> Task<Mess
 }
 
 impl Editor {
+    fn query_with_editor_overlay(&self, mut query: ViewQuery) -> ViewQuery {
+        if query.is_empty() {
+            query.editor_overlay = None;
+            return query;
+        }
+        let edits = self
+            .overlay
+            .entries()
+            .into_iter()
+            .filter_map(|entry| {
+                if entry.address.column.starts_with(ADDED_COLUMN_PREFIX)
+                    && !self.added_columns.iter().any(|column| {
+                        self.active_added_columns.contains(&column.id)
+                            && column.key() == entry.address.column
+                    })
+                {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "source_row": entry.address.source_row,
+                    "column": entry.address.column,
+                    "value": entry.value,
+                }))
+            })
+            .collect::<Vec<_>>();
+        let inserted_rows = self
+            .inserted_rows
+            .iter()
+            .map(|(id, values)| {
+                serde_json::json!({
+                    "id": id,
+                    "values": values,
+                    "after_row": self.inserted_after.get(id).copied().flatten(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let added_columns = self
+            .added_columns
+            .iter()
+            .filter(|column| self.active_added_columns.contains(&column.id))
+            .collect::<Vec<_>>();
+        query.editor_overlay = Some(serde_json::json!({
+            "edits": edits,
+            "inserted_rows": inserted_rows,
+            "removed_rows": self.removed_rows,
+            "added_columns": added_columns,
+        }));
+        query
+    }
+
     fn new(source: PathBuf) -> Result<Self, String> {
         if source.to_str().is_none() {
             return Err("native editor sidecar projects require a UTF-8 source path".into());
@@ -2623,6 +2693,7 @@ impl Editor {
             query_total: 0,
             source_total: 0,
             source_row_indices: Vec::new(),
+            editor_overlay_applied: false,
             headers: Vec::new(),
             column_keys: Vec::new(),
             types: Vec::new(),
@@ -2809,7 +2880,7 @@ impl Editor {
         for (row, source_id) in source_rows.into_iter().zip(source_ids) {
             rows.push(row);
             ids.push(source_id);
-            if self.active_query.is_empty() {
+            if self.active_query.is_empty() && !self.page.editor_overlay_applied {
                 for inserted_id in ordered_insertions(Some(source_id), &children) {
                     if let Some(inserted) = self.inserted_rows.get(&inserted_id) {
                         rows.push(self.inserted_view_values(inserted_id, inserted));
@@ -2818,7 +2889,7 @@ impl Editor {
                 }
             }
         }
-        if self.active_query.is_empty() && is_final_page {
+        if self.active_query.is_empty() && is_final_page && !self.page.editor_overlay_applied {
             for inserted_id in ordered_insertions(None, &children) {
                 if let Some(inserted) = self.inserted_rows.get(&inserted_id) {
                     rows.push(self.inserted_view_values(inserted_id, inserted));
@@ -2833,7 +2904,11 @@ impl Editor {
             .keys()
             .filter(|id| !self.removed_rows.contains(*id))
             .count();
-        self.page.total = self.page.query_total.saturating_add(active_inserted);
+        self.page.total = if self.page.editor_overlay_applied {
+            self.page.query_total
+        } else {
+            self.page.query_total.saturating_add(active_inserted)
+        };
     }
 
     fn inserted_view_values(&self, id: u64, values: &[EditedValue]) -> Vec<Value> {
@@ -3594,26 +3669,8 @@ impl Editor {
                     self.status = error;
                     return Task::none();
                 }
-                if self.added_columns.iter().any(|column| {
-                    self.active_added_columns.contains(&column.id)
-                        && (self.draft_query.filter_column == column.name
-                            || self.draft_query.sort_column == column.name)
-                }) {
-                    self.status =
-                        "Added columns are not available to the dataset filter or sort engine yet."
-                            .into();
-                    return Task::none();
-                }
-                if self
-                    .inserted_rows
-                    .keys()
-                    .any(|id| !self.removed_rows.contains(id))
-                    && !self.draft_query.is_empty()
-                {
-                    self.status = "Undo inserted rows before applying a filtered or sorted view; structural rows are kept in source order.".into();
-                    return Task::none();
-                }
-                return page_load_task(self.source.clone(), 0, self.draft_query.clone());
+                let query = self.query_with_editor_overlay(self.draft_query.clone());
+                return page_load_task(self.source.clone(), 0, query);
             }
             Message::ClearView => {
                 self.draft_query = ViewQuery::default();
@@ -3676,13 +3733,15 @@ impl Editor {
             Message::Previous => {
                 let offset = self.page.offset.saturating_sub(PAGE_ROWS);
                 let source = self.source.clone();
-                return page_load_task(source, offset, self.active_query.clone());
+                let query = self.query_with_editor_overlay(self.active_query.clone());
+                return page_load_task(source, offset, query);
             }
             Message::Next => {
                 if self.page.offset.saturating_add(self.base_rows.len()) < self.page.query_total {
                     let offset = self.page.offset.saturating_add(PAGE_ROWS);
                     let source = self.source.clone();
-                    return page_load_task(source, offset, self.active_query.clone());
+                    let query = self.query_with_editor_overlay(self.active_query.clone());
+                    return page_load_task(source, offset, query);
                 }
             }
             Message::Save => match self.save_project() {
@@ -3787,6 +3846,7 @@ impl Editor {
                 };
             }
             Message::PageLoaded(Ok((page, query))) => {
+                let restoring_project = self.pending_project.is_some();
                 let mut project_status = None;
                 if let Some(project) = self.pending_project.take() {
                     if project.headers != page.headers || project.types != page.types {
@@ -3938,6 +3998,10 @@ impl Editor {
                 self.extend_selection = false;
                 self.draft.clear();
                 self.apply_overlay_to_page();
+                if restoring_project && project_status.is_none() && !self.active_query.is_empty() {
+                    let query = self.query_with_editor_overlay(self.active_query.clone());
+                    return page_load_task(self.source.clone(), 0, query);
+                }
                 self.status = project_status.unwrap_or_else(|| {
                     "Loaded bounded query page; edits retain original source-row identities.".into()
                 });
@@ -4533,6 +4597,7 @@ mod tests {
             filter_value: "3".into(),
             sort_column: "score".into(),
             sort_descending: true,
+            editor_overlay: None,
         };
         let mut editor = Editor::new(source.clone()).unwrap();
         let page = load_report(source.clone(), 0, &query).unwrap();
@@ -5294,6 +5359,75 @@ mod tests {
     }
 
     #[test]
+    fn native_filtered_view_includes_pending_insertions_and_added_column_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("query-overlay-source.csv");
+        let source = directory.path().join("query-overlay-source.parquet");
+        fs::write(&csv, "id,score\n1,10\n2,20\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(page),
+            ViewQuery::default(),
+        ))));
+        let _ = editor.update(Message::AddedColumnName("tag".into()));
+        let _ = editor.update(Message::AddedColumnType("string".into()));
+        let _ = editor.update(Message::AddedColumnDefault("no".into()));
+        let _ = editor.update(Message::AddColumn);
+
+        let _ = editor.update(Message::Select(0, 1));
+        let _ = editor.update(Message::Draft("40".into()));
+        let _ = editor.update(Message::Apply);
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::InsertRow);
+        let inserted_id = *editor.inserted_rows.keys().next().unwrap();
+        let inserted_page_row = editor
+            .page
+            .source_row_indices
+            .iter()
+            .position(|identity| *identity == inserted_id)
+            .unwrap();
+        let _ = editor.update(Message::Select(inserted_page_row, 2));
+        let _ = editor.update(Message::Draft("yes".into()));
+        let _ = editor.update(Message::Apply);
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::Draft("yes".into()));
+        let _ = editor.update(Message::Apply);
+
+        let _ = editor.update(Message::FilterColumn("tag".into()));
+        let _ = editor.update(Message::FilterComparison("eq".into()));
+        let _ = editor.update(Message::FilterValue("yes".into()));
+        let _ = editor.update(Message::SortColumn("score".into()));
+        let _ = editor.update(Message::ToggleSortDirection);
+        let query = editor.query_with_editor_overlay(editor.draft_query.clone());
+        let filtered = load_report(source, 0, &query).unwrap();
+        assert!(filtered.editor_overlay_applied);
+        assert_eq!(filtered.headers, vec!["id", "score"]);
+        assert_eq!(filtered.source_row_indices.len(), 2);
+        assert!(filtered.source_row_indices.contains(&0));
+        assert!(filtered.source_row_indices.contains(&inserted_id));
+        assert_eq!(filtered.rows[0][1].as_i64(), Some(40));
+
+        let _ = editor.update(Message::PageLoaded(Ok((Box::new(filtered), query))));
+        assert_eq!(editor.page.headers, vec!["id", "score", "tag"]);
+        assert_eq!(editor.page.total, 2);
+        assert!(editor.page.rows.iter().all(|row| row[2] == "yes"));
+        assert_eq!(editor.page.source_row_indices.len(), 2);
+        assert!(editor.page.source_row_indices.contains(&inserted_id));
+    }
+
+    #[test]
     fn native_edit_apply_undo_redo_persist_and_export_preserve_source() {
         let directory = tempfile::tempdir().unwrap();
         let csv = directory.path().join("input.csv");
@@ -5639,6 +5773,7 @@ mod tests {
             query_total: 2,
             source_total: 2,
             source_row_indices: vec![4, 9],
+            editor_overlay_applied: false,
             headers: vec!["wide".into(), "signed".into(), "label".into()],
             column_keys: vec!["wide".into(), "signed".into(), "label".into()],
             types: vec!["uint64".into(), "int64".into(), "string".into()],
@@ -5683,6 +5818,7 @@ mod tests {
             query_total: 1,
             source_total: 1,
             source_row_indices: vec![11],
+            editor_overlay_applied: false,
             headers: vec!["count".into(), "id".into()],
             column_keys: vec!["count".into(), "id".into()],
             types: vec!["int64".into(), "uint64".into()],
