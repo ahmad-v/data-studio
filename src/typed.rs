@@ -4865,7 +4865,7 @@ impl TypedTable {
             let declared_bytes = row_group.columns().iter().try_fold(0u64, |total, column| {
                 total.checked_add(u64::try_from(column.uncompressed_size()).ok()?)
             });
-            if declared_bytes.map_or(true, |bytes| bytes > 512 * 1024 * 1024) {
+            if declared_bytes.is_none_or(|bytes| bytes > 512 * 1024 * 1024) {
                 return Err(Error::new(
                     ErrorKind::Limit,
                     "A Parquet row group exceeds the native editor's 512 MiB declared decoded-size limit",
