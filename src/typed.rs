@@ -10999,6 +10999,52 @@ mod tests {
             Scalar::Float64(21.5)
         );
 
+        let grouped_output = directory.path().join("grouped.csv");
+        let grouped_parameter = serde_json::to_string(&json!({
+            "join": {
+                "right_path":"right.csv",
+                "left_keys":["k"],
+                "right_keys":["lookup"],
+                "kind":"inner",
+                "memory_budget_bytes":8 * 1024 * 1024,
+                "temporary_storage_budget_bytes":16 * 1024 * 1024,
+                "output_row_limit":100
+            },
+            "query": {
+                "columns":[],
+                "group_by":["right.label"],
+                "aggregations":[
+                    {"name":"sum_amount","column":"amount","function":"sum"},
+                    {"name":"row_count","column":"amount","function":"count"}
+                ]
+            }
+        }))
+        .unwrap();
+        let grouped_report = TypedTable::stream_typed_join_pipeline_to_output(
+            &left,
+            &grouped_output,
+            b',',
+            &grouped_parameter,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(grouped_report["join"]["output_rows"], 2);
+        assert_eq!(grouped_report["query"]["output_rows"], 2);
+        let mut grouped_rows = csv::Reader::from_path(&grouped_output)
+            .unwrap()
+            .records()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        grouped_rows.sort_by(|left, right| left[0].cmp(&right[0]));
+        assert_eq!(
+            grouped_rows[0].iter().collect::<Vec<_>>(),
+            ["alpha", "10", "1"]
+        );
+        assert_eq!(
+            grouped_rows[1].iter().collect::<Vec<_>>(),
+            ["beta", "20", "1"]
+        );
+
         let output_before = std::fs::read(&output).unwrap();
         assert!(TypedTable::stream_typed_join_pipeline_to_output(
             &left,
