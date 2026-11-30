@@ -230,6 +230,30 @@ fn gui_data_studio_handler(
     request: localwright_core::Request,
     job: localwright_core::Job,
 ) -> localwright_core::Result<localwright_core::Outcome> {
+    if request.operation == "configure-scientific-figure" {
+        job.check()?;
+        let executable = std::env::current_exe().map_err(|error| {
+            localwright_core::Error::new(
+                localwright_core::ErrorKind::Io,
+                format!("Could not locate the Data Studio executable: {error}"),
+            )
+        })?;
+        let child = figure_config::launch_command(executable)
+            .spawn()
+            .map_err(|error| {
+                localwright_core::Error::new(
+                    localwright_core::ErrorKind::Io,
+                    format!("Could not open scientific figure configuration: {error}"),
+                )
+            })?;
+        return Ok(localwright_core::Outcome {
+            preview: format!(
+                "Opened native scientific figure configuration (process {}).",
+                child.id()
+            ),
+            ..localwright_core::Outcome::default()
+        });
+    }
     if request.operation != "stream-typed-query" {
         return data_studio::handle(request, job);
     }

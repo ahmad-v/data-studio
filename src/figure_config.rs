@@ -9,7 +9,7 @@ use iced::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{path::PathBuf, sync::mpsc as std_mpsc, time::Duration};
+use std::{path::PathBuf, process::Command, sync::mpsc as std_mpsc, time::Duration};
 
 const PALETTES: &[&str] = &[
     "viridis", "cividis", "plasma", "inferno", "magma", "batlow", "vik",
@@ -17,6 +17,12 @@ const PALETTES: &[&str] = &[
 const AXIS_SCALES: &[&str] = &["linear", "log10"];
 const OUTPUTS: &[&str] = &["svg", "pdf"];
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+
+pub(crate) fn launch_command(executable: PathBuf) -> Command {
+    let mut command = Command::new(executable);
+    command.arg("--configure-figure");
+    command
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -741,6 +747,20 @@ mod tests {
         assert_eq!(
             numeric_columns(schema).unwrap(),
             vec!["count".to_owned(), "reading".to_owned(), "id".to_owned()]
+        );
+    }
+
+    #[test]
+    fn workbench_figure_action_launches_current_executable_with_fixed_argument() {
+        let executable = std::env::current_exe().unwrap();
+        let command = launch_command(executable.clone());
+        assert_eq!(command.get_program(), executable.as_os_str());
+        assert_eq!(
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["--configure-figure"]
         );
     }
 
