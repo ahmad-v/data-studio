@@ -439,6 +439,12 @@ fn modified_nanos(path: &Path) -> Result<Option<u128>, String> {
         .map(|duration| duration.as_nanos()))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SourceFingerprint {
+    size: u64,
+    modified_at_nanos: Option<u128>,
+}
+
 fn project_path(source: &Path) -> PathBuf {
     let mut name = source.as_os_str().to_os_string();
     name.push(".dse.json");
@@ -915,24 +921,23 @@ fn write_edited_column(
     Ok(output)
 }
 
+#[cfg(test)]
 fn export_edited_copy(
     source: &Path,
     output: &Path,
-    expected_size: u64,
-    expected_modified: Option<u128>,
+    fingerprint: SourceFingerprint,
     overlay: &EditOverlay,
     job: &localwright_core::Job,
-    mut progress: impl FnMut(u64, u64),
+    progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     export_edited_copy_with_names(
         source,
         output,
-        expected_size,
-        expected_modified,
+        fingerprint,
         overlay,
         &BTreeMap::new(),
         job,
-        |done, total| progress(done, total),
+        progress,
     )
 }
 
@@ -965,8 +970,7 @@ fn validate_column_renames(
 fn export_edited_copy_with_names(
     source: &Path,
     output: &Path,
-    expected_size: u64,
-    expected_modified: Option<u128>,
+    fingerprint: SourceFingerprint,
     overlay: &EditOverlay,
     column_renames: &BTreeMap<String, String>,
     job: &localwright_core::Job,
@@ -979,8 +983,8 @@ fn export_edited_copy_with_names(
     let source_meta = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
     if !source_meta.is_file()
         || source_meta.file_type().is_symlink()
-        || source_meta.len() != expected_size
-        || modified_nanos(source)? != expected_modified
+        || source_meta.len() != fingerprint.size
+        || modified_nanos(source)? != fingerprint.modified_at_nanos
     {
         return Err("source changed or is not a regular file; reload before exporting".into());
     }
@@ -1082,8 +1086,8 @@ fn export_edited_copy_with_names(
     if fs::metadata(source)
         .map_err(|error| error.to_string())?
         .len()
-        != expected_size
-        || modified_nanos(source)? != expected_modified
+        != fingerprint.size
+        || modified_nanos(source)? != fingerprint.modified_at_nanos
     {
         return Err("source changed while exporting; output was not published".into());
     }
@@ -1405,8 +1409,10 @@ impl Editor {
                 }
                 let output = PathBuf::from(self.destination.trim());
                 let source = self.source.clone();
-                let expected_size = self.saved_source_size;
-                let expected_modified = self.saved_source_modified_nanos;
+                let fingerprint = SourceFingerprint {
+                    size: self.saved_source_size,
+                    modified_at_nanos: self.saved_source_modified_nanos,
+                };
                 let overlay = self.overlay.clone();
                 let column_renames = self.column_renames.clone();
                 let job = localwright_core::Job::new();
@@ -1419,8 +1425,7 @@ impl Editor {
                         let result = export_edited_copy_with_names(
                             &source,
                             &output,
-                            expected_size,
-                            expected_modified,
+                            fingerprint,
                             &overlay,
                             &column_renames,
                             &worker_job,
@@ -1916,8 +1921,10 @@ mod tests {
         export_edited_copy(
             &source,
             &output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &localwright_core::Job::new(),
             |_, _| {},
@@ -2017,8 +2024,10 @@ mod tests {
         export_edited_copy_with_names(
             &source,
             &output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &editor.column_renames,
             &localwright_core::Job::new(),
@@ -2089,8 +2098,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &invalid_null_output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &invalid_null_overlay,
             &localwright_core::Job::new(),
             |_, _| {},
@@ -2100,8 +2111,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &localwright_core::Job::new(),
             |_, _| {},
@@ -2114,8 +2127,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &cancelled_output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &cancelled,
             |_, _| {},
@@ -2134,8 +2149,10 @@ mod tests {
         assert!(export_edited_copy(
             &source,
             &changed_output,
-            editor.saved_source_size,
-            editor.saved_source_modified_nanos,
+            SourceFingerprint {
+                size: editor.saved_source_size,
+                modified_at_nanos: editor.saved_source_modified_nanos,
+            },
             &editor.overlay,
             &localwright_core::Job::new(),
             |_, _| {},
