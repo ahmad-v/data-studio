@@ -219,6 +219,10 @@ struct EditorProject {
     redo: Vec<EditDelta>,
     #[serde(default)]
     view_query: Option<ViewQuery>,
+    /// Output names keyed by their immutable source column names.
+    /// Missing in v1 sidecars written before schema renaming was supported.
+    #[serde(default)]
+    column_renames: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -382,6 +386,8 @@ enum Message {
     Select(usize, usize),
     Draft(String),
     Destination(String),
+    RenameDraft(String),
+    RenameColumn,
     FilterColumn(String),
     FilterComparison(String),
     FilterValue(String),
@@ -416,6 +422,8 @@ struct Editor {
     status: String,
     project_path: PathBuf,
     destination: String,
+    rename_draft: String,
+    column_renames: BTreeMap<String, String>,
     saved_source_size: u64,
     saved_source_modified_nanos: Option<u128>,
     export_job: Option<localwright_core::Job>,
@@ -916,6 +924,54 @@ fn export_edited_copy(
     job: &localwright_core::Job,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    export_edited_copy_with_names(
+        source,
+        output,
+        expected_size,
+        expected_modified,
+        overlay,
+        &BTreeMap::new(),
+        job,
+        |done, total| progress(done, total),
+    )
+}
+
+fn validate_column_renames(
+    headers: &[String],
+    renames: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    if renames.keys().any(|source| !headers.contains(source)) {
+        return Err("schema edit refers to a column that is not in the source".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut output = Vec::with_capacity(headers.len());
+    for source in headers {
+        let name = renames.get(source).map_or(source.as_str(), String::as_str);
+        if name.trim().is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || !seen.insert(name.to_owned())
+        {
+            return Err(
+                "output column names must be nonempty, at most 256 bytes, control-free, and unique"
+                    .into(),
+            );
+        }
+        output.push(name.to_owned());
+    }
+    Ok(output)
+}
+
+fn export_edited_copy_with_names(
+    source: &Path,
+    output: &Path,
+    expected_size: u64,
+    expected_modified: Option<u128>,
+    overlay: &EditOverlay,
+    column_renames: &BTreeMap<String, String>,
+    job: &localwright_core::Job,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     if output.as_os_str().is_empty() || output.exists() {
         return Err("choose a new output path that does not already exist".into());
     }
@@ -948,6 +1004,7 @@ fn export_edited_copy(
         .iter()
         .map(|field| field.name().clone())
         .collect::<Vec<_>>();
+    let output_names = validate_column_renames(&headers, column_renames)?;
     if overlay.values.keys().any(|address| {
         address.source_row >= total_rows as u64 || !headers.contains(&address.column)
     }) {
@@ -957,10 +1014,11 @@ fn export_edited_copy(
         .fields()
         .iter()
         .zip(&types)
-        .map(|(field, kind)| {
+        .enumerate()
+        .map(|(index, (field, kind))| {
             let target = arrow_editor_type(kind, field.data_type())?;
             Ok::<Field, String>(
-                Field::new(field.name(), target, field.is_nullable())
+                Field::new(&output_names[index], target, field.is_nullable())
                     .with_metadata(field.metadata().clone()),
             )
         })
@@ -1145,6 +1203,10 @@ impl Editor {
             .as_ref()
             .and_then(|project| project.view_query.clone())
             .unwrap_or_default();
+        let column_renames = pending_project
+            .as_ref()
+            .map(|project| project.column_renames.clone())
+            .unwrap_or_default();
         Ok(Self {
             source,
             page,
@@ -1158,6 +1220,8 @@ impl Editor {
             status: "Source is read-only; edits are stored in a versioned sidecar project.".into(),
             project_path: sidecar,
             destination: destination.to_string_lossy().into_owned(),
+            rename_draft: String::new(),
+            column_renames,
             saved_source_size: metadata.len(),
             saved_source_modified_nanos: modified,
             export_job: None,
@@ -1196,10 +1260,46 @@ impl Editor {
                 {
                     self.selected = Some((row, column));
                     self.draft = display(value, &self.page.types[column]);
+                    let source_name = &self.page.headers[column];
+                    self.rename_draft = self
+                        .column_renames
+                        .get(source_name)
+                        .cloned()
+                        .unwrap_or_else(|| source_name.clone());
                 }
             }
             Message::Draft(value) => self.draft = value,
             Message::Destination(value) => self.destination = value,
+            Message::RenameDraft(value) => self.rename_draft = value,
+            Message::RenameColumn => {
+                if let Some((_, column)) = self.selected {
+                    let source_name = self.page.headers[column].clone();
+                    let requested = self.rename_draft.trim();
+                    let invalid = requested.is_empty()
+                        || requested.len() > 256
+                        || requested.chars().any(char::is_control)
+                        || self.page.headers.iter().enumerate().any(|(index, name)| {
+                            index != column
+                                && self
+                                    .column_renames
+                                    .get(name)
+                                    .map_or(name.as_str(), String::as_str)
+                                    .eq(requested)
+                        });
+                    if invalid {
+                        self.status = "Column names must be nonempty, at most 256 bytes, free of control characters, and unique.".into();
+                    } else if requested == source_name {
+                        self.column_renames.remove(&source_name);
+                        self.status = "Column name restored to its source name.".into();
+                    } else {
+                        self.column_renames
+                            .insert(source_name, requested.to_owned());
+                        self.status = format!(
+                            "Column will be exported as {requested:?}; the source remains unchanged."
+                        );
+                    }
+                }
+            }
             Message::FilterColumn(value) => self.draft_query.filter_column = value,
             Message::FilterComparison(value) => self.draft_query.filter_comparison = value,
             Message::FilterValue(value) => self.draft_query.filter_value = value,
@@ -1295,8 +1395,8 @@ impl Editor {
                 Err(error) => self.status = format!("Could not save edit project: {error}"),
             },
             Message::Export => {
-                if self.overlay.values.is_empty() {
-                    self.status = "Apply at least one validated edit before exporting.".into();
+                if self.overlay.values.is_empty() && self.column_renames.is_empty() {
+                    self.status = "Apply a validated edit or rename a column before exporting.".into();
                     return Task::none();
                 }
                 if self.export_job.is_some() {
@@ -1307,6 +1407,7 @@ impl Editor {
                 let expected_size = self.saved_source_size;
                 let expected_modified = self.saved_source_modified_nanos;
                 let overlay = self.overlay.clone();
+                let column_renames = self.column_renames.clone();
                 let job = localwright_core::Job::new();
                 self.export_job = Some(job.clone());
                 let worker_job = job.clone();
@@ -1314,12 +1415,13 @@ impl Editor {
                 let spawned = std::thread::Builder::new()
                     .name("data-studio-edit-export".into())
                     .spawn(move || {
-                        let result = export_edited_copy(
+                        let result = export_edited_copy_with_names(
                             &source,
                             &output,
                             expected_size,
                             expected_modified,
                             &overlay,
+                            &column_renames,
                             &worker_job,
                             |done, total| {
                                 let _ = sender.unbounded_send(Message::ExportProgress(done, total));
@@ -1366,6 +1468,13 @@ impl Editor {
                         project_status =
                             Some("Saved edit project schema does not match the source.".into());
                     } else {
+                        match validate_column_renames(&page.headers, &project.column_renames) {
+                            Ok(_) => self.column_renames = project.column_renames,
+                            Err(error) => {
+                                self.column_renames.clear();
+                                project_status = Some(error);
+                            }
+                        }
                         match EditOverlay::restore(project.edits, project.undo, project.redo) {
                             Ok(overlay) => self.overlay = overlay,
                             Err(error) => {
@@ -1421,6 +1530,7 @@ impl Editor {
             undo: self.overlay.undo.clone(),
             redo: self.overlay.redo.clone(),
             view_query: Some(self.active_query.clone()),
+            column_renames: self.column_renames.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
@@ -1503,8 +1613,12 @@ impl Editor {
         };
         let mut header = row![text("Row").width(Length::Fixed(90.0))].spacing(4);
         for (name, kind) in self.page.headers.iter().zip(&self.page.types) {
+            let display_name = self
+                .column_renames
+                .get(name)
+                .map_or(name.as_str(), String::as_str);
             header = header.push(
-                container(column![text(name).size(14), text(kind).size(11)])
+                container(column![text(display_name).size(14), text(kind).size(11)])
                     .width(Length::Fixed(180.0)),
             );
         }
@@ -1557,6 +1671,21 @@ impl Editor {
         } else {
             row![text("Select a cell to edit. Empty text remains distinct from null; use Set null for a nullable cell.")]
         };
+        let schema_editor = if let Some((_, column)) = self.selected {
+            row![
+                text(format!("Source column: {}", self.page.headers[column])),
+                text_input("Output column name", &self.rename_draft)
+                    .on_input(Message::RenameDraft)
+                    .on_submit(Message::RenameColumn)
+                    .width(Length::Fixed(260.0)),
+                button("Rename column").on_press(Message::RenameColumn),
+                text("Rename applies to exported copies; source and cell identities are unchanged.").size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        } else {
+            row![text("Select a cell to rename its column in the exported copy.")]
+        };
         let export = row![
             text_input("New Parquet output path", &self.destination)
                 .on_input(Message::Destination)
@@ -1598,6 +1727,7 @@ impl Editor {
                 query_controls,
                 scrollable(table).height(Length::Fill),
                 editor,
+                schema_editor,
                 export,
                 text(&self.status).wrapping(text::Wrapping::WordOrGlyph),
             ]
@@ -1654,6 +1784,25 @@ mod tests {
         assert!(datetime_nanos("2024-02-29T12:00:00Z", true).is_ok());
         assert!(datetime_nanos("2024-02-29T12:00:00Z", false).is_err());
         assert!(typed_value_from_input("", "string", false).is_ok());
+    }
+
+    #[test]
+    fn schema_rename_validation_preserves_source_names_and_rejects_collisions() {
+        let headers = vec!["sample_id".to_owned(), "measure".to_owned()];
+        let mut renames = BTreeMap::new();
+        renames.insert("measure".into(), "response".into());
+        assert_eq!(
+            validate_column_renames(&headers, &renames).unwrap(),
+            vec!["sample_id", "response"]
+        );
+        renames.insert("sample_id".into(), "response".into());
+        assert!(validate_column_renames(&headers, &renames).is_err());
+        renames.clear();
+        renames.insert("missing".into(), "response".into());
+        assert!(validate_column_renames(&headers, &renames).is_err());
+        renames.clear();
+        renames.insert("measure".into(), "  ".into());
+        assert!(validate_column_renames(&headers, &renames).is_err());
     }
 
     #[test]
@@ -1836,6 +1985,10 @@ mod tests {
         let _ = editor.update(Message::Select(1, 2));
         let _ = editor.update(Message::SetNull);
         assert!(editor.page.rows[1][2].is_null());
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::RenameDraft("category_label".into()));
+        let _ = editor.update(Message::RenameColumn);
+        assert_eq!(editor.column_renames.get("label").map(String::as_str), Some("category_label"));
         editor.save_project().unwrap();
         let mut restored = Editor::new(source.clone()).unwrap();
         let restored_query = restored.active_query.clone();
@@ -1846,14 +1999,19 @@ mod tests {
         ))));
         assert_eq!(restored.page.rows[0][0].as_u64(), Some(1));
         assert_eq!(restored.page.rows[0][2].as_str(), Some(""));
+        assert_eq!(
+            restored.column_renames.get("label").map(String::as_str),
+            Some("category_label")
+        );
         assert!(restored.page.rows[1][2].is_null());
 
-        export_edited_copy(
+        export_edited_copy_with_names(
             &source,
             &output,
             editor.saved_source_size,
             editor.saved_source_modified_nanos,
             &editor.overlay,
+            &editor.column_renames,
             &localwright_core::Job::new(),
             |_, _| {},
         )
@@ -1883,10 +2041,16 @@ mod tests {
                 .unwrap()
                 .schema()
                 .clone();
-        assert_eq!(
-            output_schema, source_schema,
-            "export must preserve source schema and temporal units"
-        );
+        assert_eq!(output_schema.field(0), source_schema.field(0));
+        assert_eq!(output_schema.field(1), source_schema.field(1));
+        assert_eq!(output_schema.field(2).name(), "category_label");
+        assert_eq!(output_schema.field(2).data_type(), source_schema.field(2).data_type());
+        assert_eq!(output_schema.field(2).metadata(), source_schema.field(2).metadata());
+        assert_eq!(output_schema.field(3), source_schema.field(3));
+        assert_eq!(output_schema.field(4), source_schema.field(4));
+        assert_eq!(output_schema.field(5), source_schema.field(5));
+        assert_eq!(output_schema.field(6), source_schema.field(6));
+        assert_eq!(output_schema.metadata(), source_schema.metadata());
         assert_eq!(output_schema.field(4).data_type(), &DataType::Date32);
         assert_eq!(
             output_schema.field(5).data_type(),
