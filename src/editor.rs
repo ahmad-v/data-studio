@@ -31,6 +31,9 @@ const MAX_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EDIT_CELLS: usize = 50_000;
 const MAX_EDIT_OVERLAY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CELL_BYTES: usize = 64 * 1024;
+const MAX_INSERTED_ROWS: usize = 30;
+const MAX_ROW_HISTORY: usize = 100;
+const INSERTED_ROW_ID: u64 = 1 << 63;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct CellAddress {
@@ -79,6 +82,19 @@ struct TypeDelta {
     source_column: String,
     before: Option<String>,
     after: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RowDelta {
+    id: u64,
+    before_removed: bool,
+    after_removed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct InsertedRow {
+    id: u64,
+    values: Vec<EditedValue>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -253,6 +269,113 @@ struct EditorProject {
     type_undo: Vec<TypeDelta>,
     #[serde(default)]
     type_redo: Vec<TypeDelta>,
+    #[serde(default)]
+    inserted_rows: Vec<InsertedRow>,
+    #[serde(default)]
+    removed_rows: BTreeSet<u64>,
+    #[serde(default)]
+    row_undo: Vec<RowDelta>,
+    #[serde(default)]
+    row_redo: Vec<RowDelta>,
+    #[serde(default)]
+    next_insert_id: u64,
+}
+
+fn validate_row_project(
+    project: &EditorProject,
+    source_total: usize,
+    nullable: &[bool],
+) -> Result<(), String> {
+    if source_total as u64 >= INSERTED_ROW_ID
+        || project.inserted_rows.len() > MAX_INSERTED_ROWS
+        || project.row_undo.len() > MAX_ROW_HISTORY
+        || project.row_redo.len() > MAX_ROW_HISTORY
+        || project.next_insert_id >= INSERTED_ROW_ID
+    {
+        return Err("saved row edits exceed the editor's bounded limits".into());
+    }
+    let mut inserted = BTreeSet::new();
+    for row in &project.inserted_rows {
+        if row.id & INSERTED_ROW_ID == 0
+            || row.values.len() != project.headers.len()
+            || !inserted.insert(row.id)
+            || row.values.iter().any(|value| !matches!(value, EditedValue::Null))
+        {
+            return Err("saved inserted-row data is invalid".into());
+        }
+    }
+    if project
+        .removed_rows
+        .iter()
+        .any(|id| (*id & INSERTED_ROW_ID == 0 && *id >= source_total as u64)
+            || (*id & INSERTED_ROW_ID != 0 && !inserted.contains(id)))
+        || project
+            .row_undo
+            .iter()
+            .chain(&project.row_redo)
+            .any(|delta| {
+                delta.id & INSERTED_ROW_ID == 0 && delta.id >= source_total as u64
+                    || delta.id & INSERTED_ROW_ID != 0 && !inserted.contains(&delta.id)
+            })
+    {
+        return Err("saved row history refers to a row outside the source or inserted-row overlay".into());
+    }
+    let max_counter = inserted
+        .iter()
+        .map(|id| id & !INSERTED_ROW_ID)
+        .max()
+        .unwrap_or(0);
+    if !inserted.is_empty() && project.next_insert_id <= max_counter {
+        return Err("saved inserted-row identity counter is invalid".into());
+    }
+    if !inserted.is_empty()
+        && project
+            .view_query
+            .as_ref()
+            .is_some_and(|query| !query.is_empty())
+    {
+        return Err("saved projects with inserted rows must use source-order view".into());
+    }
+    if project.edits.iter().any(|entry| {
+        (entry.address.source_row >= source_total as u64
+            && !inserted.contains(&entry.address.source_row))
+            || !project.headers.contains(&entry.address.column)
+    }) {
+        return Err("saved cell edit refers to a row or column outside the project schema".into());
+    }
+    if !project.inserted_rows.is_empty() && nullable.iter().any(|nullable| !nullable) {
+        return Err("saved inserted rows require nullable source columns".into());
+    }
+    if project.edits.iter().any(|entry| {
+        let Some(column) = project
+            .headers
+            .iter()
+            .position(|header| header == &entry.address.column)
+        else {
+            return true;
+        };
+        !saved_edit_matches_type(&entry.value, &project.types[column], nullable[column])
+    }) {
+        return Err("saved cell edit does not match its declared type or nullability".into());
+    }
+    Ok(())
+}
+
+fn saved_edit_matches_type(value: &EditedValue, kind: &str, nullable: bool) -> bool {
+    match value {
+        EditedValue::Null => nullable || kind == "null",
+        EditedValue::Boolean(_) => kind == "boolean",
+        EditedValue::Int64(_) => kind == "int64",
+        EditedValue::UInt64(_) => kind == "uint64",
+        EditedValue::Float64(value) => kind == "float64" && value.parse::<f64>().is_ok_and(f64::is_finite),
+        EditedValue::Text(_) => matches!(kind, "string" | "categorical"),
+        EditedValue::Temporal(value) => match kind {
+            "date" => valid_date(value),
+            "time" => valid_time(value),
+            "datetime" => datetime_nanos(value, true).is_ok(),
+            _ => false,
+        },
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -266,6 +389,10 @@ struct ViewQuery {
 }
 
 impl ViewQuery {
+    fn is_empty(&self) -> bool {
+        self.filter_column.trim().is_empty() && self.sort_column.trim().is_empty()
+    }
+
     fn parameter(&self, offset: usize) -> Result<String, String> {
         let filter_column = self.filter_column.trim();
         let filter_comparison = self.filter_comparison.trim().to_ascii_lowercase();
@@ -309,6 +436,8 @@ impl ViewQuery {
 struct Page {
     offset: usize,
     total: usize,
+    query_total: usize,
+    source_total: usize,
     source_row_indices: Vec<u64>,
     headers: Vec<String>,
     types: Vec<String>,
@@ -382,7 +511,11 @@ impl Page {
                 .ok_or("row count is missing")?,
         )
         .map_err(|_| "row count exceeds platform limits")?;
-        if offset.saturating_add(rows.len()) > total {
+        let source_total = usize::try_from(
+            report["source_rows"].as_u64().unwrap_or(total as u64),
+        )
+        .map_err(|_| "source row count exceeds platform limits")?;
+        if source_total < total || offset.saturating_add(rows.len()) > total {
             return Err("page rows exceed the dataset bounds".into());
         }
         let source_row_indices = match report.get("source_row_indices") {
@@ -402,6 +535,8 @@ impl Page {
         Ok(Self {
             offset,
             total,
+            query_total: total,
+            source_total,
             source_row_indices,
             headers,
             types,
@@ -430,6 +565,10 @@ enum Message {
     RedoRename,
     UndoType,
     RedoType,
+    InsertRow,
+    RemoveRow,
+    UndoRow,
+    RedoRow,
     FilterColumn(String),
     FilterComparison(String),
     FilterValue(String),
@@ -455,6 +594,7 @@ struct Editor {
     source: PathBuf,
     page: Page,
     base_rows: Vec<Vec<Value>>,
+    base_source_row_indices: Vec<u64>,
     overlay: EditOverlay,
     pending_project: Option<EditorProject>,
     active_query: ViewQuery,
@@ -474,6 +614,11 @@ struct Editor {
     column_type_overrides: BTreeMap<String, String>,
     type_undo: Vec<TypeDelta>,
     type_redo: Vec<TypeDelta>,
+    inserted_rows: BTreeMap<u64, Vec<EditedValue>>,
+    removed_rows: BTreeSet<u64>,
+    row_undo: Vec<RowDelta>,
+    row_redo: Vec<RowDelta>,
+    next_insert_id: u64,
     type_draft: String,
     saved_source_size: u64,
     saved_source_modified_nanos: Option<u128>,
@@ -504,6 +649,8 @@ struct EditedExport<'a> {
     column_renames: &'a BTreeMap<String, String>,
     removed_columns: &'a BTreeSet<String>,
     column_type_overrides: &'a BTreeMap<String, String>,
+    inserted_rows: &'a BTreeMap<u64, Vec<EditedValue>>,
+    removed_rows: &'a BTreeSet<u64>,
     job: &'a localwright_core::Job,
 }
 
@@ -1268,6 +1415,7 @@ fn export_edited_copy_with_names(
     job: &localwright_core::Job,
     progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    let inserted_rows = BTreeMap::new();
     export_edited_copy_with_schema(
         EditedExport {
             source,
@@ -1277,6 +1425,8 @@ fn export_edited_copy_with_names(
             column_renames,
             removed_columns: &BTreeSet::new(),
             column_type_overrides: &BTreeMap::new(),
+            inserted_rows: &inserted_rows,
+            removed_rows: &BTreeSet::new(),
             job,
         },
         progress,
@@ -1295,6 +1445,8 @@ fn export_edited_copy_with_schema(
         column_renames,
         removed_columns,
         column_type_overrides,
+        inserted_rows,
+        removed_rows,
         job,
     } = export;
     if output.as_os_str().is_empty() || output.exists() {
@@ -1338,9 +1490,21 @@ fn export_edited_copy_with_schema(
     let output_indices = (0..headers.len())
         .filter(|index| !removed_columns.contains(&headers[*index]))
         .collect::<Vec<_>>();
-    if overlay.values.keys().any(|address| {
-        address.source_row >= total_rows as u64 || !headers.contains(&address.column)
-    }) {
+    if total_rows as u64 >= INSERTED_ROW_ID
+        || inserted_rows.len() > MAX_INSERTED_ROWS
+        || inserted_rows.iter().any(|(id, values)| {
+            *id & INSERTED_ROW_ID == 0 || values.len() != headers.len()
+        })
+        || removed_rows.iter().any(|row| {
+            (*row & INSERTED_ROW_ID == 0 && *row >= total_rows as u64)
+                || (*row & INSERTED_ROW_ID != 0 && !inserted_rows.contains_key(row))
+        })
+        || overlay.values.keys().any(|address| {
+            (address.source_row >= total_rows as u64
+                && !inserted_rows.contains_key(&address.source_row))
+                || !headers.contains(&address.column)
+        })
+    {
         return Err("edit overlay contains a row or column outside this source".into());
     }
     let output_fields = output_indices
@@ -1427,9 +1591,23 @@ fn export_edited_copy_with_schema(
         }
         let transformed = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
             .map_err(|error| error.to_string())?;
-        writer
-            .write(&transformed)
+        let keep = (0..batch.num_rows())
+            .map(|row| !removed_rows.contains(&((source_offset + row) as u64)))
+            .collect::<Vec<_>>();
+        if keep.iter().any(|keep| !*keep) {
+            let filtered = arrow_select::filter::filter_record_batch(
+                &transformed,
+                &BooleanArray::from(keep),
+            )
             .map_err(|error| error.to_string())?;
+            if filtered.num_rows() > 0 {
+                writer.write(&filtered).map_err(|error| error.to_string())?;
+            }
+        } else {
+            writer
+                .write(&transformed)
+                .map_err(|error| error.to_string())?;
+        }
         source_offset = source_offset.saturating_add(batch.num_rows());
         job.progress(source_offset as u64, total_rows as u64);
         progress(source_offset as u64, total_rows as u64);
@@ -1445,6 +1623,90 @@ fn export_edited_copy_with_schema(
     }
     if source_offset != total_rows {
         return Err("source row count changed during export".into());
+    }
+    let active_inserted = inserted_rows
+        .iter()
+        .filter(|(id, _)| !removed_rows.contains(*id))
+        .collect::<Vec<_>>();
+    if !active_inserted.is_empty() {
+        job.check().map_err(|error| error.to_string())?;
+        let mut arrays = Vec::with_capacity(output_indices.len());
+        for index in &output_indices {
+            let source_name = &headers[*index];
+            let values = active_inserted
+                .iter()
+                .map(|(id, base)| {
+                    let value = overlay
+                        .get(&CellAddress {
+                            source_row: **id,
+                            column: source_name.clone(),
+                        })
+                        .unwrap_or(&base[*index]);
+                    match value {
+                        EditedValue::Null => Ok(None),
+                        EditedValue::Boolean(value) => Ok(Some(value.to_string())),
+                        EditedValue::Int64(value) => Ok(Some(value.to_string())),
+                        EditedValue::UInt64(value) => Ok(Some(value.to_string())),
+                        EditedValue::Float64(value) => Ok(Some(value.clone())),
+                        EditedValue::Text(value) | EditedValue::Temporal(value) => {
+                            Ok(Some(value.clone()))
+                        }
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let text = StringArray::from(values);
+            let source_null_count = text.null_count();
+            let target = output_schema.field(arrays.len()).data_type();
+            let converted = if let DataType::Dictionary(key, value) = target {
+                if key.as_ref() != &DataType::Int32 || value.as_ref() != &DataType::Utf8 {
+                    return Err(format!("unsupported inserted dictionary type for {source_name:?}"));
+                }
+                let mut ids = std::collections::HashMap::<String, i32>::new();
+                let mut categories = Vec::<String>::new();
+                let keys = (0..text.len())
+                    .map(|row| {
+                        if text.is_null(row) {
+                            Ok(None)
+                        } else {
+                            let label = text.value(row).to_owned();
+                            let id = if let Some(id) = ids.get(&label) {
+                                *id
+                            } else {
+                                let id = i32::try_from(categories.len())
+                                    .map_err(|_| "inserted categorical values exceed Int32 keys")?;
+                                categories.push(label.clone());
+                                ids.insert(label, id);
+                                id
+                            };
+                            Ok(Some(id))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Arc::new(
+                    DictionaryArray::<Int32Type>::try_new(
+                        Int32Array::from(keys),
+                        Arc::new(StringArray::from(categories)),
+                    )
+                    .map_err(|error| error.to_string())?,
+                ) as ArrayRef
+            } else if target == &DataType::Utf8 {
+                Arc::new(text) as ArrayRef
+            } else {
+                arrow_cast::cast(&text, target).map_err(|error| {
+                    format!("could not encode inserted row for column {source_name:?}: {error}")
+                })?
+            };
+            if converted.null_count() > source_null_count {
+                return Err(format!(
+                    "conversion for inserted values in {source_name:?} would turn invalid values into nulls"
+                ));
+            }
+            arrays.push(converted);
+        }
+        let batch = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+            .map_err(|error| error.to_string())?;
+        writer.write(&batch).map_err(|error| error.to_string())?;
+        progress(total_rows as u64, total_rows as u64);
     }
     writer.close().map_err(|error| error.to_string())?;
     job.check().map_err(|error| error.to_string())?;
@@ -1470,6 +1732,14 @@ fn json_from_edit(value: &EditedValue) -> Value {
         EditedValue::UInt64(value) => serde_json::json!(value),
         EditedValue::Float64(value) => Value::String(value.clone()),
         EditedValue::Text(value) | EditedValue::Temporal(value) => Value::String(value.clone()),
+    }
+}
+
+fn display_row_identity(id: u64) -> String {
+    if id & INSERTED_ROW_ID != 0 {
+        format!("new row {}", (id & !INSERTED_ROW_ID).saturating_add(1))
+    } else {
+        format!("source row {}", id.saturating_add(1))
     }
 }
 
@@ -1682,6 +1952,8 @@ impl Editor {
         let page = Page {
             offset: 0,
             total: 0,
+            query_total: 0,
+            source_total: 0,
             source_row_indices: Vec::new(),
             headers: Vec::new(),
             types: Vec::new(),
@@ -1749,6 +2021,7 @@ impl Editor {
             source,
             page,
             base_rows: Vec::new(),
+            base_source_row_indices: Vec::new(),
             overlay: EditOverlay::default(),
             pending_project,
             active_query: active_query.clone(),
@@ -1768,6 +2041,11 @@ impl Editor {
             column_type_overrides,
             type_undo,
             type_redo,
+            inserted_rows: BTreeMap::new(),
+            removed_rows: BTreeSet::new(),
+            row_undo: Vec::new(),
+            row_redo: Vec::new(),
+            next_insert_id: 0,
             type_draft: "string".into(),
             saved_source_size: metadata.len(),
             saved_source_modified_nanos: modified,
@@ -1778,6 +2056,9 @@ impl Editor {
 
     fn apply_overlay_to_page(&mut self) {
         self.page.rows.clone_from(&self.base_rows);
+        self.page
+            .source_row_indices
+            .clone_from(&self.base_source_row_indices);
         for (row_index, row) in self.page.rows.iter_mut().enumerate() {
             let Some(source_row) = self.page.source_row_indices.get(row_index).copied() else {
                 continue;
@@ -1794,6 +2075,64 @@ impl Editor {
                 }
             }
         }
+        self.page.total = self.page.query_total;
+        if self.active_query.is_empty()
+            && self
+                .page
+                .offset
+                .saturating_add(self.base_rows.len())
+                == self.page.query_total
+        {
+            for (id, values) in &self.inserted_rows {
+                let mut row = values.iter().map(json_from_edit).collect::<Vec<_>>();
+                for (column_index, column) in self.page.headers.iter().enumerate() {
+                    if let Some(value) = self.overlay.get(&CellAddress {
+                        source_row: *id,
+                        column: column.clone(),
+                    }) {
+                        row[column_index] = json_from_edit(value);
+                    }
+                }
+                self.page.rows.push(row);
+                self.page.source_row_indices.push(*id);
+            }
+            self.page.total = self
+                .page
+                .query_total
+            .saturating_add(self.inserted_rows.len());
+        }
+    }
+
+    fn commit_row_state(&mut self, delta: RowDelta, undo: bool) {
+        let removed = if undo {
+            delta.before_removed
+        } else {
+            delta.after_removed
+        };
+        if removed {
+            self.removed_rows.insert(delta.id);
+        } else {
+            self.removed_rows.remove(&delta.id);
+        }
+        self.apply_overlay_to_page();
+    }
+
+    fn apply_row_change(&mut self, delta: RowDelta) -> Result<(), String> {
+        let exists = if delta.id & INSERTED_ROW_ID != 0 {
+            self.inserted_rows.contains_key(&delta.id)
+        } else {
+            delta.id < self.page.source_total as u64
+        };
+        if !exists {
+            return Err("row change refers to an unknown stable row identity".into());
+        }
+        if self.row_undo.len() >= MAX_ROW_HISTORY {
+            return Err("row history is limited to 100 changes; save and start a new editing session".into());
+        }
+        self.commit_row_state(delta.clone(), false);
+        self.row_undo.push(delta);
+        self.row_redo.clear();
+        Ok(())
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1974,6 +2313,83 @@ impl Editor {
                             self.status = format!("Could not redo type conversion: {error}");
                         }
                     }
+                }
+            }
+            Message::InsertRow => {
+                if self.page.headers.is_empty() {
+                    self.status = "Wait for the source schema to load before inserting a row.".into();
+                } else if !self.active_query.is_empty() {
+                    self.status = "Clear filtering and sorting before inserting a row.".into();
+                } else if self.page.offset.saturating_add(self.base_rows.len())
+                    != self.page.query_total
+                {
+                    self.status = "Go to the final source page before inserting a row.".into();
+                } else if self.inserted_rows.len() >= MAX_INSERTED_ROWS {
+                    self.status = format!("Inserted rows are limited to {MAX_INSERTED_ROWS} per edit project.");
+                } else if self.page.source_total as u64 >= INSERTED_ROW_ID {
+                    self.status = "Source row identity space is exhausted; insertion is unavailable.".into();
+                } else if self.page.nullable.iter().any(|nullable| !nullable) {
+                    self.status = "A blank row can be inserted only when every source column is nullable. Non-nullable defaults are not guessed.".into();
+                } else if self.row_undo.len() >= MAX_ROW_HISTORY {
+                    self.status = "Row history is limited to 100 changes; save and start a new editing session.".into();
+                } else if self.next_insert_id >= INSERTED_ROW_ID {
+                    self.status = "Inserted-row identity space is exhausted.".into();
+                } else {
+                    let id = INSERTED_ROW_ID | self.next_insert_id;
+                    self.next_insert_id += 1;
+                    let values = vec![EditedValue::Null; self.page.headers.len()];
+                    self.inserted_rows.insert(id, values);
+                    let delta = RowDelta {
+                        id,
+                        before_removed: true,
+                        after_removed: false,
+                    };
+                    match self.apply_row_change(delta) {
+                        Ok(()) => {
+                            self.selected = Some((self.page.rows.len() - 1, 0));
+                            self.status = "Inserted a blank row at the end; its fields are null until edited. Row undo/redo preserves its identity.".into();
+                        }
+                        Err(error) => {
+                            self.inserted_rows.remove(&id);
+                            self.status = error;
+                        }
+                    }
+                }
+            }
+            Message::RemoveRow => {
+                if let Some((row, _)) = self.selected {
+                    if let Some(id) = self.page.source_row_indices.get(row).copied() {
+                        let was_removed = self.removed_rows.contains(&id);
+                        let delta = RowDelta {
+                            id,
+                            before_removed: was_removed,
+                            after_removed: !was_removed,
+                        };
+                        match self.apply_row_change(delta) {
+                            Ok(()) => {
+                                self.status = if was_removed {
+                                    format!("{} restored for the exported copy.", display_row_identity(id))
+                                } else {
+                                    format!("{} is marked for removal from new exports; source remains unchanged.", display_row_identity(id))
+                                };
+                            }
+                            Err(error) => self.status = error,
+                        }
+                    }
+                }
+            }
+            Message::UndoRow => {
+                if let Some(delta) = self.row_undo.pop() {
+                    self.commit_row_state(delta.clone(), true);
+                    self.row_redo.push(delta);
+                    self.status = "Last row insertion/removal undone; stable row identities are retained.".into();
+                }
+            }
+            Message::RedoRow => {
+                if let Some(delta) = self.row_redo.pop() {
+                    self.commit_row_state(delta.clone(), false);
+                    self.row_undo.push(delta);
+                    self.status = "Row insertion/removal restored.".into();
                 }
             }
             Message::RenameColumn => {
@@ -2164,6 +2580,10 @@ impl Editor {
                     self.status = error;
                     return Task::none();
                 }
+                if !self.inserted_rows.is_empty() && !self.draft_query.is_empty() {
+                    self.status = "Undo inserted rows before applying a filtered or sorted view; structural rows are kept in source order.".into();
+                    return Task::none();
+                }
                 return page_load_task(self.source.clone(), 0, self.draft_query.clone());
             }
             Message::ClearView => {
@@ -2251,6 +2671,8 @@ impl Editor {
                     && self.column_renames.is_empty()
                     && self.removed_columns.is_empty()
                     && self.column_type_overrides.is_empty()
+                    && self.inserted_rows.is_empty()
+                    && self.removed_rows.is_empty()
                 {
                     self.status = "Apply an edit or schema change before exporting.".into();
                     return Task::none();
@@ -2268,6 +2690,8 @@ impl Editor {
                 let column_renames = self.column_renames.clone();
                 let removed_columns = self.removed_columns.clone();
                 let column_type_overrides = self.column_type_overrides.clone();
+                let inserted_rows = self.inserted_rows.clone();
+                let removed_rows = self.removed_rows.clone();
                 let job = localwright_core::Job::new();
                 self.export_job = Some(job.clone());
                 let worker_job = job.clone();
@@ -2284,6 +2708,8 @@ impl Editor {
                                 column_renames: &column_renames,
                                 removed_columns: &removed_columns,
                                 column_type_overrides: &column_type_overrides,
+                                inserted_rows: &inserted_rows,
+                                removed_rows: &removed_rows,
                                 job: &worker_job,
                             },
                             |done, total| {
@@ -2365,11 +2791,20 @@ impl Editor {
                                 project_status = Some(error);
                             }
                         }
-                        match EditOverlay::restore(project.edits, project.undo, project.redo) {
-                            Ok(overlay) => self.overlay = overlay,
-                            Err(error) => {
-                                project_status =
-                                    Some(format!("Saved edit project is invalid: {error}"))
+                        let row_validation =
+                            validate_row_project(&project, page.source_total, &page.nullable);
+                        match (row_validation.as_ref(), EditOverlay::restore(
+                            project.edits,
+                            project.undo,
+                            project.redo,
+                        )) {
+                            (Ok(()), Ok(overlay)) => self.overlay = overlay,
+                            (Err(error), _) => {
+                                self.overlay = EditOverlay::default();
+                                project_status = Some(format!("Saved edit project is invalid: {error}"));
+                            }
+                            (_, Err(error)) => {
+                                project_status = Some(format!("Saved edit project is invalid: {error}"));
                             }
                         }
                         match validate_type_overrides(
@@ -2398,12 +2833,33 @@ impl Editor {
                                 project_status = Some(error);
                             }
                         }
+                        match row_validation {
+                            Ok(()) => {
+                                self.inserted_rows = project
+                                    .inserted_rows
+                                    .iter()
+                                    .map(|row| (row.id, row.values.clone()))
+                                    .collect();
+                                self.removed_rows = project.removed_rows.clone();
+                                self.row_undo = project.row_undo.clone();
+                                self.row_redo = project.row_redo.clone();
+                                self.next_insert_id = project.next_insert_id;
+                            }
+                            Err(error) => {
+                                self.inserted_rows.clear();
+                                self.removed_rows.clear();
+                                self.row_undo.clear();
+                                self.row_redo.clear();
+                                project_status = Some(error);
+                            }
+                        }
                     }
                 }
                 self.page = *page;
                 self.active_query = query.clone();
                 self.draft_query = query;
                 self.base_rows = self.page.rows.clone();
+                self.base_source_row_indices = self.page.source_row_indices.clone();
                 self.selected = None;
                 self.selection_anchor = None;
                 self.extend_selection = false;
@@ -2455,6 +2911,18 @@ impl Editor {
             column_type_overrides: self.column_type_overrides.clone(),
             type_undo: self.type_undo.clone(),
             type_redo: self.type_redo.clone(),
+            inserted_rows: self
+                .inserted_rows
+                .iter()
+                .map(|(id, values)| InsertedRow {
+                    id: *id,
+                    values: values.clone(),
+                })
+                .collect(),
+            removed_rows: self.removed_rows.clone(),
+            row_undo: self.row_undo.clone(),
+            row_redo: self.row_redo.clone(),
+            next_insert_id: self.next_insert_id,
         };
         let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
@@ -2490,6 +2958,9 @@ impl Editor {
             button("Redo schema").on_press(Message::RedoRename),
             button("Undo type").on_press(Message::UndoType),
             button("Redo type").on_press(Message::RedoType),
+            button("Undo row").on_press(Message::UndoRow),
+            button("Redo row").on_press(Message::RedoRow),
+            button("Insert blank row").on_press(Message::InsertRow),
             button(if self.extend_selection {
                 "Range selection: on"
             } else {
@@ -2577,12 +3048,14 @@ impl Editor {
         }
         let mut table = column![header].spacing(3);
         for (row_index, cells) in self.page.rows.iter().enumerate() {
-            let mut line = row![text(
-                self.page.source_row_indices[row_index]
-                    .saturating_add(1)
-                    .to_string()
-            )
-            .width(Length::Fixed(90.0))]
+            let id = self.page.source_row_indices[row_index];
+            let label = display_row_identity(id);
+            let label = if self.removed_rows.contains(&id) {
+                format!("{label} (pending removal)")
+            } else {
+                label
+            };
+            let mut line = row![text(label).width(Length::Fixed(90.0))]
             .spacing(4);
             for (column, value) in cells.iter().enumerate() {
                 let label = display(value, &self.page.types[column]);
@@ -2610,12 +3083,10 @@ impl Editor {
         let editor = if let Some((row, column)) = self.selected {
             let type_label = &self.page.types[column];
             let nullable = self.page.nullable[column];
+            let row_id = self.page.source_row_indices[row];
+            let row_caption = format!("Edit {}", display_row_identity(row_id));
             row![
-                text(format!(
-                    "Edit source row {}, {} ({type_label})",
-                    self.page.source_row_indices[row].saturating_add(1),
-                    self.page.headers[column]
-                )),
+                text(format!("{row_caption}, {} ({type_label})", self.page.headers[column])),
                 text_input("Typed value", &self.draft)
                     .on_input(Message::Draft)
                     .on_submit(Message::Apply)
@@ -2624,6 +3095,12 @@ impl Editor {
                 button("Set null")
                     .on_press(Message::SetNull)
                     .width(Length::Shrink),
+                button(if self.removed_rows.contains(&row_id) {
+                    "Restore row"
+                } else {
+                    "Remove row"
+                })
+                .on_press(Message::RemoveRow),
                 text(if nullable { "nullable" } else { "required" }),
             ]
             .spacing(8)
@@ -2927,6 +3404,12 @@ mod tests {
             Some(&EditedValue::Int64(21))
         );
         assert_eq!(editor.page.rows[0][0].as_i64(), Some(21));
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::RemoveRow);
+        assert!(editor.removed_rows.contains(&1));
+        assert!(!editor.removed_rows.contains(&0));
+        let _ = editor.update(Message::UndoRow);
+        assert!(!editor.removed_rows.contains(&1));
 
         editor.save_project().unwrap();
         let mut restored = Editor::new(source.clone()).unwrap();
@@ -2958,6 +3441,110 @@ mod tests {
         let export_query = ViewQuery::default();
         let exported = load_report(output, 0, &export_query).unwrap();
         assert_eq!(exported.rows[1][0].as_i64(), Some(21));
+    }
+
+    #[test]
+    fn native_structural_rows_keep_identity_through_undo_save_and_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("source.csv");
+        let source = directory.path().join("source.parquet");
+        fs::write(&csv, "id,label\n-1,alpha\n2,beta\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &ViewQuery::default()).unwrap();
+        assert!(page.nullable.iter().all(|nullable| *nullable));
+        let _ = editor.update(Message::PageLoaded(Ok((Box::new(page), ViewQuery::default()))));
+
+        editor.page.nullable[1] = false;
+        let _ = editor.update(Message::InsertRow);
+        assert!(editor.inserted_rows.is_empty());
+        assert!(editor.status.contains("all source columns are nullable"));
+        editor.page.nullable[1] = true;
+
+        let _ = editor.update(Message::InsertRow);
+        let inserted_id = *editor.inserted_rows.keys().next().unwrap();
+        assert_ne!(inserted_id & INSERTED_ROW_ID, 0);
+        assert_eq!(editor.page.source_row_indices.last(), Some(&inserted_id));
+        let _ = editor.update(Message::UndoRow);
+        assert!(editor.removed_rows.contains(&inserted_id));
+        let _ = editor.update(Message::RedoRow);
+        assert!(!editor.removed_rows.contains(&inserted_id));
+        let inserted_view_row = editor.page.rows.len() - 1;
+        let _ = editor.update(Message::Select(inserted_view_row, 0));
+        let _ = editor.update(Message::Draft("3".into()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: inserted_id,
+                column: "id".into(),
+            }),
+            Some(&EditedValue::Int64(3))
+        );
+
+        let _ = editor.update(Message::Select(0, 0));
+        let source_identity = editor.page.source_row_indices[0];
+        let _ = editor.update(Message::RemoveRow);
+        assert!(editor.removed_rows.contains(&source_identity));
+        let _ = editor.update(Message::UndoRow);
+        assert!(!editor.removed_rows.contains(&source_identity));
+        let _ = editor.update(Message::RedoRow);
+        assert!(editor.removed_rows.contains(&source_identity));
+        let _ = editor.update(Message::UndoRow);
+
+        editor.save_project().unwrap();
+        let mut restored = Editor::new(source.clone()).unwrap();
+        let restored_page = load_report(source.clone(), 0, &restored.active_query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((
+            Box::new(restored_page),
+            restored.active_query.clone(),
+        ))));
+        assert_eq!(restored.page.source_row_indices.last(), Some(&inserted_id));
+        assert_eq!(restored.row_undo.len(), 1);
+        assert_eq!(restored.row_redo.len(), 1);
+        assert_eq!(restored.overlay.get(&CellAddress {
+            source_row: inserted_id,
+            column: "id".into(),
+        }), Some(&EditedValue::Int64(3)));
+        let _ = restored.update(Message::RedoRow);
+        assert!(restored.removed_rows.contains(&source_identity));
+
+        let output = directory.path().join("edited.parquet");
+        export_edited_copy_with_schema(
+            EditedExport {
+                source: &source,
+                output: &output,
+                fingerprint: SourceFingerprint {
+                    size: restored.saved_source_size,
+                    modified_at_nanos: restored.saved_source_modified_nanos,
+                },
+                overlay: &restored.overlay,
+                column_renames: &restored.column_renames,
+                removed_columns: &restored.removed_columns,
+                column_type_overrides: &restored.column_type_overrides,
+                inserted_rows: &restored.inserted_rows,
+                removed_rows: &restored.removed_rows,
+                job: &localwright_core::Job::new(),
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let exported = load_report(output, 0, &ViewQuery::default()).unwrap();
+        assert_eq!(exported.total, 2);
+        assert_eq!(exported.rows[0][0].as_i64(), Some(2));
+        assert_eq!(exported.rows[0][1].as_str(), Some("beta"));
+        assert_eq!(exported.rows[1][0].as_i64(), Some(3));
+        assert!(exported.rows[1][1].is_null());
     }
 
     #[test]
@@ -3140,6 +3727,8 @@ mod tests {
                 column_renames: &editor.column_renames,
                 removed_columns: &editor.removed_columns,
                 column_type_overrides: &editor.column_type_overrides,
+                inserted_rows: &editor.inserted_rows,
+                removed_rows: &editor.removed_rows,
                 job: &localwright_core::Job::new(),
             },
             |_, _| {},
@@ -3205,6 +3794,8 @@ mod tests {
                 column_renames: &editor.column_renames,
                 removed_columns: &editor.removed_columns,
                 column_type_overrides: &invalid_conversion,
+                inserted_rows: &BTreeMap::new(),
+                removed_rows: &BTreeSet::new(),
                 job: &localwright_core::Job::new(),
             },
             |_, _| {},
@@ -3293,6 +3884,8 @@ mod tests {
         let page = Page {
             offset: 0,
             total: 2,
+            query_total: 2,
+            source_total: 2,
             source_row_indices: vec![4, 9],
             headers: vec!["wide".into(), "signed".into(), "label".into()],
             types: vec!["uint64".into(), "int64".into(), "string".into()],
@@ -3334,6 +3927,8 @@ mod tests {
         let mut page = Page {
             offset: 0,
             total: 1,
+            query_total: 1,
+            source_total: 1,
             source_row_indices: vec![11],
             headers: vec!["count".into(), "id".into()],
             types: vec!["int64".into(), "uint64".into()],
