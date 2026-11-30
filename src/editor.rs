@@ -3129,7 +3129,7 @@ mod tests {
         assert_eq!(exported.rows[0][2].as_str(), Some(""));
         assert_eq!(exported.rows[1][2], Value::Null);
         assert!(!exported.headers.contains(&"void".to_owned()));
-        assert_eq!(exported.types[2], "string");
+        assert_eq!(exported.types[2], "categorical");
         assert_eq!(exported.rows[0][3].as_str(), Some("2024-02-29"));
         assert_eq!(exported.rows[0][4].as_str(), Some("12:34:56.123456789"));
         assert_eq!(
