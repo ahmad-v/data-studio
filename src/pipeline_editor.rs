@@ -41,29 +41,39 @@ struct PipelineStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StageKind {
+    Join,
     Select,
     Filter,
     Arithmetic,
     StringExpression,
+    GroupAggregate,
 }
 
 impl StageKind {
     fn label(self) -> &'static str {
         match self {
+            Self::Join => "Disk-backed join",
             Self::Select => "Select columns",
             Self::Filter => "Filter rows",
             Self::Arithmetic => "Derive numeric column",
             Self::StringExpression => "Derive text column",
+            Self::GroupAggregate => "Group and aggregate",
         }
     }
 
     fn default_parameters(self) -> &'static str {
         match self {
+            Self::Join => {
+                r#"{"right_path":"lookup.parquet","left_keys":["id"],"right_keys":["id"],"kind":"inner","memory_budget_bytes":67108864,"temporary_storage_budget_bytes":1073741824,"output_row_limit":1000000}"#
+            }
             Self::Select => r#"{"columns":["value"]}"#,
             Self::Filter => r#"{"column":"value","comparison":"gte","value":"0"}"#,
             Self::Arithmetic => r#"{"name":"adjusted","op":"add","left":"value","right":1}"#,
             Self::StringExpression => {
                 r#"{"name":"clean","expression":{"op":"trim","value":{"op":"column","name":"label"}}}"#
+            }
+            Self::GroupAggregate => {
+                r#"{"group_by":["category"],"aggregations":[{"name":"row_count","column":"category","function":"count"}]}"#
             }
         }
     }
@@ -114,8 +124,8 @@ impl PipelineProject {
             return Err("input and output paths are required".into());
         }
         let mut compiled = CompiledQuery::default();
-        for stage in &self.stages {
-            compiled.add(stage)?;
+        for (index, stage) in self.stages.iter().enumerate() {
+            compiled.add(stage, index)?;
         }
         if compiled.select_stages > 1 {
             return Err("a pipeline currently accepts one Select columns stage".into());
@@ -123,7 +133,7 @@ impl PipelineProject {
         if compiled.expressions.len() + compiled.string_expressions.len() > 32 {
             return Err("streaming queries support at most 32 total derived columns".into());
         }
-        if compiled.columns.is_empty() {
+        if compiled.columns.is_empty() && compiled.group_by.is_empty() {
             return Err("add a Select columns stage with at least one output column".into());
         }
         let parameter = query_json(&compiled)?;
@@ -140,8 +150,32 @@ impl PipelineProject {
         self.compile().map(|_| ())
     }
 
-    fn query_parameter(&self) -> Result<String, String> {
-        query_json(&self.compile()?)
+    fn operation_parameter(&self, project_path: &str) -> Result<(String, String), String> {
+        let compiled = self.compile()?;
+        let query = serde_json::from_str::<Value>(&query_json(&compiled)?)
+            .map_err(|error| error.to_string())?;
+        if let Some(join) = compiled.join {
+            let mut join = join;
+            let right_path = join
+                .get("right_path")
+                .and_then(Value::as_str)
+                .ok_or("join right_path must be text")?
+                .to_owned();
+            join["right_path"] = Value::String(
+                resolve_path(project_path, &right_path)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let parameter = serde_json::to_string(&json!({"join":join,"query":query}))
+                .map_err(|error| error.to_string())?;
+            if parameter.len() > MAX_QUERY_PARAMETER_BYTES * 2 {
+                return Err("compiled join pipeline parameters exceed 32 KiB".into());
+            }
+            Ok(("stream-typed-join-pipeline".into(), parameter))
+        } else {
+            let parameter = serde_json::to_string(&query).map_err(|error| error.to_string())?;
+            Ok(("stream-typed-query".into(), parameter))
+        }
     }
 }
 
@@ -152,6 +186,8 @@ fn query_json(compiled: &CompiledQuery) -> Result<String, String> {
         "filter_logic": "all",
         "expressions": &compiled.expressions,
         "string_expressions": &compiled.string_expressions,
+        "group_by": &compiled.group_by,
+        "aggregations": &compiled.aggregations,
     }))
     .map_err(|error| error.to_string())
 }
@@ -163,10 +199,19 @@ struct CompiledQuery {
     filters: Vec<Value>,
     expressions: Vec<Value>,
     string_expressions: Vec<Value>,
+    group_by: Vec<String>,
+    aggregations: Vec<Value>,
+    join: Option<Value>,
 }
 
 impl CompiledQuery {
-    fn add(&mut self, stage: &PipelineStage) -> Result<(), String> {
+    fn add(&mut self, stage: &PipelineStage, index: usize) -> Result<(), String> {
+        if !self.group_by.is_empty() {
+            return Err(
+                "grouped aggregation is terminal; move or remove it before adding another stage"
+                    .into(),
+            );
+        }
         let value: Value = serde_json::from_str(&stage.parameters).map_err(|error| {
             format!(
                 "{} parameters are invalid JSON: {error}",
@@ -177,6 +222,64 @@ impl CompiledQuery {
             .as_object()
             .ok_or_else(|| format!("{} parameters must be a JSON object", stage.kind.label()))?;
         match stage.kind {
+            StageKind::Join => {
+                if index != 0 || self.join.is_some() {
+                    return Err(
+                        "a pipeline supports one disk-backed join, and it must be the first stage"
+                            .into(),
+                    );
+                }
+                ensure_keys(
+                    object,
+                    &[
+                        "right_path",
+                        "left_keys",
+                        "right_keys",
+                        "kind",
+                        "memory_budget_bytes",
+                        "temporary_storage_budget_bytes",
+                        "output_row_limit",
+                    ],
+                    stage.kind,
+                )?;
+                let right_path = required_text(&value, "right_path")?;
+                if right_path.len() > 4096 {
+                    return Err("join right_path exceeds 4096 bytes".into());
+                }
+                let left_keys = validate_join_keys(&value["left_keys"], "left_keys")?;
+                let right_keys = validate_join_keys(&value["right_keys"], "right_keys")?;
+                if left_keys.is_empty()
+                    || left_keys.len() > 8
+                    || left_keys.len() != right_keys.len()
+                {
+                    return Err(
+                        "join requires one to eight matching left_keys and right_keys".into(),
+                    );
+                }
+                let kind = value["kind"].as_str().ok_or("join kind must be text")?;
+                if !matches!(kind, "inner" | "left" | "right" | "full") {
+                    return Err("join kind must be inner, left, right, or full".into());
+                }
+                let memory = value["memory_budget_bytes"]
+                    .as_u64()
+                    .ok_or("join memory_budget_bytes must be an unsigned integer")?;
+                if !(8 * 1024 * 1024..=256 * 1024 * 1024).contains(&memory) {
+                    return Err("join memory budget must be from 8 MiB to 256 MiB".into());
+                }
+                let temporary = value["temporary_storage_budget_bytes"]
+                    .as_u64()
+                    .ok_or("join temporary_storage_budget_bytes must be an unsigned integer")?;
+                if !(8 * 1024 * 1024..=4 * 1024 * 1024 * 1024).contains(&temporary) {
+                    return Err("join temporary-storage budget must be from 8 MiB to 4 GiB".into());
+                }
+                let row_limit = value["output_row_limit"]
+                    .as_u64()
+                    .ok_or("join output_row_limit must be an unsigned integer")?;
+                if !(1..=10_000_000).contains(&row_limit) {
+                    return Err("join output row limit must be from 1 to 10 million".into());
+                }
+                self.join = Some(value);
+            }
             StageKind::Select => {
                 self.select_stages += 1;
                 ensure_keys(object, &["columns"], stage.kind)?;
@@ -249,9 +352,84 @@ impl CompiledQuery {
                     return Err("streaming queries support at most 32 text expressions".into());
                 }
             }
+            StageKind::GroupAggregate => {
+                ensure_keys(object, &["group_by", "aggregations"], stage.kind)?;
+                if !self.expressions.is_empty()
+                    || !self.string_expressions.is_empty()
+                    || !self.columns.is_empty()
+                {
+                    return Err("grouped aggregation is a terminal pipeline stage; place row derivation before it and do not combine it with Select columns".into());
+                }
+                let keys = value["group_by"]
+                    .as_array()
+                    .ok_or("group_by must be an array")?;
+                if keys.is_empty() || keys.len() > 8 {
+                    return Err("Group and aggregate requires one to eight group columns".into());
+                }
+                for key in keys {
+                    let key = key
+                        .as_str()
+                        .ok_or("group column names must be text")?
+                        .trim();
+                    if key.is_empty() || key.len() > 256 {
+                        return Err("group column names must contain 1–256 bytes".into());
+                    }
+                    if self.group_by.iter().any(|seen| seen == key) {
+                        return Err("group columns may not be repeated".into());
+                    }
+                    self.group_by.push(key.to_owned());
+                }
+                let aggregations = value["aggregations"]
+                    .as_array()
+                    .ok_or("aggregations must be an array")?;
+                if aggregations.is_empty() || aggregations.len() > 32 {
+                    return Err("Group and aggregate requires one to 32 aggregations".into());
+                }
+                for aggregation in aggregations {
+                    let aggregation_object = aggregation
+                        .as_object()
+                        .ok_or("each aggregation must be an object")?;
+                    ensure_aggregation_keys(aggregation_object)?;
+                    let name = aggregation
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty() && name.len() <= 256)
+                        .ok_or("aggregation name must contain 1–256 bytes")?;
+                    let column = aggregation
+                        .get("column")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|column| !column.is_empty() && column.len() <= 256)
+                        .ok_or("aggregation column must contain 1–256 bytes")?;
+                    let function = aggregation
+                        .get("function")
+                        .and_then(Value::as_str)
+                        .ok_or("aggregation function must be text")?;
+                    if !matches!(
+                        function,
+                        "count" | "sum" | "mean" | "variance" | "stddev" | "min" | "max"
+                    ) {
+                        return Err("aggregation function must be count, sum, mean, variance, stddev, min, or max".into());
+                    }
+                    self.aggregations
+                        .push(json!({"name":name,"column":column,"function":function}));
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn ensure_aggregation_keys(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let allowed = ["name", "column", "function"];
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("unknown aggregation parameter {key:?}"));
+    }
+    if let Some(key) = allowed.iter().find(|key| !object.contains_key(**key)) {
+        return Err(format!("aggregation requires parameter {key:?}"));
+    }
+    Ok(())
 }
 
 fn ensure_keys(
@@ -275,6 +453,25 @@ fn required_text(value: &Value, key: &str) -> Result<String, String> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| format!("{key} must be nonempty text"))
+}
+
+fn validate_join_keys(value: &Value, parameter: &str) -> Result<Vec<String>, String> {
+    let keys = value
+        .as_array()
+        .ok_or_else(|| format!("{parameter} must be an array"))?;
+    let mut validated = Vec::<String>::with_capacity(keys.len());
+    for key in keys {
+        let key = key
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty() && key.len() <= 256)
+            .ok_or_else(|| format!("{parameter} entries must contain 1–256 bytes"))?;
+        if validated.iter().any(|seen| seen.as_str() == key) {
+            return Err(format!("{parameter} may not contain repeated columns"));
+        }
+        validated.push(key.to_owned());
+    }
+    Ok(validated)
 }
 
 fn validate_operand(value: &Value) -> Result<(), String> {
@@ -366,9 +563,27 @@ fn save_project(path: &str, project: &PipelineProject) -> Result<(), String> {
     let path = PathBuf::from(path);
     let input = resolve_path(&path.to_string_lossy(), &project.input);
     let output = resolve_path(&path.to_string_lossy(), &project.output);
-    if same_location(&path, &input) || same_location(&path, &output) {
+    let additional_inputs = project
+        .stages
+        .iter()
+        .filter(|stage| stage.kind == StageKind::Join)
+        .filter_map(|stage| serde_json::from_str::<Value>(&stage.parameters).ok())
+        .filter_map(|parameters| {
+            parameters
+                .get("right_path")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .map(|right_path| resolve_path(&path.to_string_lossy(), &right_path))
+        .collect::<Vec<_>>();
+    if same_location(&path, &input)
+        || same_location(&path, &output)
+        || additional_inputs
+            .iter()
+            .any(|source| same_location(&path, source))
+    {
         return Err(
-            "pipeline project path must be different from its input and output paths".into(),
+            "pipeline project path must be different from its input, join sources, and output paths".into(),
         );
     }
     let parent = path
@@ -399,11 +614,12 @@ fn same_location(left: &std::path::Path, right: &std::path::Path) -> bool {
 }
 
 fn build_request(project: &PipelineProject, project_path: &str) -> Result<Request, String> {
+    let (operation, parameter) = project.operation_parameter(project_path)?;
     Ok(Request {
-        operation: "stream-typed-query".into(),
+        operation,
         input: resolve_path(project_path, &project.input),
         output: resolve_path(project_path, &project.output),
-        parameter: project.query_parameter()?,
+        parameter,
         ..Request::default()
     })
 }
@@ -539,7 +755,7 @@ impl Editor {
                                 let job = Job::new();
                                 self.job = Some(job.clone());
                                 self.busy = true;
-                                self.status = "Running bounded disk-backed typed query…".into();
+                                self.status = "Running bounded disk-backed typed pipeline…".into();
                                 let (sender, receiver) = oneshot::channel();
                                 std::thread::spawn(move || {
                                     let result = data_studio::handle(request, job)
@@ -551,7 +767,7 @@ impl Editor {
                                                     "no output path reported".into()
                                                 });
                                             format!(
-                                                "Streaming query completed: {written}\n{}",
+                                                "Streaming pipeline completed: {written}\n{}",
                                                 outcome.preview
                                             )
                                         })
@@ -603,10 +819,12 @@ impl Editor {
 
     fn view(&self) -> Element<'_, Message> {
         let controls = row![
+            button("Add join").on_press(Message::Add(StageKind::Join)),
             button("Add select").on_press(Message::Add(StageKind::Select)),
             button("Add filter").on_press(Message::Add(StageKind::Filter)),
             button("Add numeric").on_press(Message::Add(StageKind::Arithmetic)),
             button("Add text").on_press(Message::Add(StageKind::StringExpression)),
+            button("Add group").on_press(Message::Add(StageKind::GroupAggregate)),
         ]
         .spacing(6);
         let mut stages = column![controls].spacing(10);
@@ -640,7 +858,7 @@ impl Editor {
         };
         let content = column![
             text("Data Studio · Streaming pipeline workspace").size(24),
-            text("Stages are saved in order. The existing streaming query engine applies its documented projection, filter, and expression semantics over disk-backed batches; it does not load the full dataset in this editor. CSV, TSV, and Parquet inputs are supported. Relative source and output paths are resolved from the project file."),
+            text("Stages are saved in order and execute through the existing typed streaming engine. An optional disk-backed join must be first; it writes a private typed Parquet intermediate before bounded query processing, so scratch budgets are additive. Projection, filtering, and expressions use bounded batches; grouped aggregation uses disk-backed spill and is terminal. Group keys are limited to eight and aggregation functions to count, sum, mean, sample variance, standard deviation, minimum, and maximum. CSV, TSV, and Parquet inputs are supported. Relative source and output paths are resolved from the project file."),
             text_input("CSV, TSV, or Parquet input", &self.project.input).on_input(Message::Input),
             text_input("New output file", &self.project.output).on_input(Message::Output),
             text_input("Pipeline project JSON path", &self.project_path).on_input(Message::ProjectPath),
@@ -751,10 +969,126 @@ mod tests {
 
     #[test]
     fn compiled_query_maps_ordered_stages_to_stream_api_contract() {
-        let query: Value = serde_json::from_str(&project().query_parameter().unwrap()).unwrap();
+        let query: Value =
+            serde_json::from_str(&query_json(&project().compile().unwrap()).unwrap()).unwrap();
         assert_eq!(query["columns"], json!(["score", "label"]));
         assert_eq!(query["filters"][0]["comparison"], "gte");
         assert_eq!(query["expressions"][0]["op"], "mul");
+    }
+
+    #[test]
+    fn grouped_stage_compiles_with_preaggregation_filters_and_stays_terminal() {
+        let mut project = PipelineProject {
+            schema_version: PROJECT_VERSION,
+            input: "source.csv".into(),
+            output: "result.csv".into(),
+            stages: vec![PipelineStage {
+                kind: StageKind::Filter,
+                parameters: r#"{"column":"score","comparison":"gte","value":"2"}"#.into(),
+            }],
+        };
+        project.add_stage(StageKind::GroupAggregate).unwrap();
+        project.stages[1].parameters = r#"{"group_by":["team"],"aggregations":[{"name":"total","column":"score","function":"sum"}]}"#.into();
+        let query: Value =
+            serde_json::from_str(&query_json(&project.compile().unwrap()).unwrap()).unwrap();
+        assert_eq!(query["filters"][0]["comparison"], "gte");
+        assert_eq!(query["group_by"], json!(["team"]));
+        assert_eq!(query["aggregations"][0]["function"], "sum");
+        project.add_stage(StageKind::Filter).unwrap();
+        assert!(project.validate().unwrap_err().contains("terminal"));
+    }
+
+    #[test]
+    fn grouped_pipeline_executes_existing_disk_backed_streaming_engine() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.csv");
+        let project_path = directory.path().join("pipeline.json");
+        let output = directory.path().join("result.csv");
+        let source_bytes = b"team,score\nA,1\nA,2\nB,3\n";
+        fs::write(&source, source_bytes).unwrap();
+        let project = PipelineProject {
+            schema_version: PROJECT_VERSION,
+            input: "source.csv".into(),
+            output: "result.csv".into(),
+            stages: vec![
+                PipelineStage {
+                    kind: StageKind::Filter,
+                    parameters: r#"{"column":"score","comparison":"gte","value":"2"}"#.into(),
+                },
+                PipelineStage {
+                    kind: StageKind::GroupAggregate,
+                    parameters: r#"{"group_by":["team"],"aggregations":[{"name":"total","column":"score","function":"sum"},{"name":"rows","column":"score","function":"count"}]}"#.into(),
+                },
+            ],
+        };
+        save_project(project_path.to_str().unwrap(), &project).unwrap();
+        let request = build_request(&project, project_path.to_str().unwrap()).unwrap();
+        let outcome = data_studio::handle(request, Job::new()).unwrap();
+        assert_eq!(outcome.written.as_deref(), Some(output.as_path()));
+        assert_eq!(fs::read(source).unwrap(), source_bytes);
+        let mut reader = csv::Reader::from_path(output).unwrap();
+        assert_eq!(
+            reader.headers().unwrap().iter().collect::<Vec<_>>(),
+            ["team", "total", "rows"]
+        );
+        let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+        let values = records
+            .iter()
+            .map(|record| {
+                (
+                    record[0].to_owned(),
+                    (record[1].to_owned(), record[2].to_owned()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(values.get("A"), Some(&("2".to_owned(), "1".to_owned())));
+        assert_eq!(values.get("B"), Some(&("3".to_owned(), "1".to_owned())));
+    }
+
+    #[test]
+    fn join_stage_compiles_to_existing_disk_backed_join_pipeline() {
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left.csv");
+        let right = directory.path().join("right.csv");
+        let output = directory.path().join("joined.csv");
+        let project_path = directory.path().join("pipeline.json");
+        let left_bytes = b"id,amount\na,10\nb,20\n";
+        let right_bytes = b"key,label\na,alpha\nb,beta\n";
+        fs::write(&left, left_bytes).unwrap();
+        fs::write(&right, right_bytes).unwrap();
+        let mut project = blank_project();
+        project.input = "left.csv".into();
+        project.output = "joined.csv".into();
+        project.stages = vec![
+            PipelineStage {
+                kind: StageKind::Join,
+                parameters: r#"{"right_path":"right.csv","left_keys":["id"],"right_keys":["key"],"kind":"inner","memory_budget_bytes":8388608,"temporary_storage_budget_bytes":16777216,"output_row_limit":100}"#.into(),
+            },
+            PipelineStage {
+                kind: StageKind::Select,
+                parameters: r#"{"columns":["id","amount","right.label"]}"#.into(),
+            },
+        ];
+        save_project(project_path.to_str().unwrap(), &project).unwrap();
+        let request = build_request(&project, project_path.to_str().unwrap()).unwrap();
+        assert_eq!(request.operation, "stream-typed-join-pipeline");
+        let parameters: Value = serde_json::from_str(&request.parameter).unwrap();
+        assert_eq!(
+            parameters["join"]["right_path"],
+            json!(right.to_string_lossy())
+        );
+        assert_eq!(
+            parameters["query"]["columns"],
+            json!(["id", "amount", "right.label"])
+        );
+        let outcome = data_studio::handle(request, Job::new()).unwrap();
+        assert_eq!(outcome.written.as_deref(), Some(output.as_path()));
+        assert_eq!(fs::read(left).unwrap(), left_bytes);
+        assert_eq!(fs::read(right).unwrap(), right_bytes);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "id,amount,right.label\na,10,alpha\nb,20,beta\n"
+        );
     }
 
     #[test]
@@ -857,5 +1191,34 @@ mod tests {
             .unwrap_err()
             .contains("must be different"));
         assert_eq!(fs::read(input).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn save_refuses_to_replace_join_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left.csv");
+        let right = directory.path().join("right.csv");
+        fs::write(&left, b"id\na\n").unwrap();
+        let right_bytes = b"key\na\n";
+        fs::write(&right, right_bytes).unwrap();
+        let project = PipelineProject {
+            schema_version: PROJECT_VERSION,
+            input: "left.csv".into(),
+            output: "out.csv".into(),
+            stages: vec![
+                PipelineStage {
+                    kind: StageKind::Join,
+                    parameters: r#"{"right_path":"right.csv","left_keys":["id"],"right_keys":["key"],"kind":"inner","memory_budget_bytes":8388608,"temporary_storage_budget_bytes":16777216,"output_row_limit":100}"#.into(),
+                },
+                PipelineStage {
+                    kind: StageKind::Select,
+                    parameters: r#"{"columns":["id"]}"#.into(),
+                },
+            ],
+        };
+        assert!(save_project(right.to_str().unwrap(), &project)
+            .unwrap_err()
+            .contains("join sources"));
+        assert_eq!(fs::read(right).unwrap(), right_bytes);
     }
 }
