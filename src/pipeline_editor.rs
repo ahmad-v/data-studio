@@ -13,10 +13,7 @@ use iced::{
 use localwright_core::{read_bounded, Job, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 const PROJECT_VERSION: u32 = 1;
 const MAX_PROJECT_BYTES: usize = 1024 * 1024;
@@ -411,7 +408,7 @@ fn build_request(project: &PipelineProject, project_path: &str) -> Result<Reques
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Message {
     Input(String),
     Output(String),
@@ -690,6 +687,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn project() -> PipelineProject {
         PipelineProject {
