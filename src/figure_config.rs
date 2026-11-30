@@ -413,7 +413,7 @@ impl App {
         }
     }
 
-    fn schema_task(&self, path: PathBuf) -> Task<Message> {
+    fn schema_task(&mut self, path: PathBuf) -> Task<Message> {
         let (sender, receiver) = mpsc::unbounded();
         let spawn = std::thread::Builder::new()
             .name("data-studio-figure-schema".into())
