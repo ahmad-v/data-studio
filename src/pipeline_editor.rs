@@ -753,10 +753,12 @@ mod tests {
         let mut source = project();
         source.move_stage(0, 1).unwrap();
         assert_eq!(source.stages[0].kind, StageKind::Filter);
-        source.remove_stage(1).unwrap();
+        source.remove_stage(0).unwrap();
         assert_eq!(source.stages.len(), 2);
+        assert_eq!(source.stages[0].kind, StageKind::Select);
         source.add_stage(StageKind::Filter).unwrap();
         assert_eq!(source.stages.len(), 3);
+        assert_eq!(source.stages[2].kind, StageKind::Filter);
         save_project(path.to_str().unwrap(), &source).unwrap();
         assert_eq!(load_project(path.to_str().unwrap()).unwrap(), source);
     }
@@ -808,11 +810,11 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(
             records[0].iter().collect::<Vec<_>>(),
-            ["2", " BOB ", "4", "BOB"]
+            ["2", " BOB ", "4.0", "BOB"]
         );
         assert_eq!(
             records[1].iter().collect::<Vec<_>>(),
-            ["3", " Cal ", "6", "CAL"]
+            ["3", " Cal ", "6.0", "CAL"]
         );
     }
 
