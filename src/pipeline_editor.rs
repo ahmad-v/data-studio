@@ -13,7 +13,10 @@ use iced::{
 use localwright_core::{read_bounded, Job, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const PROJECT_VERSION: u32 = 1;
 const MAX_PROJECT_BYTES: usize = 1024 * 1024;
@@ -62,7 +65,9 @@ impl StageKind {
             Self::Select => r#"{"columns":["value"]}"#,
             Self::Filter => r#"{"column":"value","comparison":"gte","value":"0"}"#,
             Self::Arithmetic => r#"{"name":"adjusted","op":"add","left":"value","right":1}"#,
-            Self::StringExpression => r#"{"name":"clean","expression":{"op":"trim","value":{"op":"column","name":"label"}}}"#,
+            Self::StringExpression => {
+                r#"{"name":"clean","expression":{"op":"trim","value":{"op":"column","name":"label"}}}"#
+            }
         }
     }
 }
@@ -88,7 +93,9 @@ impl PipelineProject {
     }
 
     fn move_stage(&mut self, index: usize, delta: isize) -> Result<(), String> {
-        let target = index.checked_add_signed(delta).ok_or("stage cannot move farther")?;
+        let target = index
+            .checked_add_signed(delta)
+            .ok_or("stage cannot move farther")?;
         if index >= self.stages.len() || target >= self.stages.len() {
             return Err("stage cannot move farther".into());
         }
@@ -98,7 +105,10 @@ impl PipelineProject {
 
     fn compile(&self) -> Result<CompiledQuery, String> {
         if self.schema_version != PROJECT_VERSION {
-            return Err(format!("unsupported streaming project version {}", self.schema_version));
+            return Err(format!(
+                "unsupported streaming project version {}",
+                self.schema_version
+            ));
         }
         if self.stages.is_empty() || self.stages.len() > MAX_STAGES {
             return Err(format!("a pipeline must contain 1–{MAX_STAGES} stages"));
@@ -160,16 +170,22 @@ struct CompiledQuery {
 
 impl CompiledQuery {
     fn add(&mut self, stage: &PipelineStage) -> Result<(), String> {
-        let value: Value = serde_json::from_str(&stage.parameters)
-            .map_err(|error| format!("{} parameters are invalid JSON: {error}", stage.kind.label()))?;
-        let object = value.as_object().ok_or_else(|| {
-            format!("{} parameters must be a JSON object", stage.kind.label())
+        let value: Value = serde_json::from_str(&stage.parameters).map_err(|error| {
+            format!(
+                "{} parameters are invalid JSON: {error}",
+                stage.kind.label()
+            )
         })?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{} parameters must be a JSON object", stage.kind.label()))?;
         match stage.kind {
             StageKind::Select => {
                 self.select_stages += 1;
                 ensure_keys(object, &["columns"], stage.kind)?;
-                let columns = value["columns"].as_array().ok_or("columns must be an array")?;
+                let columns = value["columns"]
+                    .as_array()
+                    .ok_or("columns must be an array")?;
                 if columns.is_empty() || columns.len() > 256 {
                     return Err("Select columns requires 1–256 columns".into());
                 }
@@ -187,14 +203,18 @@ impl CompiledQuery {
                 ensure_keys(object, &["column", "comparison", "value"], stage.kind)?;
                 let column = required_text(&value, "column")?;
                 let comparison = required_text(&value, "comparison")?;
-                if !matches!(comparison.as_str(), "eq" | "ne" | "lt" | "lte" | "gt" | "gte") {
+                if !matches!(
+                    comparison.as_str(),
+                    "eq" | "ne" | "lt" | "lte" | "gt" | "gte"
+                ) {
                     return Err("comparison must be eq, ne, lt, lte, gt, or gte".into());
                 }
                 let filter_value = value["value"].as_str().ok_or("filter value must be text")?;
                 if column.len() > 256 || filter_value.len() > 4096 {
                     return Err("filter column or value exceeds its size limit".into());
                 }
-                self.filters.push(json!({"column":column,"comparison":comparison,"value":filter_value}));
+                self.filters
+                    .push(json!({"column":column,"comparison":comparison,"value":filter_value}));
                 if self.filters.len() > 8 {
                     return Err("streaming queries support at most eight filter stages".into());
                 }
@@ -204,13 +224,19 @@ impl CompiledQuery {
                 let name = required_text(&value, "name")?;
                 let op = required_text(&value, "op")?;
                 if name.len() > 256 || !matches!(op.as_str(), "add" | "sub" | "mul" | "div") {
-                    return Err("numeric expression needs a column name and add/sub/mul/div operation".into());
+                    return Err(
+                        "numeric expression needs a column name and add/sub/mul/div operation"
+                            .into(),
+                    );
                 }
                 validate_operand(&value["left"])?;
                 validate_operand(&value["right"])?;
-                self.expressions.push(json!({"name":name,"op":op,"left":value["left"],"right":value["right"]}));
+                self.expressions
+                    .push(json!({"name":name,"op":op,"left":value["left"],"right":value["right"]}));
                 if self.expressions.len() > 32 {
-                    return Err("streaming queries support at most 32 arithmetic expressions".into());
+                    return Err(
+                        "streaming queries support at most 32 arithmetic expressions".into(),
+                    );
                 }
             }
             StageKind::StringExpression => {
@@ -220,7 +246,8 @@ impl CompiledQuery {
                     return Err("derived column name exceeds 256 bytes".into());
                 }
                 validate_text_expression(&value["expression"], 0)?;
-                self.string_expressions.push(json!({"name":name,"expression":value["expression"]}));
+                self.string_expressions
+                    .push(json!({"name":name,"expression":value["expression"]}));
                 if self.string_expressions.len() > 32 {
                     return Err("streaming queries support at most 32 text expressions".into());
                 }
@@ -265,17 +292,28 @@ fn validate_text_expression(value: &Value, depth: usize) -> Result<(), String> {
     if depth > 16 {
         return Err("text expression exceeds the 16-level nesting limit".into());
     }
-    let object = value.as_object().ok_or("text expression nodes must be objects")?;
-    let op = object.get("op").and_then(Value::as_str).ok_or("text expression requires op")?;
+    let object = value
+        .as_object()
+        .ok_or("text expression nodes must be objects")?;
+    let op = object
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or("text expression requires op")?;
     match op {
         "literal" => {
             ensure_expr_keys(object, &["op", "value"])?;
-            let text = object["value"].as_str().ok_or("literal value must be text")?;
-            if text.len() > 64 * 1024 { return Err("text literal exceeds 64 KiB".into()); }
+            let text = object["value"]
+                .as_str()
+                .ok_or("literal value must be text")?;
+            if text.len() > 64 * 1024 {
+                return Err("text literal exceeds 64 KiB".into());
+            }
         }
         "column" => {
             ensure_expr_keys(object, &["op", "name"])?;
-            if object["name"].as_str().is_none_or(str::is_empty) { return Err("column name must be nonempty text".into()); }
+            if object["name"].as_str().is_none_or(str::is_empty) {
+                return Err("column name must be nonempty text".into());
+            }
         }
         "trim" | "lower" | "upper" | "collapse_whitespace" => {
             ensure_expr_keys(object, &["op", "value"])?;
@@ -283,15 +321,23 @@ fn validate_text_expression(value: &Value, depth: usize) -> Result<(), String> {
         }
         "concat" | "coalesce" => {
             ensure_expr_keys(object, &["op", "values"])?;
-            let values = object["values"].as_array().ok_or("values must be an array")?;
-            if values.is_empty() || values.len() > 32 { return Err("text expression values must contain 1–32 items".into()); }
-            for value in values { validate_text_expression(value, depth + 1)?; }
+            let values = object["values"]
+                .as_array()
+                .ok_or("values must be an array")?;
+            if values.is_empty() || values.len() > 32 {
+                return Err("text expression values must contain 1–32 items".into());
+            }
+            for value in values {
+                validate_text_expression(value, depth + 1)?;
+            }
         }
         "replace_literal" => {
             ensure_expr_keys(object, &["op", "value", "find", "replace"])?;
             validate_text_expression(&object["value"], depth + 1)?;
             for key in ["find", "replace"] {
-                if object[key].as_str().is_none() { return Err(format!("{key} must be text")); }
+                if object[key].as_str().is_none() {
+                    return Err(format!("{key} must be text"));
+                }
             }
         }
         _ => return Err(format!("unsupported text expression operation {op:?}")),
@@ -312,7 +358,8 @@ fn ensure_expr_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> R
 fn load_project(path: &str) -> Result<PipelineProject, String> {
     let bytes = read_bounded(Path::new(path), MAX_PROJECT_BYTES as u64)
         .map_err(|error| error.to_string())?;
-    let project: PipelineProject = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let project: PipelineProject =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     project.validate()?;
     Ok(project)
 }
@@ -323,15 +370,28 @@ fn save_project(path: &str, project: &PipelineProject) -> Result<(), String> {
     let input = resolve_path(&path.to_string_lossy(), &project.input);
     let output = resolve_path(&path.to_string_lossy(), &project.output);
     if same_location(&path, &input) || same_location(&path, &output) {
-        return Err("pipeline project path must be different from its input and output paths".into());
+        return Err(
+            "pipeline project path must be different from its input and output paths".into(),
+        );
     }
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     let bytes = serde_json::to_vec_pretty(project).map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_PROJECT_BYTES { return Err("pipeline project exceeds 1 MiB".into()); }
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_PROJECT_BYTES {
+        return Err("pipeline project exceeds 1 MiB".into());
+    }
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     use std::io::Write as _;
-    temporary.write_all(&bytes).map_err(|error| error.to_string())?;
-    temporary.persist(&path).map(|_| ()).map_err(|error| error.error.to_string())
+    temporary
+        .write_all(&bytes)
+        .map_err(|error| error.to_string())?;
+    temporary
+        .persist(&path)
+        .map(|_| ())
+        .map_err(|error| error.error.to_string())
 }
 
 fn same_location(left: &std::path::Path, right: &std::path::Path) -> bool {
@@ -381,13 +441,31 @@ impl Editor {
     fn new(path: Option<PathBuf>) -> Self {
         let (project, project_path, status) = if let Some(path) = path {
             match load_project(&path.to_string_lossy()) {
-                Ok(project) => (project, path.to_string_lossy().into_owned(), "Pipeline restored.".into()),
-                Err(error) => (blank_project(), path.to_string_lossy().into_owned(), format!("Could not restore project: {error}")),
+                Ok(project) => (
+                    project,
+                    path.to_string_lossy().into_owned(),
+                    "Pipeline restored.".into(),
+                ),
+                Err(error) => (
+                    blank_project(),
+                    path.to_string_lossy().into_owned(),
+                    format!("Could not restore project: {error}"),
+                ),
             }
         } else {
-            (blank_project(), String::new(), "Add a Select columns stage, then configure and save the pipeline.".into())
+            (
+                blank_project(),
+                String::new(),
+                "Add a Select columns stage, then configure and save the pipeline.".into(),
+            )
         };
-        Self { project, project_path, status, job: None, busy: false }
+        Self {
+            project,
+            project_path,
+            status,
+            job: None,
+            busy: false,
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -395,51 +473,93 @@ impl Editor {
             Message::Input(value) => self.project.input = value,
             Message::Output(value) => self.project.output = value,
             Message::ProjectPath(value) => self.project_path = value,
-            Message::Parameters(index, value) => if let Some(stage) = self.project.stages.get_mut(index) { stage.parameters = value; },
-            Message::Add(kind) => {
-                match self.project.add_stage(kind) {
-                    Ok(()) => self.status = format!("Added {} stage.", kind.label()),
-                    Err(error) => self.status = error,
+            Message::Parameters(index, value) => {
+                if let Some(stage) = self.project.stages.get_mut(index) {
+                    stage.parameters = value;
                 }
             }
-            Message::Remove(index) => match self.project.remove_stage(index) { Ok(()) => self.status = "Stage removed.".into(), Err(error) => self.status = error },
-            Message::MoveUp(index) => match self.project.move_stage(index, -1) { Ok(()) => self.status = "Stage moved earlier.".into(), Err(error) => self.status = error },
-            Message::MoveDown(index) => match self.project.move_stage(index, 1) { Ok(()) => self.status = "Stage moved later.".into(), Err(error) => self.status = error },
+            Message::Add(kind) => match self.project.add_stage(kind) {
+                Ok(()) => self.status = format!("Added {} stage.", kind.label()),
+                Err(error) => self.status = error,
+            },
+            Message::Remove(index) => match self.project.remove_stage(index) {
+                Ok(()) => self.status = "Stage removed.".into(),
+                Err(error) => self.status = error,
+            },
+            Message::MoveUp(index) => match self.project.move_stage(index, -1) {
+                Ok(()) => self.status = "Stage moved earlier.".into(),
+                Err(error) => self.status = error,
+            },
+            Message::MoveDown(index) => match self.project.move_stage(index, 1) {
+                Ok(()) => self.status = "Stage moved later.".into(),
+                Err(error) => self.status = error,
+            },
             Message::Save => match self.current_project() {
-                Ok(project) if !self.project_path.trim().is_empty() => match save_project(&self.project_path, &project) { Ok(()) => self.status = "Pipeline saved.".into(), Err(error) => self.status = error },
+                Ok(project) if !self.project_path.trim().is_empty() => {
+                    match save_project(&self.project_path, &project) {
+                        Ok(()) => self.status = "Pipeline saved.".into(),
+                        Err(error) => self.status = error,
+                    }
+                }
                 Ok(_) => self.status = "Choose a pipeline project path before saving.".into(),
                 Err(error) => self.status = error,
             },
-            Message::Open => match load_project(&self.project_path) { Ok(project) => { self.project = project; self.status = "Pipeline restored.".into(); }, Err(error) => self.status = error },
-            Message::Run => {
-                match self.current_project() {
-                    Ok(project) => {
-                        if self.project_path.trim().is_empty() { self.status = "Set a pipeline project path; it also anchors relative input and output paths.".into(); }
-                        else {
-                            match build_request(&project, &self.project_path) {
-                                Ok(request) => {
-                                    let job = Job::new();
-                                    self.job = Some(job.clone());
-                                    self.busy = true;
-                                    self.status = "Running bounded disk-backed typed query…".into();
-                                    let (sender, receiver) = oneshot::channel();
-                                    std::thread::spawn(move || {
-                                        let result = data_studio::handle(request, job).map(|outcome| {
-                                            let written = outcome.written.map(|path| path.display().to_string()).unwrap_or_else(|| "no output path reported".into());
-                                            format!("Streaming query completed: {written}\n{}", outcome.preview)
-                                        }).unwrap_or_else(|error| error.to_string());
-                                        let _ = sender.send(result);
-                                    });
-                                    return Task::perform(receiver, |result| Message::Finished(result.unwrap_or_else(|_| "Query worker ended without a result.".into())));
-                                }
-                                Err(error) => self.status = error,
+            Message::Open => match load_project(&self.project_path) {
+                Ok(project) => {
+                    self.project = project;
+                    self.status = "Pipeline restored.".into();
+                }
+                Err(error) => self.status = error,
+            },
+            Message::Run => match self.current_project() {
+                Ok(project) => {
+                    if self.project_path.trim().is_empty() {
+                        self.status = "Set a pipeline project path; it also anchors relative input and output paths.".into();
+                    } else {
+                        match build_request(&project, &self.project_path) {
+                            Ok(request) => {
+                                let job = Job::new();
+                                self.job = Some(job.clone());
+                                self.busy = true;
+                                self.status = "Running bounded disk-backed typed query…".into();
+                                let (sender, receiver) = oneshot::channel();
+                                std::thread::spawn(move || {
+                                    let result = data_studio::handle(request, job)
+                                        .map(|outcome| {
+                                            let written = outcome
+                                                .written
+                                                .map(|path| path.display().to_string())
+                                                .unwrap_or_else(|| {
+                                                    "no output path reported".into()
+                                                });
+                                            format!(
+                                                "Streaming query completed: {written}\n{}",
+                                                outcome.preview
+                                            )
+                                        })
+                                        .unwrap_or_else(|error| error.to_string());
+                                    let _ = sender.send(result);
+                                });
+                                return Task::perform(receiver, |result| {
+                                    Message::Finished(result.unwrap_or_else(|_| {
+                                        "Query worker ended without a result.".into()
+                                    }))
+                                });
                             }
+                            Err(error) => self.status = error,
                         }
                     }
-                    Err(error) => self.status = error,
+                }
+                Err(error) => self.status = error,
+            },
+            Message::Cancel => {
+                if let Some(job) = &self.job {
+                    job.cancel();
+                    self.status =
+                        "Cancellation requested; the streaming engine will stop at its next check."
+                            .into();
                 }
             }
-            Message::Cancel => if let Some(job) = &self.job { job.cancel(); self.status = "Cancellation requested; the streaming engine will stop at its next check.".into(); },
             Message::Tick => {
                 if let Some(job) = &self.job {
                     self.status = job.fraction().map_or_else(
@@ -448,7 +568,11 @@ impl Editor {
                     );
                 }
             }
-            Message::Finished(result) => { self.busy = false; self.job = None; self.status = result; }
+            Message::Finished(result) => {
+                self.busy = false;
+                self.job = None;
+                self.status = result;
+            }
         }
         Task::none()
     }
@@ -465,22 +589,36 @@ impl Editor {
             button("Add filter").on_press(Message::Add(StageKind::Filter)),
             button("Add numeric").on_press(Message::Add(StageKind::Arithmetic)),
             button("Add text").on_press(Message::Add(StageKind::StringExpression)),
-        ].spacing(6);
+        ]
+        .spacing(6);
         let mut stages = column![controls].spacing(10);
         for (index, stage) in self.project.stages.iter().enumerate() {
             let line = row![
                 text(format!("{}. {}", index + 1, stage.kind.label())).width(Length::Fixed(190.0)),
-                text_input("JSON parameters", &stage.parameters).on_input(move |value| Message::Parameters(index, value)).width(Length::Fill),
+                text_input("JSON parameters", &stage.parameters)
+                    .on_input(move |value| Message::Parameters(index, value))
+                    .width(Length::Fill),
                 button("↑").on_press(Message::MoveUp(index)),
                 button("↓").on_press(Message::MoveDown(index)),
                 button("Remove").on_press(Message::Remove(index)),
-            ].spacing(6).align_y(Alignment::Center);
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
             stages = stages.push(line);
         }
         let buttons = if self.busy {
-            row![button("Cancel query").on_press(Message::Cancel), text("Working…")].spacing(8)
+            row![
+                button("Cancel query").on_press(Message::Cancel),
+                text("Working…")
+            ]
+            .spacing(8)
         } else {
-            row![button("Save").on_press(Message::Save), button("Restore").on_press(Message::Open), button("Run query").on_press(Message::Run)].spacing(8)
+            row![
+                button("Save").on_press(Message::Save),
+                button("Restore").on_press(Message::Open),
+                button("Run query").on_press(Message::Run)
+            ]
+            .spacing(8)
         };
         let content = column![
             text("Data Studio · Streaming pipeline workspace").size(24),
@@ -492,7 +630,10 @@ impl Editor {
             buttons,
             text(self.status.as_str()),
         ].spacing(12).padding(16);
-        container(scrollable(content)).width(Length::Fill).height(Length::Fill).into()
+        container(scrollable(content))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -514,7 +655,12 @@ impl Editor {
 }
 
 fn blank_project() -> PipelineProject {
-    PipelineProject { schema_version: PROJECT_VERSION, input: String::new(), output: String::new(), stages: Vec::new() }
+    PipelineProject {
+        schema_version: PROJECT_VERSION,
+        input: String::new(),
+        output: String::new(),
+        stages: Vec::new(),
+    }
 }
 
 fn resolve_path(project_path: &str, value: &str) -> PathBuf {
@@ -531,10 +677,14 @@ fn resolve_path(project_path: &str, value: &str) -> PathBuf {
 
 pub fn run(path: Option<PathBuf>) -> Result<(), String> {
     let editor = Editor::new(path);
-    iced::application("Data Studio — Streaming Pipeline", Editor::update, Editor::view)
-        .subscription(Editor::subscription)
-        .run_with(move || (editor, Task::none()))
-        .map_err(|error| error.to_string())
+    iced::application(
+        "Data Studio — Streaming Pipeline",
+        Editor::update,
+        Editor::view,
+    )
+    .subscription(Editor::subscription)
+    .run_with(move || (editor, Task::none()))
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -547,9 +697,19 @@ mod tests {
             input: "source.csv".into(),
             output: "result.parquet".into(),
             stages: vec![
-                PipelineStage { kind: StageKind::Select, parameters: r#"{"columns":["score","label"]}"#.into() },
-                PipelineStage { kind: StageKind::Filter, parameters: r#"{"column":"score","comparison":"gte","value":"2"}"#.into() },
-                PipelineStage { kind: StageKind::Arithmetic, parameters: r#"{"name":"adjusted","op":"mul","left":"score","right":1.5}"#.into() },
+                PipelineStage {
+                    kind: StageKind::Select,
+                    parameters: r#"{"columns":["score","label"]}"#.into(),
+                },
+                PipelineStage {
+                    kind: StageKind::Filter,
+                    parameters: r#"{"column":"score","comparison":"gte","value":"2"}"#.into(),
+                },
+                PipelineStage {
+                    kind: StageKind::Arithmetic,
+                    parameters: r#"{"name":"adjusted","op":"mul","left":"score","right":1.5}"#
+                        .into(),
+                },
             ],
         }
     }
@@ -574,10 +734,18 @@ mod tests {
     #[test]
     fn validation_rejects_unknown_fields_and_invalid_comparisons() {
         let mut project = project();
-        project.stages[1].parameters = r#"{"column":"score","comparison":"contains","value":"x"}"#.into();
-        assert!(project.validate().unwrap_err().contains("comparison must be"));
-        project.stages[1].parameters = r#"{"column":"score","comparison":"eq","value":"x","overwrite":true}"#.into();
-        assert!(project.validate().unwrap_err().contains("unknown Filter rows parameter"));
+        project.stages[1].parameters =
+            r#"{"column":"score","comparison":"contains","value":"x"}"#.into();
+        assert!(project
+            .validate()
+            .unwrap_err()
+            .contains("comparison must be"));
+        project.stages[1].parameters =
+            r#"{"column":"score","comparison":"eq","value":"x","overwrite":true}"#.into();
+        assert!(project
+            .validate()
+            .unwrap_err()
+            .contains("unknown Filter rows parameter"));
     }
 
     #[test]
@@ -640,8 +808,14 @@ mod tests {
         );
         let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].iter().collect::<Vec<_>>(), ["2", " BOB ", "4", "BOB"]);
-        assert_eq!(records[1].iter().collect::<Vec<_>>(), ["3", " Cal ", "6", "CAL"]);
+        assert_eq!(
+            records[0].iter().collect::<Vec<_>>(),
+            ["2", " BOB ", "4", "BOB"]
+        );
+        assert_eq!(
+            records[1].iter().collect::<Vec<_>>(),
+            ["3", " Cal ", "6", "CAL"]
+        );
     }
 
     #[test]
