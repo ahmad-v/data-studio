@@ -3225,7 +3225,7 @@ impl Editor {
                         self.added_column_name.clear();
                         self.added_column_default.clear();
                         self.status = format!(
-                            "Added {} {:?} column {:?}; the validated default is applied to existing and inserted rows. Added columns are not available in filtering or sorting yet.",
+                            "Added {} {:?} column {:?}; the validated default is applied to existing and inserted rows. Added columns are available in filtering and sorting after refreshing the view.",
                             if nullable { "nullable" } else { "required" },
                             self.added_columns.last().map_or("string", |column| column.kind.as_str()),
                             name
@@ -4153,7 +4153,7 @@ impl Editor {
                 button("Clear filter and sort").on_press(Message::ClearView),
             ]
             .spacing(6),
-            text("Filtered or sorted views run through bounded typed materialization; source-order pages read Parquet batches. Edits retain source-row identity. Added columns are excluded from filtering and sorting.")
+            text("Filtered or sorted views run through bounded typed materialization over source and pending edits; source-order pages read Parquet batches. Edits retain source-row identity. Added columns participate after the view is refreshed.")
                 .size(12),
         ]
         .spacing(4);
