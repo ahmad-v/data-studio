@@ -2940,14 +2940,17 @@ fn try_typed_numeric_statistic(
 }
 
 pub fn handle(r: Request, j: Job) -> Result<Outcome> {
+    if r.operation == "configure-scientific-figure" {
+        return Err(Error::input(
+            "Scientific figure configuration is available from the native GUI workbench",
+        ));
+    }
     if matches!(
         r.operation.as_str(),
-        "configure-scientific-figure"
-            | "open-typed-parquet-editor"
-            | "open-streaming-pipeline-editor"
+        "open-typed-parquet-editor" | "open-streaming-pipeline-editor"
     ) {
         return Err(Error::input(
-            "This workspace action is available from the native Data Studio workbench",
+            "Editor workspaces are available from the native Data Studio workbench",
         ));
     }
     let project = if r.operation == "run-project" {
