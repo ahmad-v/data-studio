@@ -2,6 +2,8 @@
 
 #[cfg(feature = "gui")]
 mod editor;
+#[cfg(feature = "gui")]
+mod pipeline_editor;
 
 #[cfg(feature = "gui")]
 fn table_workspace_from_result(
@@ -805,6 +807,19 @@ mod tests {
 
 fn main() {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "gui")]
+    if args.first().map(String::as_str) == Some("--edit-stream-pipeline") {
+        if args.len() > 2 {
+            eprintln!("Usage: data-studio --edit-stream-pipeline [pipeline.json]");
+            std::process::exit(2);
+        }
+        let path = (args.len() == 2).then(|| std::path::PathBuf::from(args.remove(1)));
+        if let Err(error) = pipeline_editor::run(path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(feature = "gui")]
     if args.first().map(String::as_str) == Some("--edit-typed") {
         if !(2..=3).contains(&args.len()) {
