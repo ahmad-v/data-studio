@@ -4245,10 +4245,7 @@ mod tests {
         assert!(restored.page.rows[0][3].is_null());
         assert_eq!(restored.page.rows[1][0].as_i64(), Some(2));
         assert!(restored.page.rows[1][2].is_null());
-        assert_eq!(
-            restored.page.rows[1][3].as_str(),
-            Some("18446744073709551615")
-        );
+        assert_eq!(restored.page.rows[1][3].as_u64(), Some(u64::MAX));
         assert_eq!(restored.page.rows[2][2].as_str(), Some("9.5"));
         assert!(validate_added_column_history(
             &restored.added_columns,
