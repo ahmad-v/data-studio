@@ -1406,6 +1406,7 @@ fn export_edited_copy_with_schema(
             } else {
                 edited
             };
+            let source_null_count = semantic_values.null_count();
             let converted = if semantic_values.data_type() == target {
                 semantic_values
             } else {
@@ -1416,6 +1417,12 @@ fn export_edited_copy_with_schema(
                     )
                 })?
             };
+            if converted.null_count() > source_null_count {
+                return Err(format!(
+                    "type conversion for column {:?} would turn invalid values into nulls",
+                    headers[*index]
+                ));
+            }
             arrays.push(converted);
         }
         let transformed = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
