@@ -55,6 +55,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"JSON: {"right_path":"lookup.parquet","left_keys":["site","period"],"right_keys":["site_id","period"],"kind":"left","memory_budget_bytes":67108864,"temporary_storage_budget_bytes":1073741824,"output_row_limit":2000000}. Accepts CSV/TSV (typed to temporary Parquet first) or Parquet inputs and writes a new Parquet, CSV or TSV file. Supports inner, left, right and full joins with up to eight typed keys, duplicate keys and deterministic probe/build ordering. Any null key component does not match. Application limits: 2 million rows per side, 512 MiB declared decoded columns per side, bounded SQLite build-side storage, 8 MiB stored rows, 2 million output rows by default, and 512 MiB output. Existing files are never overwritten; source files are checked for change and private scratch files are cleaned. Resource budgets are application limits, not OS-enforced quotas."#,
     },
     Operation {
+        id: "stream-typed-join-pipeline",
+        label: "Stream typed join and transform",
+        hint: r#"JSON: {"join":{"right_path":"lookup.parquet","left_keys":["site"],"right_keys":["site"],"kind":"left"},"query":{"columns":["site","score","right.label"],"filters":[{"column":"score","comparison":"gte","value":"10"}],"expressions":[{"name":"adjusted","op":"mul","left":"score","right":1.1}]}}. Runs a bounded disk-backed typed join into a private Parquet stage, then applies the existing streaming projection/filter/expression/group query and writes a new Parquet, CSV or TSV result. Join and query limits remain in force; their scratch budgets plus the intermediate stage are additive, application-managed limits (not hard OS quotas). Original inputs and existing destinations are preserved."#,
+    },
+    Operation {
         id: "filter",
         label: "Filter",
         hint: "Enter column=value. CSV, TSV, XLSX (first worksheet) and supported scalar Parquet inputs use inferred typed equality for previews and supported outputs; numeric 010 matches numeric 10. CSV/TSV output serializes nulls as empty fields.",
@@ -2348,6 +2353,31 @@ fn try_typed_basic_operation(
             preview: serde_json::to_string_pretty(&report)?,
             written: Some(output.to_path_buf()),
             warnings: vec!["The build side is stored in a private indexed SQLite spool and streamed into bounded Arrow output batches. CSV/TSV inputs are converted to temporary typed Parquet under the shared scratch budget. Outer-join nulls are explicit in Parquet and serialize as empty cells in CSV/TSV. Many-to-many expansion is limited by the configured row and output-byte budgets. SQLite caching, batch limits and output caps are application-managed limits, not an OS sandbox or hard resource quota.".into()],
+            ..Outcome::default()
+        }));
+    }
+    if operation == "stream-typed-join-pipeline" {
+        let output_kind = output
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let output_delimiter = match output_kind.as_deref() {
+            Some("csv") => b',',
+            Some("tsv") => b'\t',
+            Some("parquet") => b',',
+            _ => return Err(Error::input("Choose a new Parquet, CSV or TSV output file")),
+        };
+        let report = typed::TypedTable::stream_typed_join_pipeline_to_output(
+            input,
+            output,
+            output_delimiter,
+            parameter,
+            job,
+        )?;
+        return Ok(Some(Outcome {
+            preview: serde_json::to_string_pretty(&report)?,
+            written: Some(output.to_path_buf()),
+            warnings: vec!["The pipeline streams sources through a disk-backed join, a private typed Parquet intermediate, and the bounded query engine. This avoids retaining complete datasets in process memory, but temporarily materializes the join on disk; join spool, intermediate, grouped spill and final output limits are application-managed and additive, not OS-enforced quotas. CSV/TSV output cannot distinguish null from empty text. Inputs are preserved and existing outputs are never overwritten.".into()],
             ..Outcome::default()
         }));
     }

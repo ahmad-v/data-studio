@@ -65,6 +65,11 @@ def main() -> int:
     parser.add_argument("--payload-chars", type=int, default=280)
     parser.add_argument("--max-rss-kib", type=int, default=768 * 1024)
     parser.add_argument("--max-temp-bytes", type=int, default=512 * 1024 * 1024)
+    parser.add_argument(
+        "--transformed-pipeline",
+        action="store_true",
+        help="benchmark a join followed by typed dataset filtering and projection",
+    )
     args = parser.parse_args()
     binary = args.binary.resolve()
     if not binary.is_file() or not 20_000 <= args.rows <= 200_000:
@@ -97,22 +102,36 @@ def main() -> int:
         if max(left_bytes, right_bytes) <= 16 * 1024 * 1024:
             parser.error("generated CSV fixtures must exceed the 16 MiB materialization cap")
         left_hash, right_hash = sha256(left), sha256(right)
-        settings = json.dumps(
-            {
-                "right_path": str(right),
-                "left_keys": ["key"],
-                "right_keys": ["lookup_key"],
-                "kind": "left",
-                "memory_budget_bytes": 16 * 1024 * 1024,
-                "temporary_storage_budget_bytes": args.max_temp_bytes,
-                "output_row_limit": 2_000_000,
-            },
-            separators=(",", ":"),
-        )
+        join_settings = {
+            "right_path": str(right),
+            "left_keys": ["key"],
+            "right_keys": ["lookup_key"],
+            "kind": "left",
+            "memory_budget_bytes": 16 * 1024 * 1024,
+            "temporary_storage_budget_bytes": args.max_temp_bytes,
+            "output_row_limit": 2_000_000,
+        }
+        if args.transformed_pipeline:
+            operation = "stream-typed-join-pipeline"
+            settings_value = {
+                "join": join_settings,
+                "query": {
+                    "columns": ["key", "left_id", "right.right_id"],
+                    "filter": {
+                        "column": "left_id",
+                        "comparison": "gte",
+                        "value": str(args.rows // 2),
+                    },
+                },
+            }
+        else:
+            operation = "stream-typed-join"
+            settings_value = join_settings
+        settings = json.dumps(settings_value, separators=(",", ":"))
         env = os.environ.copy()
         env["TMPDIR"] = str(scratch)
         process = subprocess.Popen(
-            [str(binary), "--cli", "stream-typed-join", str(left), str(output), settings],
+            [str(binary), "--cli", operation, str(left), str(output), settings],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -136,13 +155,15 @@ def main() -> int:
         with output.open("r", encoding="utf-8", newline="") as stream:
             observed = iter(csv.DictReader(stream))
             expected_count = 0
-            for left_id in range(args.rows):
+            first_left_id = args.rows // 2 if args.transformed_pipeline else 0
+            for left_id in range(first_left_id, args.rows):
                 key = left_id // 2
                 item_base = {
                     "key": str(key),
                     "left_id": str(left_id),
-                    "left_payload": payload(left_id, 0xA5A5, args.payload_chars),
                 }
+                if not args.transformed_pipeline:
+                    item_base["left_payload"] = payload(left_id, 0xA5A5, args.payload_chars)
                 first_right = key * 3
                 if first_right < args.rows:
                     for right_id in range(first_right, min(first_right + 3, args.rows)):
@@ -150,8 +171,11 @@ def main() -> int:
                         if (
                             any(item[name] != value for name, value in item_base.items())
                             or item["right.right_id"] != str(right_id)
-                            or item["right.right_payload"]
-                            != payload(right_id, 0x5A5A, args.payload_chars)
+                            or (
+                                not args.transformed_pipeline
+                                and item["right.right_payload"]
+                                != payload(right_id, 0x5A5A, args.payload_chars)
+                            )
                         ):
                             raise SystemExit("many-to-many output differs from independent reference")
                         expected_count += 1
@@ -160,17 +184,25 @@ def main() -> int:
                     if (
                         any(item[name] != value for name, value in item_base.items())
                         or item["right.right_id"] != ""
-                        or item["right.right_payload"] != ""
+                        or (
+                            not args.transformed_pipeline
+                            and item["right.right_payload"] != ""
+                        )
                     ):
                         raise SystemExit("unmatched left row differs from independent reference")
                     expected_count += 1
             if next(observed, None) is not None:
                 raise SystemExit("join output contains unexpected additional rows")
 
-        if report["output_rows"] != expected_count:
+        join_report = report["join"] if args.transformed_pipeline else report
+        query_report = report["query"] if args.transformed_pipeline else report
+        intermediate_bytes = report.get("intermediate_bytes")
+        if query_report["output_rows"] != expected_count:
             raise SystemExit("join row count differs from independent reference")
-        if report["combined_temporary_peak_bytes"] > args.max_temp_bytes:
+        if join_report["combined_temporary_peak_bytes"] > args.max_temp_bytes:
             raise SystemExit("reported staged inputs and join spool exceeded the configured budget")
+        if args.transformed_pipeline and (intermediate_bytes is None or intermediate_bytes <= 0):
+            raise SystemExit("typed join pipeline did not produce its private Parquet stage")
         if peak_temp > args.max_temp_bytes:
             raise SystemExit("observed temporary files exceeded the configured budget")
         if peak_rss > args.max_rss_kib:
@@ -181,14 +213,16 @@ def main() -> int:
             raise SystemExit("private join scratch files were not cleaned")
 
         print(json.dumps({
-            "benchmark": "disk-backed-typed-many-to-many-join",
+            "benchmark": "disk-backed-typed-many-to-many-join-with-query" if args.transformed_pipeline else "disk-backed-typed-many-to-many-join",
             "left_source_bytes": left_bytes,
             "right_source_bytes": right_bytes,
             "left_rows": args.rows,
             "right_rows": args.rows,
             "output_rows": expected_count,
+            "join_output_rows": join_report["output_rows"],
+            "intermediate_parquet_bytes": intermediate_bytes,
             "temporary_storage_budget_bytes": args.max_temp_bytes,
-            "reported_join_temp_peak_bytes": report["combined_temporary_peak_bytes"],
+            "reported_join_temp_peak_bytes": join_report["combined_temporary_peak_bytes"],
             "observed_peak_temp_bytes": peak_temp,
             "peak_child_rss_kib": peak_rss,
             "runtime_seconds": elapsed,
@@ -198,7 +232,8 @@ def main() -> int:
             "scratch_cleaned": True,
             "measurement_scope": "Linux /proc RSS and private TMPDIR sampled every 5 ms; application budgets are not OS quotas",
             "platform": platform.platform(),
-            "join_report": report,
+            "join_report": join_report,
+            "query_report": report.get("query"),
         }, indent=2))
     return 0
 

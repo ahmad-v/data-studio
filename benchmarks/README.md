@@ -80,3 +80,11 @@ sampled temporary-file usage, runtime and source preservation. The sorter is
 bounded by its existing source, run, chunk and spool limits. This is paginated
 workspace inspection, not an out-of-core transformed-output route or a claim
 of unlimited dataset support. CI executes the benchmark in Integration.
+
+The disk-backed join Integration benchmark also accepts `--transformed-pipeline`.
+That variant uses the same generated duplicate-heavy CSV inputs, performs the
+many-to-many join into a private Parquet stage, then applies a dataset-wide typed
+filter and projection before CSV output. It verifies every retained row against
+an independent reference and samples process RSS and private temporary bytes.
+This demonstrates one complete bounded join/query composition; it does not
+claim that arbitrary processing stages avoid disk materialization.
