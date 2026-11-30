@@ -198,7 +198,7 @@ enum Message {
     SaveConfig,
     ConfigLoaded(Option<PathBuf>),
     ConfigSaved(Option<PathBuf>),
-    LoadedConfig(Result<FigureConfig, String>),
+    LoadedConfig(Box<Result<FigureConfig, String>>),
     SavedConfig(Result<(), String>),
     Run,
     Cancel,
@@ -361,16 +361,22 @@ impl App {
                         .join()
                         .unwrap_or_else(|_| Err("configuration reader panicked".into()))
                 },
-                Message::LoadedConfig,
+                |result| Message::LoadedConfig(Box::new(result)),
             ),
             Message::ConfigLoaded(None) | Message::ConfigSaved(None) => Task::none(),
-            Message::LoadedConfig(Ok(config)) => {
-                self.config = config;
-                self.set_output_extension();
-                self.status = "Figure configuration loaded.".into();
-                Task::none()
-            }
-            Message::LoadedConfig(Err(error)) | Message::SavedConfig(Err(error)) => {
+            Message::LoadedConfig(result) => match *result {
+                Ok(config) => {
+                    self.config = config;
+                    self.set_output_extension();
+                    self.status = "Figure configuration loaded.".into();
+                    Task::none()
+                }
+                Err(error) => {
+                    self.status = error;
+                    Task::none()
+                }
+            },
+            Message::SavedConfig(Err(error)) => {
                 self.status = error;
                 Task::none()
             }
