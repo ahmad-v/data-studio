@@ -18,6 +18,13 @@ use parquet::{
 };
 use project::{Project, Step};
 use std::{io::Cursor, path::Path, sync::Arc};
+
+/// Return the supported typed Parquet editor kind without coercing source schema.
+/// This is exposed for the native GUI binary, which is a separate crate target.
+pub fn native_editor_parquet_type(field: &Field) -> Result<&'static str> {
+    typed::parquet_editor_type(field)
+}
+
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "preview",
@@ -3003,6 +3010,29 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
                     ..Outcome::default()
                 });
             }
+        }
+        let is_parquet = r
+            .input
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"));
+        if is_parquet
+            && sheet.is_none()
+            && query.filters.is_empty()
+            && query.sort.is_none()
+            && query.sort_keys.is_empty()
+        {
+            let report = typed::TypedTable::workspace_parquet_page_report(
+                &r.input,
+                query.offset,
+                query.limit.unwrap_or(100),
+                &j,
+            )?;
+            return Ok(Outcome {
+                preview: serde_json::to_string(&report)?,
+                warnings: vec!["Parquet page inspection reads record batches and retains only the requested page. Rows have stable source ordinals when no filter or sort is requested. This is page inspection, not an out-of-core transformation engine; the source is unchanged.".into()],
+                ..Outcome::default()
+            });
         }
         let mut typed =
             typed::TypedTable::from_path(&r.input, sheet, typed::SchemaRequest::default(), &j)?;

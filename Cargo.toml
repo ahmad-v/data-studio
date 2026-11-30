@@ -24,10 +24,12 @@ parquet = { version = "=57.3.3", default-features = false, features = ["arrow"] 
 bytes = "=1.12.2"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "hooks", "limits"] }
 tempfile = "=3.19.1"
+iced = { version = "=0.13.1", default-features = false, features = ["tiny-skia", "fira-sans"], optional = true }
+futures = { version = "=0.3.31", optional = true }
 
 
 [features]
 default = ["gui"]
-gui = ["dep:localwright-ui"]
+gui = ["dep:localwright-ui", "dep:iced", "dep:futures"]
 
 [dev-dependencies]

@@ -4649,7 +4649,319 @@ impl StreamPredicate {
     }
 }
 
+pub(super) fn parquet_editor_type(field: &Field) -> Result<&'static str> {
+    let field_type = field.data_type();
+    let kind = match field_type {
+        DataType::Null => {
+            return Err(Error::input(
+                "Native editing requires null-only columns to use the documented UTF-8 logical-null representation",
+            ))
+        }
+        DataType::Boolean => "boolean",
+        DataType::Int64 => "int64",
+        DataType::UInt64 => "uint64",
+        DataType::Float64 => "float64",
+        DataType::Date32 => "date",
+        DataType::Time64(TimeUnit::Nanosecond) => "time",
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => "datetime",
+        DataType::Utf8 => "string",
+        DataType::Dictionary(key_type, value_type)
+            if key_type.as_ref() == &DataType::Int32 && value_type.as_ref() == &DataType::Utf8 =>
+        {
+            "categorical"
+        }
+        other => {
+            return Err(Error::input(format!(
+                "Native editing does not support Parquet column type {other:?}"
+            )))
+        }
+    };
+    if let Some(logical) = field.metadata().get("localwright.logical_type") {
+        let expected = match logical.as_str() {
+            "null" => "null",
+            "boolean" => "boolean",
+            "int64" => "int64",
+            "uint64" => "uint64",
+            "float64" => "float64",
+            "date" => "date",
+            "time" => "time",
+            "datetime" => "datetime",
+            "categorical" => "categorical",
+            "string" => "string",
+            _ => kind,
+        };
+        if kind == "string" && matches!(expected, "categorical" | "null") {
+            return Ok(expected);
+        }
+        if expected != kind {
+            return Err(Error::input(format!(
+                "Parquet logical type {expected:?} does not match physical type {kind:?}"
+            )));
+        }
+        return Ok(expected);
+    }
+    Ok(kind)
+}
+
+fn parquet_editor_value(array: &ArrayRef, row: usize, kind: &str) -> Result<serde_json::Value> {
+    use arrow_array::{Date32Array, Time64NanosecondArray, TimestampNanosecondArray};
+    use arrow_schema::DataType;
+    use serde_json::json;
+    if array.is_null(row) {
+        return Ok(serde_json::Value::Null);
+    }
+    let target = match kind {
+        "null" => return Err(Error::input("Non-null value in a null Parquet column")),
+        "boolean" => DataType::Boolean,
+        "int64" => DataType::Int64,
+        "uint64" => DataType::UInt64,
+        "float64" => DataType::Float64,
+        "date" => DataType::Date32,
+        "time" => DataType::Time64(TimeUnit::Nanosecond),
+        "datetime" => DataType::Timestamp(
+            TimeUnit::Nanosecond,
+            match array.data_type() {
+                DataType::Timestamp(_, timezone) => timezone.clone(),
+                _ => None,
+            },
+        ),
+        "string" | "categorical" => DataType::Utf8,
+        _ => return Err(Error::input("Unsupported native editor cell type")),
+    };
+    let converted = arrow_cast::cast(array.as_ref(), &target)
+        .map_err(|error| Error::input(format!("Could not decode Parquet cell: {error}")))?;
+    let value = match kind {
+        "boolean" => converted
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| Error::input("Invalid Boolean Parquet column"))?
+            .value(row)
+            .into(),
+        "int64" => converted
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| Error::input("Invalid integer Parquet column"))?
+            .value(row)
+            .into(),
+        "uint64" => converted
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| Error::input("Invalid unsigned Parquet column"))?
+            .value(row)
+            .into(),
+        "float64" => {
+            let number = converted
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| Error::input("Invalid floating-point Parquet column"))?
+                .value(row);
+            if !number.is_finite() {
+                return Err(Error::input("Non-finite Parquet values cannot be edited"));
+            }
+            json!(number)
+        }
+        "date" => {
+            let date = date_from_days_since_epoch(i64::from(
+                converted
+                    .as_any()
+                    .downcast_ref::<Date32Array>()
+                    .ok_or_else(|| Error::input("Invalid date Parquet column"))?
+                    .value(row),
+            ))?;
+            json!(format!(
+                "{:04}-{:02}-{:02}",
+                date.year, date.month, date.day
+            ))
+        }
+        "time" => {
+            let nanos = converted
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .ok_or_else(|| Error::input("Invalid time Parquet column"))?
+                .value(row);
+            if !(0..86_400_000_000_000).contains(&nanos) {
+                return Err(Error::input("Parquet time is outside one day"));
+            }
+            json!(format_time(Time {
+                seconds: u32::try_from(nanos / 1_000_000_000)
+                    .map_err(|_| Error::input("Parquet time is out of range"))?,
+                nanoseconds: (nanos % 1_000_000_000) as u32,
+            }))
+        }
+        "datetime" => {
+            let timestamp = converted
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .ok_or_else(|| Error::input("Invalid datetime Parquet column"))?
+                .value(row);
+            let timezone_aware = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));
+            json!(format_datetime(datetime_from_epoch_nanoseconds(
+                timestamp,
+                timezone_aware
+            )?))
+        }
+        "string" | "categorical" => {
+            let value = converted
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| Error::input("Invalid text Parquet column"))?
+                .value(row);
+            if value.len() > 64 * 1024 {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "Native editor cells are limited to 64 KiB",
+                ));
+            }
+            value.into()
+        }
+        _ => unreachable!(),
+    };
+    Ok(value)
+}
+
 impl TypedTable {
+    /// Read one bounded native-editor page directly from Parquet record batches.
+    /// Unlike `from_path`, this route does not materialize every row. It accepts
+    /// no filtering or sorting so row ordinals remain stable source identities.
+    pub(crate) fn workspace_parquet_page_report(
+        path: &Path,
+        offset: usize,
+        limit: usize,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        if !(1..=100).contains(&limit) {
+            return Err(Error::input(
+                "Parquet editor page size must be from 1 to 100",
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| Error::input(format!("Could not inspect Parquet source: {error}")))?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() > MAX_STREAM_JOIN_INPUT_BYTES
+        {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Native Parquet editing requires a regular source file no larger than 2 GiB",
+            ));
+        }
+        let file = File::open(path)
+            .map_err(|error| Error::input(format!("Could not open Parquet source: {error}")))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|error| Error::input(format!("Could not read Parquet schema: {error}")))?;
+        let schema = builder.schema().clone();
+        let total_rows = usize::try_from(builder.metadata().file_metadata().num_rows())
+            .map_err(|_| Error::input("Parquet row count exceeds this platform's limits"))?;
+        if schema.fields().is_empty() || schema.fields().len() > MAX_COLS {
+            return Err(Error::input("Parquet editor supports 1 to 128 columns"));
+        }
+        if builder.metadata().num_row_groups() > 8_192 {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Parquet editor source exceeds the 8,192 row-group limit",
+            ));
+        }
+        for row_group in builder.metadata().row_groups() {
+            let declared_bytes = row_group.columns().iter().try_fold(0u64, |total, column| {
+                total.checked_add(u64::try_from(column.uncompressed_size()).ok()?)
+            });
+            if declared_bytes.is_none_or(|bytes| bytes > 512 * 1024 * 1024) {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    "A Parquet row group exceeds the native editor's 512 MiB declared decoded-size limit",
+                ));
+            }
+        }
+        let headers = schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        let types = schema
+            .fields()
+            .iter()
+            .map(|field| parquet_editor_type(field))
+            .collect::<Result<Vec<_>>>()?;
+        let end = offset.saturating_add(limit).min(total_rows);
+        let mut rows = Vec::with_capacity(end.saturating_sub(offset));
+        if offset < end {
+            let mut reader = builder.with_batch_size(256).build().map_err(|error| {
+                Error::input(format!("Could not read Parquet batches: {error}"))
+            })?;
+            let mut source_offset = 0usize;
+            while source_offset < end {
+                job.check()?;
+                let batch = reader
+                    .next()
+                    .transpose()
+                    .map_err(|error| {
+                        Error::input(format!("Could not decode Parquet batch: {error}"))
+                    })?
+                    .ok_or_else(|| Error::input("Parquet row count changed during page read"))?;
+                let batch_end = source_offset.saturating_add(batch.num_rows());
+                let first = offset.saturating_sub(source_offset).min(batch.num_rows());
+                let last = end.saturating_sub(source_offset).min(batch.num_rows());
+                for row in first..last {
+                    job.check()?;
+                    let values = batch
+                        .columns()
+                        .iter()
+                        .zip(&types)
+                        .map(|(array, kind)| parquet_editor_value(array, row, kind))
+                        .collect::<Result<Vec<_>>>()?;
+                    rows.push(values);
+                }
+                source_offset = batch_end;
+            }
+        }
+        let schema_report = schema
+            .fields()
+            .iter()
+            .zip(&types)
+            .enumerate()
+            .map(|(index, (field, kind))| {
+                let missing = rows
+                    .iter()
+                    .filter(|row| row.get(index).is_some_and(serde_json::Value::is_null))
+                    .count();
+                let metadata = field.metadata();
+                serde_json::json!({
+                    "name": field.name(),
+                    "type": kind,
+                    "nullable": field.is_nullable(),
+                    "missing": missing,
+                    "missing_scope": "current_page",
+                    "label": metadata.get("localwright.label"),
+                    "unit": metadata.get("localwright.unit"),
+                })
+            })
+            .collect::<Vec<_>>();
+        let report = serde_json::json!({
+            "workspace_version": 1,
+            "total_rows": total_rows,
+            "source_rows": total_rows,
+            "displayed_rows": rows.len(),
+            "row_offset": offset.min(total_rows),
+            "page_size": limit,
+            "truncated": end < total_rows,
+            "dataset_filtered": false,
+            "headers": headers,
+            "schema": schema_report,
+            "rows": rows,
+        });
+        if serde_json::to_vec(&report)
+            .map_err(|error| Error::input(error.to_string()))?
+            .len()
+            > 4 * 1024 * 1024
+        {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Native Parquet page exceeds the 4 MiB preview limit",
+            ));
+        }
+        Ok(report)
+    }
+
     /// Execute a bounded, typed projection/filter pipeline over Parquet batches.
     /// Only projected columns plus the predicate column are decoded; matching
     /// rows are emitted as typed Parquet batches without materializing the file.
@@ -10790,6 +11102,39 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn parquet_native_editor_pages_are_bounded_and_keep_stable_source_ordinals() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.csv");
+        let parquet = directory.path().join("source.parquet");
+        std::fs::write(
+            &source,
+            "id,amount,label\n18446744073709551615,1.25,first\n2,,beta\n3,4.5,last\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source,
+            b',',
+            &parquet,
+            r#"{"overrides":{"label":"categorical"},"metadata":{"amount":{"label":"Amount","unit":"kg"}}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+
+        let first_page =
+            TypedTable::workspace_parquet_page_report(&parquet, 0, 1, &Job::new()).unwrap();
+        assert_eq!(first_page["rows"][0][0].as_u64(), Some(u64::MAX));
+        let page = TypedTable::workspace_parquet_page_report(&parquet, 1, 1, &Job::new()).unwrap();
+        assert_eq!(page["row_offset"], 1);
+        assert_eq!(page["total_rows"], 3);
+        assert_eq!(page["rows"][0][0].as_u64(), Some(2));
+        assert!(page["rows"][0][1].is_null());
+        assert_eq!(page["rows"][0][2], "beta");
+        assert_eq!(page["schema"][1]["label"], "Amount");
+        assert_eq!(page["schema"][1]["unit"], "kg");
+        assert_eq!(page["schema"][1]["missing_scope"], "current_page");
     }
 
     #[test]

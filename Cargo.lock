@@ -901,6 +901,8 @@ dependencies = [
  "bytes",
  "calamine",
  "csv",
+ "futures",
+ "iced",
  "localwright-core",
  "localwright-ui",
  "parquet",
