@@ -3065,7 +3065,9 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
         }
         let mut typed =
             typed::TypedTable::from_path(&r.input, sheet, typed::SchemaRequest::default(), &j)?;
-        let report = serde_json::to_string(&typed.workspace_query_report(query, &j)?)?;
+        let report = serde_json::to_string(
+            &typed.workspace_query_report_with_source_rows(query, &j)?,
+        )?;
         return Ok(Outcome {
             preview: report,
             warnings: vec!["Typed filters and sorting run over the complete accepted dataset before page selection. Re-run with a different offset to navigate. Header sorting and table search apply only to the returned page. Inspection is in-memory and remains subject to input and cell limits; the source is unchanged.".into()],

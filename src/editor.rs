@@ -217,12 +217,65 @@ struct EditorProject {
     edits: Vec<EditEntry>,
     undo: Vec<EditDelta>,
     redo: Vec<EditDelta>,
+    #[serde(default)]
+    view_query: Option<ViewQuery>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ViewQuery {
+    filter_column: String,
+    filter_comparison: String,
+    filter_value: String,
+    sort_column: String,
+    sort_descending: bool,
+}
+
+impl ViewQuery {
+    fn parameter(&self, offset: usize) -> Result<String, String> {
+        let filter_column = self.filter_column.trim();
+        let filter_comparison = self.filter_comparison.trim().to_ascii_lowercase();
+        let has_filter = !filter_column.is_empty() || !filter_comparison.is_empty();
+        let filters = if has_filter {
+            if filter_column.is_empty() {
+                return Err("Enter a filter column name.".into());
+            }
+            if !matches!(
+                filter_comparison.as_str(),
+                "eq" | "ne" | "lt" | "lte" | "gt" | "gte"
+            ) {
+                return Err("Comparison must be eq, ne, lt, lte, gt, or gte.".into());
+            }
+            vec![serde_json::json!({
+                "column": filter_column,
+                "comparison": filter_comparison,
+                "value": &self.filter_value,
+            })]
+        } else {
+            Vec::new()
+        };
+        let sort_column = self.sort_column.trim();
+        let sort = (!sort_column.is_empty()).then(|| {
+            serde_json::json!({
+                "column": sort_column,
+                "descending": self.sort_descending,
+            })
+        });
+        serde_json::to_string(&serde_json::json!({
+            "offset": offset,
+            "limit": PAGE_ROWS,
+            "filters": filters,
+            "sort": sort,
+        }))
+        .map_err(|error| error.to_string())
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Page {
     offset: usize,
     total: usize,
+    source_row_indices: Vec<u64>,
     headers: Vec<String>,
     types: Vec<String>,
     nullable: Vec<bool>,
@@ -298,9 +351,24 @@ impl Page {
         if offset.saturating_add(rows.len()) > total {
             return Err("page rows exceed the dataset bounds".into());
         }
+        let source_row_indices = match report.get("source_row_indices") {
+            Some(indices) => indices
+                .as_array()
+                .ok_or("source row identities are invalid")?
+                .iter()
+                .map(|value| value.as_u64().ok_or("source row identity is invalid"))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => (offset..offset.saturating_add(rows.len()))
+                .map(|row| u64::try_from(row).map_err(|_| "source row identity exceeds limits"))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if source_row_indices.len() != rows.len() {
+            return Err("source row identities do not match the page rows".into());
+        }
         Ok(Self {
             offset,
             total,
+            source_row_indices,
             headers,
             types,
             nullable,
@@ -314,6 +382,13 @@ enum Message {
     Select(usize, usize),
     Draft(String),
     Destination(String),
+    FilterColumn(String),
+    FilterComparison(String),
+    FilterValue(String),
+    SortColumn(String),
+    ToggleSortDirection,
+    ApplyView,
+    ClearView,
     Apply,
     SetNull,
     Undo,
@@ -325,7 +400,7 @@ enum Message {
     CancelExport,
     ExportProgress(u64, u64),
     Exported(Result<PathBuf, String>),
-    PageLoaded(Result<Page, String>),
+    PageLoaded(Result<(Page, ViewQuery), String>),
 }
 
 struct Editor {
@@ -334,6 +409,8 @@ struct Editor {
     base_rows: Vec<Vec<Value>>,
     overlay: EditOverlay,
     pending_project: Option<EditorProject>,
+    active_query: ViewQuery,
+    draft_query: ViewQuery,
     selected: Option<(usize, usize)>,
     draft: String,
     status: String,
@@ -982,12 +1059,12 @@ fn display(value: &Value, kind: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn load_report(source: PathBuf, offset: usize) -> Result<Page, String> {
+fn load_report(source: PathBuf, offset: usize, query: &ViewQuery) -> Result<Page, String> {
     let outcome = data_studio::handle(
         localwright_core::Request {
             operation: "inspect-table".into(),
             input: source,
-            parameter: serde_json::json!({"offset": offset, "limit": PAGE_ROWS}).to_string(),
+            parameter: query.parameter(offset)?,
             ..localwright_core::Request::default()
         },
         localwright_core::Job::new(),
@@ -996,13 +1073,14 @@ fn load_report(source: PathBuf, offset: usize) -> Result<Page, String> {
     Page::from_report(&outcome.preview)
 }
 
-fn page_load_task(source: PathBuf, offset: usize) -> Task<Message> {
+fn page_load_task(source: PathBuf, offset: usize, query: ViewQuery) -> Task<Message> {
     let (sender, receiver) = futures::channel::mpsc::unbounded();
     let error_sender = sender.clone();
     let spawn = std::thread::Builder::new()
         .name("data-studio-editor-page".into())
         .spawn(move || {
-            let _ = sender.unbounded_send(Message::PageLoaded(load_report(source, offset)));
+            let page = load_report(source, offset, &query).map(|page| (page, query));
+            let _ = sender.unbounded_send(Message::PageLoaded(page));
         });
     if let Err(error) = spawn {
         let _ = error_sender.unbounded_send(Message::PageLoaded(Err(format!(
@@ -1062,12 +1140,18 @@ impl Editor {
         } else {
             None
         };
+        let active_query = pending_project
+            .as_ref()
+            .and_then(|project| project.view_query.clone())
+            .unwrap_or_default();
         Ok(Self {
             source,
             page,
             base_rows: Vec::new(),
             overlay: EditOverlay::default(),
             pending_project,
+            active_query: active_query.clone(),
+            draft_query: active_query,
             selected: None,
             draft: String::new(),
             status: "Source is read-only; edits are stored in a versioned sidecar project.".into(),
@@ -1083,7 +1167,9 @@ impl Editor {
     fn apply_overlay_to_page(&mut self) {
         self.page.rows.clone_from(&self.base_rows);
         for (row_index, row) in self.page.rows.iter_mut().enumerate() {
-            let source_row = self.page.offset.saturating_add(row_index) as u64;
+            let Some(source_row) = self.page.source_row_indices.get(row_index).copied() else {
+                continue;
+            };
             for (column_index, column) in self.page.headers.iter().enumerate() {
                 let address = CellAddress {
                     source_row,
@@ -1113,13 +1199,31 @@ impl Editor {
             }
             Message::Draft(value) => self.draft = value,
             Message::Destination(value) => self.destination = value,
+            Message::FilterColumn(value) => self.draft_query.filter_column = value,
+            Message::FilterComparison(value) => self.draft_query.filter_comparison = value,
+            Message::FilterValue(value) => self.draft_query.filter_value = value,
+            Message::SortColumn(value) => self.draft_query.sort_column = value,
+            Message::ToggleSortDirection => {
+                self.draft_query.sort_descending = !self.draft_query.sort_descending;
+            }
+            Message::ApplyView => {
+                if let Err(error) = self.draft_query.parameter(0) {
+                    self.status = error;
+                    return Task::none();
+                }
+                return page_load_task(self.source.clone(), 0, self.draft_query.clone());
+            }
+            Message::ClearView => {
+                self.draft_query = ViewQuery::default();
+                return page_load_task(self.source.clone(), 0, self.draft_query.clone());
+            }
             Message::Apply => {
                 if let Some((row, column)) = self.selected {
                     let kind = self.page.types[column].as_str();
                     match typed_value_from_input(&self.draft, kind, self.page.nullable[column]) {
                         Ok(value) => {
                             let address = CellAddress {
-                                source_row: self.page.offset.saturating_add(row) as u64,
+                                source_row: self.page.source_row_indices[row],
                                 column: self.page.headers[column].clone(),
                             };
                             match self.overlay.set(address, value.clone()) {
@@ -1141,7 +1245,7 @@ impl Editor {
                         self.status = "This column is not nullable.".into();
                     } else {
                         let address = CellAddress {
-                            source_row: self.page.offset.saturating_add(row) as u64,
+                            source_row: self.page.source_row_indices[row],
                             column: self.page.headers[column].clone(),
                         };
                         match self.overlay.set(address, EditedValue::Null) {
@@ -1170,13 +1274,13 @@ impl Editor {
             Message::Previous => {
                 let offset = self.page.offset.saturating_sub(PAGE_ROWS);
                 let source = self.source.clone();
-                return page_load_task(source, offset);
+                return page_load_task(source, offset, self.active_query.clone());
             }
             Message::Next => {
                 if self.page.offset.saturating_add(self.page.rows.len()) < self.page.total {
                     let offset = self.page.offset.saturating_add(PAGE_ROWS);
                     let source = self.source.clone();
-                    return page_load_task(source, offset);
+                    return page_load_task(source, offset, self.active_query.clone());
                 }
             }
             Message::Save => match self.save_project() {
@@ -1254,7 +1358,7 @@ impl Editor {
                     Err(error) => format!("Export did not publish an output: {error}"),
                 };
             }
-            Message::PageLoaded(Ok(page)) => {
+            Message::PageLoaded(Ok((page, query))) => {
                 let mut project_status = None;
                 if let Some(project) = self.pending_project.take() {
                     if project.headers != page.headers || project.types != page.types {
@@ -1271,12 +1375,14 @@ impl Editor {
                     }
                 }
                 self.page = page;
+                self.active_query = query.clone();
+                self.draft_query = query;
                 self.base_rows = self.page.rows.clone();
                 self.selected = None;
                 self.draft.clear();
                 self.apply_overlay_to_page();
                 self.status = project_status.unwrap_or_else(|| {
-                    "Loaded bounded source page; logical row IDs remain source-relative.".into()
+                    "Loaded bounded query page; edits retain original source-row identities.".into()
                 });
             }
             Message::PageLoaded(Err(error)) => self.status = format!("Page load failed: {error}"),
@@ -1313,6 +1419,7 @@ impl Editor {
             edits: self.overlay.entries(),
             undo: self.overlay.undo.clone(),
             redo: self.overlay.redo.clone(),
+            view_query: Some(self.active_query.clone()),
         };
         let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
@@ -1352,6 +1459,37 @@ impl Editor {
         if self.page.offset == 0 {
             controls = controls.push(text("First page"));
         }
+        let query_controls = column![
+            row![
+                text_input("Filter column", &self.draft_query.filter_column)
+                    .on_input(Message::FilterColumn)
+                    .width(Length::Fixed(150.0)),
+                text_input("eq / ne / lt / lte / gt / gte", &self.draft_query.filter_comparison)
+                    .on_input(Message::FilterComparison)
+                    .width(Length::Fixed(190.0)),
+                text_input("Typed filter value (blank = null)", &self.draft_query.filter_value)
+                    .on_input(Message::FilterValue)
+                    .width(Length::Fixed(210.0)),
+            ]
+            .spacing(6),
+            row![
+                text_input("Sort column", &self.draft_query.sort_column)
+                    .on_input(Message::SortColumn)
+                    .width(Length::Fixed(180.0)),
+                button(if self.draft_query.sort_descending {
+                    "Descending"
+                } else {
+                    "Ascending"
+                })
+                .on_press(Message::ToggleSortDirection),
+                button("Apply dataset view").on_press(Message::ApplyView),
+                button("Clear filter and sort").on_press(Message::ClearView),
+            ]
+            .spacing(6),
+            text("Filtered or sorted views run through bounded typed materialization; source-order pages read Parquet batches. Edits retain source-row identity.")
+                .size(12),
+        ]
+        .spacing(4);
         let range = if self.page.rows.is_empty() {
             "no rows".into()
         } else {
@@ -1372,7 +1510,12 @@ impl Editor {
         let mut table = column![header].spacing(3);
         for (row_index, cells) in self.page.rows.iter().enumerate() {
             let mut line = row![
-                text((self.page.offset + row_index + 1).to_string()).width(Length::Fixed(90.0))
+                text(
+                    self.page.source_row_indices[row_index]
+                        .saturating_add(1)
+                        .to_string()
+                )
+                .width(Length::Fixed(90.0))
             ]
             .spacing(4);
             for (column, value) in cells.iter().enumerate() {
@@ -1397,7 +1540,7 @@ impl Editor {
             row![
                 text(format!(
                     "Edit source row {}, {} ({type_label})",
-                    self.page.offset + row + 1,
+                    self.page.source_row_indices[row].saturating_add(1),
                     self.page.headers[column]
                 )),
                 text_input("Typed value", &self.draft)
@@ -1453,6 +1596,7 @@ impl Editor {
                     range
                 )),
                 controls,
+                query_controls,
                 scrollable(table).height(Length::Fill),
                 editor,
                 export,
@@ -1478,7 +1622,7 @@ pub fn run(source: PathBuf, destination: Option<PathBuf>) -> Result<(), String> 
     if let Some(destination) = destination {
         editor.destination = destination.to_string_lossy().into_owned();
     }
-    let page_task = page_load_task(editor.source.clone(), 0);
+    let page_task = page_load_task(editor.source.clone(), 0, editor.active_query.clone());
     iced::application("Data Studio — Typed Editor", Editor::update, Editor::view)
         .run_with(move || (editor, page_task))
         .map_err(|error| error.to_string())
@@ -1555,10 +1699,77 @@ mod tests {
         assert_eq!(page.rows[0][0].as_u64(), Some(u64::MAX));
         assert_eq!(page.rows[0][1].as_str(), Some(""));
         let address = CellAddress {
-            source_row: (page.offset) as u64,
+            source_row: page.source_row_indices[0],
             column: "id".into(),
         };
         assert_eq!(address.source_row, 300);
+    }
+
+    #[test]
+    fn filtered_sorted_view_maps_edits_to_original_source_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("source.csv");
+        let source = directory.path().join("source.parquet");
+        fs::write(&csv, "id,score\n10,1\n20,5\n30,3\n").unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let query = ViewQuery {
+            filter_column: "score".into(),
+            filter_comparison: "gte".into(),
+            filter_value: "3".into(),
+            sort_column: "score".into(),
+            sort_descending: true,
+        };
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let page = load_report(source.clone(), 0, &query).unwrap();
+        assert_eq!(page.source_row_indices, vec![1, 2]);
+        editor.update(Message::PageLoaded(Ok((page, query.clone()))));
+        editor.update(Message::Select(0, 0));
+        editor.update(Message::Draft("21".into()));
+        editor.update(Message::Apply);
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: 1,
+                column: "id".into(),
+            }),
+            Some(&EditedValue::Int64(21))
+        );
+        assert_eq!(editor.page.rows[0][0].as_i64(), Some(21));
+
+        editor.save_project().unwrap();
+        let mut restored = Editor::new(source.clone()).unwrap();
+        assert_eq!(restored.active_query.filter_column, "score");
+        assert_eq!(restored.active_query.sort_column, "score");
+        let restored_query = restored.active_query.clone();
+        let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
+        restored.update(Message::PageLoaded(Ok((restored_page, restored_query))));
+        assert_eq!(restored.page.source_row_indices, vec![1, 2]);
+        assert_eq!(restored.page.rows[0][0].as_i64(), Some(21));
+
+        let output = directory.path().join("edited.parquet");
+        export_edited_copy(
+            &source,
+            &output,
+            editor.saved_source_size,
+            editor.saved_source_modified_nanos,
+            &editor.overlay,
+            &localwright_core::Job::new(),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let export_query = ViewQuery::default();
+        let exported = load_report(output, 0, &export_query).unwrap();
+        assert_eq!(exported.rows[1][0].as_i64(), Some(21));
     }
 
     #[test]
@@ -1584,9 +1795,9 @@ mod tests {
         ).unwrap();
         let original = fs::read(&source).unwrap();
         let mut editor = Editor::new(source.clone()).unwrap();
-        let _ = editor.update(Message::PageLoaded(Ok(
-            load_report(source.clone(), 0).unwrap()
-        )));
+        let initial_query = ViewQuery::default();
+        let initial_page = load_report(source.clone(), 0, &initial_query).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok((initial_page, initial_query))));
 
         // Use the same messages as the native widgets: select, edit, validate, apply.
         let _ = editor.update(Message::Select(0, 0));
@@ -1622,9 +1833,9 @@ mod tests {
         assert!(editor.page.rows[1][2].is_null());
         editor.save_project().unwrap();
         let mut restored = Editor::new(source.clone()).unwrap();
-        let _ = restored.update(Message::PageLoaded(Ok(
-            load_report(source.clone(), 0).unwrap()
-        )));
+        let restored_query = restored.active_query.clone();
+        let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok((restored_page, restored_query))));
         assert_eq!(restored.page.rows[0][0].as_u64(), Some(1));
         assert_eq!(restored.page.rows[0][2].as_str(), Some(""));
         assert!(restored.page.rows[1][2].is_null());
@@ -1640,7 +1851,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&source).unwrap(), original);
-        let exported = load_report(output.clone(), 0).unwrap();
+        let export_query = ViewQuery::default();
+        let exported = load_report(output.clone(), 0, &export_query).unwrap();
         assert_eq!(exported.rows[0][0].as_u64(), Some(1));
         assert_eq!(exported.rows[0][2].as_str(), Some(""));
         assert_eq!(exported.rows[1][2], Value::Null);
