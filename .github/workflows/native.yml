@@ -4,6 +4,19 @@ on:
   pull_request:
     types: [labeled, synchronize, reopened]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Run one native platform or the full matrix
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - windows-2025
+          - windows-11-arm
+          - macos-15
 
 permissions:
   contents: read
@@ -13,12 +26,14 @@ defaults:
     shell: bash
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.run_id) }}
   cancel-in-progress: true
 
 jobs:
   rust:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'platform-validation')
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.runner == 'all' || inputs.runner == matrix.runner)) ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'platform-validation'))
     name: Rust (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
