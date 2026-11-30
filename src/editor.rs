@@ -2467,12 +2467,17 @@ mod tests {
         assert!(restored.removed_columns.contains("void"));
         assert_eq!(restored.column_rename_undo.len(), 2);
         let _ = restored.update(Message::UndoRename);
+        assert!(!restored.removed_columns.contains("void"));
+        assert!(restored.column_renames.contains_key("label"));
+        let _ = restored.update(Message::UndoRename);
         assert!(!restored.column_renames.contains_key("label"));
         let _ = restored.update(Message::RedoRename);
         assert_eq!(
             restored.column_renames.get("label").map(String::as_str),
             Some("category_label")
         );
+        let _ = restored.update(Message::RedoRename);
+        assert!(restored.removed_columns.contains("void"));
         assert!(restored.page.rows[1][2].is_null());
 
         export_edited_copy_with_schema(
