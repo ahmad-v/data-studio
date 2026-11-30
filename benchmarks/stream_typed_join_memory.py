@@ -196,11 +196,12 @@ def main() -> int:
 
         join_report = report["join"] if args.transformed_pipeline else report
         query_report = report["query"] if args.transformed_pipeline else report
+        intermediate_bytes = report.get("intermediate_bytes")
         if query_report["output_rows"] != expected_count:
             raise SystemExit("join row count differs from independent reference")
         if join_report["combined_temporary_peak_bytes"] > args.max_temp_bytes:
             raise SystemExit("reported staged inputs and join spool exceeded the configured budget")
-        if args.transformed_pipeline and report["intermediate_bytes"] <= 0:
+        if args.transformed_pipeline and (intermediate_bytes is None or intermediate_bytes <= 0):
             raise SystemExit("typed join pipeline did not produce its private Parquet stage")
         if peak_temp > args.max_temp_bytes:
             raise SystemExit("observed temporary files exceeded the configured budget")
@@ -219,9 +220,9 @@ def main() -> int:
             "right_rows": args.rows,
             "output_rows": expected_count,
             "join_output_rows": join_report["output_rows"],
-            "intermediate_parquet_bytes": report.get("intermediate_bytes"),
+            "intermediate_parquet_bytes": intermediate_bytes,
             "temporary_storage_budget_bytes": args.max_temp_bytes,
-            "reported_join_temp_peak_bytes": report["combined_temporary_peak_bytes"],
+            "reported_join_temp_peak_bytes": join_report["combined_temporary_peak_bytes"],
             "observed_peak_temp_bytes": peak_temp,
             "peak_child_rss_kib": peak_rss,
             "runtime_seconds": elapsed,
