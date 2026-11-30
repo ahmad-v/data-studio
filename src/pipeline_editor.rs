@@ -465,6 +465,27 @@ impl Editor {
         }
     }
 
+    fn from_workbench_paths(input: PathBuf, output: PathBuf) -> Result<Self, String> {
+        let input = input
+            .to_str()
+            .ok_or_else(|| "Pipeline workbench input path must be UTF-8".to_owned())?
+            .to_owned();
+        let output = output
+            .to_str()
+            .ok_or_else(|| "Pipeline workbench output path must be UTF-8".to_owned())?
+            .to_owned();
+        let mut project = blank_project();
+        project.input = input;
+        project.output = output;
+        Ok(Self {
+            project,
+            project_path: String::new(),
+            status: "Input and new output were selected in the Data Studio workbench. Add a Select columns stage and set a pipeline JSON path before saving or running.".into(),
+            job: None,
+            busy: false,
+        })
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Input(value) => self.project.input = value,
@@ -673,7 +694,14 @@ fn resolve_path(project_path: &str, value: &str) -> PathBuf {
 }
 
 pub fn run(path: Option<PathBuf>) -> Result<(), String> {
-    let editor = Editor::new(path);
+    run_editor(Editor::new(path))
+}
+
+pub fn run_from_workbench(input: PathBuf, output: PathBuf) -> Result<(), String> {
+    run_editor(Editor::from_workbench_paths(input, output)?)
+}
+
+fn run_editor(editor: Editor) -> Result<(), String> {
     iced::application(
         "Data Studio — Streaming Pipeline",
         Editor::update,

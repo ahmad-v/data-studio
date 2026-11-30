@@ -6,6 +6,8 @@ mod editor;
 mod figure_config;
 #[cfg(feature = "gui")]
 mod pipeline_editor;
+#[cfg(feature = "gui")]
+mod workspace_launch;
 
 #[cfg(feature = "gui")]
 fn table_workspace_from_result(
@@ -219,6 +221,42 @@ fn table_workspace_from_result(
     }))
 }
 
+#[cfg(feature = "gui")]
+fn workbench_workspace_command(
+    request: &localwright_core::Request,
+    executable: std::path::PathBuf,
+) -> localwright_core::Result<(&'static str, std::process::Command)> {
+    match request.operation.as_str() {
+        "open-typed-parquet-editor" => {
+            workspace_launch::typed_editor_command(executable, &request.input)
+                .map(|command| ("typed Parquet editor", command))
+                .map_err(localwright_core::Error::input)
+        }
+        "open-streaming-pipeline-editor" => {
+            workspace_launch::pipeline_editor_command(executable, &request.input, &request.output)
+                .map(|command| ("streaming pipeline editor", command))
+                .map_err(localwright_core::Error::input)
+        }
+        _ => Err(localwright_core::Error::input(
+            "Unknown native Data Studio workspace action",
+        )),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn parse_pipeline_workbench_arguments(
+    args: &[String],
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    if args.first().map(String::as_str) != Some("--edit-stream-pipeline-from-workbench")
+        || args.len() != 3
+    {
+        return Err(
+            "Usage: data-studio --edit-stream-pipeline-from-workbench <input> <new-output>".into(),
+        );
+    }
+    Ok((args[1].clone().into(), args[2].clone().into()))
+}
+
 /// The streaming operation returns export statistics, while its native table
 /// page comes from the bounded `inspect-table` route on that export. UI-only
 /// offset/limit fields are consumed here because the export operation itself
@@ -251,6 +289,26 @@ fn gui_data_studio_handler(
                 "Opened native scientific figure configuration (process {}).",
                 child.id()
             ),
+            ..localwright_core::Outcome::default()
+        });
+    }
+    if matches!(
+        request.operation.as_str(),
+        "open-typed-parquet-editor" | "open-streaming-pipeline-editor"
+    ) {
+        job.check()?;
+        let executable = std::env::current_exe().map_err(|error| {
+            localwright_core::Error::new(
+                localwright_core::ErrorKind::Io,
+                format!("Could not locate the Data Studio executable: {error}"),
+            )
+        })?;
+        let (action_label, command) = workbench_workspace_command(&request, executable)?;
+        let child = workspace_launch::spawn_command(command, action_label).map_err(|error| {
+            localwright_core::Error::new(localwright_core::ErrorKind::Io, error)
+        })?;
+        return Ok(localwright_core::Outcome {
+            preview: format!("Opened {action_label} (process {}).", child.id()),
             ..localwright_core::Outcome::default()
         });
     }
@@ -755,6 +813,102 @@ mod tests {
     }
 
     #[test]
+    fn native_workbench_registers_editor_actions_and_dispatches_safe_arguments() {
+        for operation in [
+            "open-typed-parquet-editor",
+            "open-streaming-pipeline-editor",
+        ] {
+            assert!(data_studio::OPERATIONS
+                .iter()
+                .any(|descriptor| descriptor.id == operation));
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("imported table $(safe).parquet");
+        let output = directory.path().join("new result & safe.parquet");
+        std::fs::write(&input, b"fixture").unwrap();
+        let command = workbench_workspace_command(
+            &localwright_core::Request {
+                operation: "open-typed-parquet-editor".into(),
+                input: input.clone(),
+                ..localwright_core::Request::default()
+            },
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap()
+        .1;
+        assert_eq!(
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["--edit-typed", input.to_str().unwrap()]
+        );
+        let command = workbench_workspace_command(
+            &localwright_core::Request {
+                operation: "open-streaming-pipeline-editor".into(),
+                input: input.clone(),
+                output: output.clone(),
+                ..localwright_core::Request::default()
+            },
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap()
+        .1;
+        assert_eq!(
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec![
+                "--edit-stream-pipeline-from-workbench",
+                input.to_str().unwrap(),
+                output.to_str().unwrap()
+            ]
+        );
+        let existing_output = directory.path().join("existing.parquet");
+        std::fs::write(&existing_output, b"do not replace").unwrap();
+        let error = workbench_workspace_command(
+            &localwright_core::Request {
+                operation: "open-streaming-pipeline-editor".into(),
+                input,
+                output: existing_output,
+                ..localwright_core::Request::default()
+            },
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Refusing to overwrite"));
+    }
+
+    #[test]
+    fn pipeline_workbench_cli_rejects_missing_or_extra_arguments() {
+        assert!(parse_pipeline_workbench_arguments(&[
+            "--edit-stream-pipeline-from-workbench".into(),
+            "input.csv".into()
+        ])
+        .is_err());
+        assert!(parse_pipeline_workbench_arguments(&[
+            "--edit-stream-pipeline-from-workbench".into(),
+            "input.csv".into(),
+            "output.parquet".into(),
+            "unexpected".into()
+        ])
+        .is_err());
+        assert_eq!(
+            parse_pipeline_workbench_arguments(&[
+                "--edit-stream-pipeline-from-workbench".into(),
+                "input path.csv".into(),
+                "new output.parquet".into()
+            ])
+            .unwrap(),
+            (
+                std::path::PathBuf::from("input path.csv"),
+                std::path::PathBuf::from("new output.parquet")
+            )
+        );
+    }
+
+    #[test]
     fn streaming_query_table_paging_preserves_export_and_displays_dataset_page() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("source.csv");
@@ -833,6 +987,21 @@ mod tests {
 
 fn main() {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "gui")]
+    if args.first().map(String::as_str) == Some("--edit-stream-pipeline-from-workbench") {
+        let (input, output) = match parse_pipeline_workbench_arguments(&args) {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(error) = pipeline_editor::run_from_workbench(input, output) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(feature = "gui")]
     if args.first().map(String::as_str) == Some("--edit-stream-pipeline") {
         if args.len() > 2 {
