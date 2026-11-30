@@ -491,6 +491,16 @@ pub const OPERATIONS: &[Operation] = &[
         label: "Export",
         hint: "Export to .csv, .tsv or .parquet as text. For XLSX, enter a worksheet name or leave blank for the first sheet.",
     },
+    Operation {
+        id: "open-typed-parquet-editor",
+        label: "Open typed Parquet editor",
+        hint: "Native workspace action: choose a Parquet file with the existing Input picker. Opens the source-preserving typed editor; it writes only a new Parquet copy and refuses overwrite.",
+    },
+    Operation {
+        id: "open-streaming-pipeline-editor",
+        label: "Open streaming pipeline editor",
+        hint: "Native workspace action: use the existing Input picker for CSV, TSV, or Parquet and Output picker for a new CSV, TSV, or Parquet destination. Opens the typed streaming pipeline editor. Save the pipeline JSON path in that workspace before execution.",
+    },
 ];
 #[derive(Debug)]
 pub(crate) struct Table {
@@ -2930,9 +2940,14 @@ fn try_typed_numeric_statistic(
 }
 
 pub fn handle(r: Request, j: Job) -> Result<Outcome> {
-    if r.operation == "configure-scientific-figure" {
+    if matches!(
+        r.operation.as_str(),
+        "configure-scientific-figure"
+            | "open-typed-parquet-editor"
+            | "open-streaming-pipeline-editor"
+    ) {
         return Err(Error::input(
-            "Scientific figure configuration is available from the native GUI workbench",
+            "This workspace action is available from the native Data Studio workbench",
         ));
     }
     let project = if r.operation == "run-project" {
