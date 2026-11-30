@@ -2033,8 +2033,8 @@ mod tests {
         assert!(validate_column_rename_history(
             &headers,
             &undone,
-            &[first.clone()],
-            &[second.clone()]
+            std::slice::from_ref(&first),
+            std::slice::from_ref(&second)
         )
         .is_ok());
         assert!(
