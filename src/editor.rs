@@ -400,7 +400,7 @@ enum Message {
     CancelExport,
     ExportProgress(u64, u64),
     Exported(Result<PathBuf, String>),
-    PageLoaded(Result<(Page, ViewQuery), String>),
+    PageLoaded(Result<(Box<Page>, ViewQuery), String>),
 }
 
 struct Editor {
@@ -1079,7 +1079,7 @@ fn page_load_task(source: PathBuf, offset: usize, query: ViewQuery) -> Task<Mess
     let spawn = std::thread::Builder::new()
         .name("data-studio-editor-page".into())
         .spawn(move || {
-            let page = load_report(source, offset, &query).map(|page| (page, query));
+            let page = load_report(source, offset, &query).map(|page| (Box::new(page), query));
             let _ = sender.unbounded_send(Message::PageLoaded(page));
         });
     if let Err(error) = spawn {
@@ -1375,7 +1375,7 @@ impl Editor {
                         }
                     }
                 }
-                self.page = page;
+                self.page = *page;
                 self.active_query = query.clone();
                 self.draft_query = query;
                 self.base_rows = self.page.rows.clone();
@@ -1731,7 +1731,7 @@ mod tests {
         let mut editor = Editor::new(source.clone()).unwrap();
         let page = load_report(source.clone(), 0, &query).unwrap();
         assert_eq!(page.source_row_indices, vec![1, 2]);
-        let _ = editor.update(Message::PageLoaded(Ok((page, query.clone()))));
+        let _ = editor.update(Message::PageLoaded(Ok((Box::new(page), query.clone()))));
         let _ = editor.update(Message::Select(0, 0));
         let _ = editor.update(Message::Draft("21".into()));
         let _ = editor.update(Message::Apply);
@@ -1750,7 +1750,10 @@ mod tests {
         assert_eq!(restored.active_query.sort_column, "score");
         let restored_query = restored.active_query.clone();
         let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
-        let _ = restored.update(Message::PageLoaded(Ok((restored_page, restored_query))));
+        let _ = restored.update(Message::PageLoaded(Ok((
+            Box::new(restored_page),
+            restored_query,
+        ))));
         assert_eq!(restored.page.source_row_indices, vec![1, 2]);
         assert_eq!(restored.page.rows[0][0].as_i64(), Some(21));
 
@@ -1796,7 +1799,10 @@ mod tests {
         let mut editor = Editor::new(source.clone()).unwrap();
         let initial_query = ViewQuery::default();
         let initial_page = load_report(source.clone(), 0, &initial_query).unwrap();
-        let _ = editor.update(Message::PageLoaded(Ok((initial_page, initial_query))));
+        let _ = editor.update(Message::PageLoaded(Ok((
+            Box::new(initial_page),
+            initial_query,
+        ))));
 
         // Use the same messages as the native widgets: select, edit, validate, apply.
         let _ = editor.update(Message::Select(0, 0));
@@ -1834,7 +1840,10 @@ mod tests {
         let mut restored = Editor::new(source.clone()).unwrap();
         let restored_query = restored.active_query.clone();
         let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
-        let _ = restored.update(Message::PageLoaded(Ok((restored_page, restored_query))));
+        let _ = restored.update(Message::PageLoaded(Ok((
+            Box::new(restored_page),
+            restored_query,
+        ))));
         assert_eq!(restored.page.rows[0][0].as_u64(), Some(1));
         assert_eq!(restored.page.rows[0][2].as_str(), Some(""));
         assert!(restored.page.rows[1][2].is_null());
