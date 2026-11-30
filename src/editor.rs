@@ -4240,10 +4240,10 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(restored.page.rows[0][0].as_i64(), Some(2));
-        assert!(restored.page.rows[0][2].is_null());
-        assert_eq!(restored.page.rows[0][3].as_u64(), Some(u64::MAX));
-        assert_eq!(restored.page.rows[1][2].as_str(), Some("1.25"));
+        assert_eq!(restored.page.rows[0][0].as_i64(), Some(1));
+        assert_eq!(restored.page.rows[0][2].as_str(), Some("1.25"));
+        assert!(restored.page.rows[0][3].is_null());
+        assert_eq!(restored.page.rows[1][0].as_i64(), Some(2));
         assert!(restored.page.rows[1][2].is_null());
         assert_eq!(
             restored.page.rows[1][3].as_str(),
