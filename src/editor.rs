@@ -4283,7 +4283,7 @@ mod tests {
         assert_eq!(exported.types[3], "uint64");
         assert_eq!(exported.rows[0][2].as_f64(), Some(1.25));
         assert!(exported.rows[1][2].is_null());
-        assert_eq!(exported.rows[1][3].as_str(), Some("18446744073709551615"));
+        assert_eq!(exported.rows[1][3].as_u64(), Some(u64::MAX));
         assert_eq!(exported.rows[2][2].as_f64(), Some(9.5));
         assert!(export_edited_copy_with_schema(
             EditedExport {
