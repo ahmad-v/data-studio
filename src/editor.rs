@@ -2768,6 +2768,10 @@ impl Editor {
                         project_status =
                             Some("Saved edit project schema does not match the source.".into());
                     } else {
+                        // Validate the complete persisted row overlay before moving any
+                        // of the other project fields into editor state.
+                        let row_validation =
+                            validate_row_project(&project, page.source_total, &page.nullable);
                         match validate_column_schema(
                             &page.headers,
                             &project.column_renames,
@@ -2802,8 +2806,6 @@ impl Editor {
                                 project_status = Some(error);
                             }
                         }
-                        let row_validation =
-                            validate_row_project(&project, page.source_total, &page.nullable);
                         match (
                             row_validation.as_ref(),
                             EditOverlay::restore(project.edits, project.undo, project.redo),
