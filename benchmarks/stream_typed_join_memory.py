@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import tempfile
 import time
@@ -32,7 +33,21 @@ def sha256(path: Path) -> str:
 
 
 def tree_bytes(root: Path) -> int:
-    return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+    total = 0
+
+    def ignore_walk_error(_: OSError) -> None:
+        # Scratch files can be atomically removed while the child is running.
+        return None
+
+    for directory, _, files in os.walk(root, onerror=ignore_walk_error, followlinks=False):
+        for name in files:
+            try:
+                info = os.stat(Path(directory) / name, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
 
 
 def rss_kib(pid: int) -> int:
