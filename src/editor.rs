@@ -3487,7 +3487,7 @@ mod tests {
         editor.page.nullable[1] = false;
         let _ = editor.update(Message::InsertRow);
         assert!(editor.inserted_rows.is_empty());
-        assert!(editor.status.contains("all source columns are nullable"));
+        assert!(editor.status.contains("every source column is nullable"));
         editor.page.nullable[1] = true;
 
         let _ = editor.update(Message::InsertRow);
