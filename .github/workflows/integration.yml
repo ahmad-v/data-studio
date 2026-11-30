@@ -62,6 +62,15 @@ jobs:
           if [[ "$result" != 124 && "$result" != 143 && "$result" != 0 ]]; then
             exit "$result"
           fi
+      - name: Smoke-test streaming pipeline workspace startup
+        run: |
+          set +e
+          timeout --signal=TERM 10s xvfb-run -a target/debug/data-studio --edit-stream-pipeline
+          result=$?
+          set -e
+          if [[ "$result" != 124 && "$result" != 143 && "$result" != 0 ]]; then
+            exit "$result"
+          fi
       - name: Measure bounded large-file typed query
         run: |
           python3 benchmarks/stream_typed_query_memory.py target/debug/data-studio
