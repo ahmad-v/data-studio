@@ -1390,10 +1390,26 @@ fn export_edited_copy_with_schema(
                 input_schema.field(*index).is_nullable(),
             )?;
             let target = output_schema.field(arrays.len()).data_type();
-            let converted = if edited.data_type() == target {
-                edited
+            // Arrow dictionary keys are category indices, not the semantic
+            // values. Decode categorical labels before any conversion to a
+            // non-categorical type, otherwise e.g. `alpha` can silently cast
+            // as integer key 0 instead of failing validation.
+            let semantic_values = if matches!(edited.data_type(), DataType::Dictionary(_, _))
+                && !matches!(target, DataType::Dictionary(_, _))
+            {
+                arrow_cast::cast(edited.as_ref(), &DataType::Utf8).map_err(|error| {
+                    format!(
+                        "could not decode categorical column {:?}: {error}",
+                        headers[*index]
+                    )
+                })?
             } else {
-                arrow_cast::cast(edited.as_ref(), target).map_err(|error| {
+                edited
+            };
+            let converted = if semantic_values.data_type() == target {
+                semantic_values
+            } else {
+                arrow_cast::cast(semantic_values.as_ref(), target).map_err(|error| {
                     format!(
                         "could not safely convert column {:?}: {error}",
                         headers[*index]
