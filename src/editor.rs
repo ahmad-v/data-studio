@@ -1110,6 +1110,7 @@ impl Editor {
         let page = Page {
             offset: 0,
             total: 0,
+            source_row_indices: Vec::new(),
             headers: Vec::new(),
             types: Vec::new(),
             nullable: Vec::new(),
@@ -1730,10 +1731,10 @@ mod tests {
         let mut editor = Editor::new(source.clone()).unwrap();
         let page = load_report(source.clone(), 0, &query).unwrap();
         assert_eq!(page.source_row_indices, vec![1, 2]);
-        editor.update(Message::PageLoaded(Ok((page, query.clone()))));
-        editor.update(Message::Select(0, 0));
-        editor.update(Message::Draft("21".into()));
-        editor.update(Message::Apply);
+        let _ = editor.update(Message::PageLoaded(Ok((page, query.clone()))));
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::Draft("21".into()));
+        let _ = editor.update(Message::Apply);
         assert_eq!(
             editor.overlay.get(&CellAddress {
                 source_row: 1,
@@ -1749,7 +1750,7 @@ mod tests {
         assert_eq!(restored.active_query.sort_column, "score");
         let restored_query = restored.active_query.clone();
         let restored_page = load_report(source.clone(), 0, &restored_query).unwrap();
-        restored.update(Message::PageLoaded(Ok((restored_page, restored_query))));
+        let _ = restored.update(Message::PageLoaded(Ok((restored_page, restored_query))));
         assert_eq!(restored.page.source_row_indices, vec![1, 2]);
         assert_eq!(restored.page.rows[0][0].as_i64(), Some(21));
 

@@ -11848,7 +11848,7 @@ mod tests {
         assert_eq!(report["source_row_indices"], serde_json::json!([4, 2]));
         assert_eq!(report["headers"], serde_json::json!(["id", "score"]));
         assert_eq!(report["schema"].as_array().unwrap().len(), 2);
-        assert!(report["rows"][0].as_array().unwrap().len() == 2);
+        assert_eq!(report["rows"][0].as_array().unwrap().len(), 2);
     }
 
     #[test]
