@@ -10976,6 +10976,29 @@ mod tests {
         assert_eq!(std::fs::read(&left).unwrap(), left_before);
         assert_eq!(std::fs::read(&right).unwrap(), right_before);
 
+        let parquet_output = directory.path().join("result.parquet");
+        let parquet_report = TypedTable::stream_typed_join_pipeline_to_output(
+            &left,
+            &parquet_output,
+            b',',
+            &parameter,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(parquet_report["query"]["output_rows"], 1);
+        let parquet_table =
+            TypedTable::from_path(&parquet_output, None, SchemaRequest::default(), &Job::new())
+                .unwrap();
+        assert_eq!(parquet_table.rows, 1);
+        assert_eq!(
+            parquet_table.columns[parquet_table.column_index("amount").unwrap()].values[0],
+            Scalar::Int64(20)
+        );
+        assert_eq!(
+            parquet_table.columns[parquet_table.column_index("adjusted").unwrap()].values[0],
+            Scalar::Float64(21.5)
+        );
+
         let output_before = std::fs::read(&output).unwrap();
         assert!(TypedTable::stream_typed_join_pipeline_to_output(
             &left,
