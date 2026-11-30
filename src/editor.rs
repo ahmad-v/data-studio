@@ -2233,6 +2233,20 @@ mod tests {
     }
 
     #[test]
+    fn schema_column_exclusion_must_leave_one_column_and_reject_unknown_names() {
+        let headers = vec!["left".to_owned(), "right".to_owned()];
+        let all_removed = BTreeSet::from(headers.clone());
+        assert!(validate_column_schema(&headers, &BTreeMap::new(), &all_removed).is_err());
+        let one_removed = BTreeSet::from(["left".to_owned()]);
+        assert_eq!(
+            validate_column_schema(&headers, &BTreeMap::new(), &one_removed).unwrap(),
+            headers
+        );
+        let unknown = BTreeSet::from(["missing".to_owned()]);
+        assert!(validate_column_schema(&headers, &BTreeMap::new(), &unknown).is_err());
+    }
+
+    #[test]
     fn edit_overlay_uses_stable_row_and_column_identity_with_undo_redo() {
         let mut overlay = EditOverlay::default();
         let address = CellAddress {
