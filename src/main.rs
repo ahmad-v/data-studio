@@ -3,6 +3,8 @@
 #[cfg(feature = "gui")]
 mod editor;
 #[cfg(feature = "gui")]
+mod figure_config;
+#[cfg(feature = "gui")]
 mod pipeline_editor;
 
 #[cfg(feature = "gui")]
@@ -228,6 +230,30 @@ fn gui_data_studio_handler(
     request: localwright_core::Request,
     job: localwright_core::Job,
 ) -> localwright_core::Result<localwright_core::Outcome> {
+    if request.operation == "configure-scientific-figure" {
+        job.check()?;
+        let executable = std::env::current_exe().map_err(|error| {
+            localwright_core::Error::new(
+                localwright_core::ErrorKind::Io,
+                format!("Could not locate the Data Studio executable: {error}"),
+            )
+        })?;
+        let child = figure_config::launch_command(executable)
+            .spawn()
+            .map_err(|error| {
+                localwright_core::Error::new(
+                    localwright_core::ErrorKind::Io,
+                    format!("Could not open scientific figure configuration: {error}"),
+                )
+            })?;
+        return Ok(localwright_core::Outcome {
+            preview: format!(
+                "Opened native scientific figure configuration (process {}).",
+                child.id()
+            ),
+            ..localwright_core::Outcome::default()
+        });
+    }
     if request.operation != "stream-typed-query" {
         return data_studio::handle(request, job);
     }
@@ -815,6 +841,18 @@ fn main() {
         }
         let path = (args.len() == 2).then(|| std::path::PathBuf::from(args.remove(1)));
         if let Err(error) = pipeline_editor::run(path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(feature = "gui")]
+    if args.first().map(String::as_str) == Some("--configure-figure") {
+        if args.len() != 1 {
+            eprintln!("Usage: data-studio --configure-figure");
+            std::process::exit(2);
+        }
+        if let Err(error) = figure_config::run() {
             eprintln!("{error}");
             std::process::exit(1);
         }

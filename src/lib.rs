@@ -482,6 +482,11 @@ pub const OPERATIONS: &[Operation] = &[
         hint: r#"JSON: {"x":"time","y":"response","value":"temperature","palette":"viridis","colorbar_label":"Temperature (°C)","minimum":0,"maximum":100,"x_scale":"linear","y_scale":"linear","width_mm":210,"height_mm":148}. Sequential palette defaults to viridis; diverging palettes require an explicit meaningful center. Optional fixed limits must be supplied together. Missing x/y/value cells are skipped; nonnumeric or nonfinite values fail. Export to a new SVG or vector PDF; PDF dimensions are in millimeters. Figure settings and palettes are reproducible from this JSON."#,
     },
     Operation {
+        id: "configure-scientific-figure",
+        label: "Open scientific figure configuration",
+        hint: "GUI action: open the native figure form to select data, columns, palette, color limits and vector output. The CLI reports this action as GUI-only.",
+    },
+    Operation {
         id: "export",
         label: "Export",
         hint: "Export to .csv, .tsv or .parquet as text. For XLSX, enter a worksheet name or leave blank for the first sheet.",
@@ -1725,8 +1730,9 @@ fn export_colored_scatter_figure(
     let y_index = column(table, &request.y)?;
     let value_index = column(table, &request.value)?;
     let mut points = Vec::new();
-    for row in &table.rows {
+    for (row_index, row) in table.rows.iter().enumerate() {
         job.check()?;
+        job.progress((row_index + 1) as u64, table.rows.len() as u64);
         let (Some(x), Some(y), Some(value)) = (
             numeric_value(&row[x_index])?,
             numeric_value(&row[y_index])?,
@@ -2924,6 +2930,11 @@ fn try_typed_numeric_statistic(
 }
 
 pub fn handle(r: Request, j: Job) -> Result<Outcome> {
+    if r.operation == "configure-scientific-figure" {
+        return Err(Error::input(
+            "Scientific figure configuration is available from the native GUI workbench",
+        ));
+    }
     let project = if r.operation == "run-project" {
         Some(Project::open(Path::new(&r.parameter))?)
     } else {
@@ -3467,6 +3478,22 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn figure_configuration_is_listed_and_rejected_by_headless_handler() {
+        assert!(OPERATIONS
+            .iter()
+            .any(|operation| operation.id == "configure-scientific-figure"));
+        let error = handle(
+            Request {
+                operation: "configure-scientific-figure".into(),
+                ..Request::default()
+            },
+            Job::new(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("native GUI workbench"));
+    }
 
     #[test]
     fn standalone_inner_join_uses_typed_keys_and_writes_typed_parquet() {
