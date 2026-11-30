@@ -459,7 +459,7 @@ fn valid_time(value: &str) -> bool {
 }
 
 fn valid_datetime(value: &str) -> bool {
-    let Some(separator) = value.find(|character| matches!(character, 'T' | ' ')) else {
+    let Some(separator) = value.find(['T', ' ']) else {
         return false;
     };
     let date = &value[..separator];
@@ -508,7 +508,7 @@ fn date_days(value: &str) -> Result<i32, String> {
     let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     let days = era * 146_097 + day_of_era - 719_468;
-    i32::try_from(days).map_err(|_| "date is out of range".into())
+    Ok(days)
 }
 
 fn time_nanos(value: &str) -> Result<i64, String> {
@@ -547,9 +547,7 @@ fn datetime_nanos(value: &str, timezone_aware: bool) -> Result<i64, String> {
     if !valid_datetime(value) {
         return Err("invalid ISO datetime".into());
     }
-    let separator = value
-        .find(|character| matches!(character, 'T' | ' '))
-        .ok_or("invalid datetime")?;
+    let separator = value.find(['T', ' ']).ok_or("invalid datetime")?;
     let date = date_days(&value[..separator])?;
     let mut clock = &value[separator + 1..];
     let mut offset = 0i64;
@@ -904,12 +902,12 @@ fn export_edited_copy(
     let writer_file = temporary.reopen().map_err(|error| error.to_string())?;
     let mut writer = ArrowWriter::try_new(writer_file, output_schema.clone(), None)
         .map_err(|error| error.to_string())?;
-    let mut reader = builder
+    let reader = builder
         .with_batch_size(256)
         .build()
         .map_err(|error| error.to_string())?;
     let mut source_offset = 0usize;
-    while let Some(batch) = reader.next() {
+    for batch in reader {
         job.check().map_err(|error| error.to_string())?;
         let batch = batch.map_err(|error| error.to_string())?;
         let mut arrays = Vec::with_capacity(headers.len());
@@ -1428,14 +1426,17 @@ impl Editor {
             text(
                 self.export_job
                     .as_ref()
-                    .and_then(|_| self.export_progress)
+                    .and(self.export_progress)
                     .map_or_else(
                         || "".into(),
                         |(done, total)| {
                             if total == 0 {
                                 "writing…".into()
                             } else {
-                                format!("{}%", done.saturating_mul(100) / total)
+                                format!(
+                                    "{}%",
+                                    done.saturating_mul(100).checked_div(total).unwrap_or(0)
+                                )
                             }
                         }
                     )
@@ -1550,7 +1551,7 @@ mod tests {
         })
         .to_string();
         let page = Page::from_report(&report).unwrap();
-        assert_eq!(page.offset + 0, 300);
+        assert_eq!(page.offset, 300);
         assert_eq!(page.rows[0][0].as_u64(), Some(u64::MAX));
         assert_eq!(page.rows[0][1].as_str(), Some(""));
         let address = CellAddress {
