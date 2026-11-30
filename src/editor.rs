@@ -401,6 +401,11 @@ impl Page {
 #[derive(Debug, Clone)]
 enum Message {
     Select(usize, usize),
+    ToggleRangeSelection,
+    CopySelection,
+    PasteSelection,
+    ClipboardRead(Option<String>),
+    ClipboardWritten,
     Draft(String),
     Destination(String),
     RenameDraft(String),
@@ -438,6 +443,8 @@ struct Editor {
     active_query: ViewQuery,
     draft_query: ViewQuery,
     selected: Option<(usize, usize)>,
+    selection_anchor: Option<(usize, usize)>,
+    extend_selection: bool,
     draft: String,
     status: String,
     project_path: PathBuf,
@@ -1297,6 +1304,151 @@ fn display(value: &Value, kind: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+fn selection_bounds(
+    anchor: (usize, usize),
+    endpoint: (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    (
+        (anchor.0.min(endpoint.0), anchor.1.min(endpoint.1)),
+        (anchor.0.max(endpoint.0), anchor.1.max(endpoint.1)),
+    )
+}
+
+fn clipboard_cell(value: &Value, kind: &str) -> String {
+    if value.is_null() {
+        return "\\N".into();
+    }
+    let text = display(value, kind);
+    if matches!(kind, "string" | "categorical") && text.starts_with('\\') {
+        format!("\\{text}")
+    } else {
+        text
+    }
+}
+
+fn encode_selection(
+    page: &Page,
+    anchor: (usize, usize),
+    endpoint: (usize, usize),
+) -> Result<String, String> {
+    let (start, end) = selection_bounds(anchor, endpoint);
+    if end.0 >= page.rows.len() || end.1 >= page.headers.len() {
+        return Err("selection is outside the loaded page".into());
+    }
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .from_writer(Vec::new());
+    for row in start.0..=end.0 {
+        let cells = (start.1..=end.1)
+            .map(|column| clipboard_cell(&page.rows[row][column], &page.types[column]))
+            .collect::<Vec<_>>();
+        writer
+            .write_record(cells)
+            .map_err(|error| error.to_string())?;
+    }
+    let bytes = writer.into_inner().map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn decode_clipboard_cell(value: &str, kind: &str, nullable: bool) -> Result<EditedValue, String> {
+    if value == "\\N" {
+        return if nullable {
+            Ok(EditedValue::Null)
+        } else {
+            Err("clipboard contains null for a non-nullable column".into())
+        };
+    }
+    let value = if matches!(kind, "string" | "categorical") && value.starts_with("\\\\") {
+        &value[1..]
+    } else {
+        value
+    };
+    typed_value_from_input(value, kind, nullable)
+}
+
+fn parse_clipboard_table(value: &str) -> Result<Vec<Vec<String>>, String> {
+    const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+    const MAX_CLIPBOARD_CELLS: usize = 10_000;
+    if value.len() > MAX_CLIPBOARD_BYTES {
+        return Err("clipboard input is limited to 1 MiB".into());
+    }
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .flexible(false)
+        .from_reader(value.as_bytes());
+    let mut table = Vec::new();
+    let mut width = None;
+    let mut cells = 0usize;
+    for record in reader.records() {
+        let record = record.map_err(|error| format!("invalid tabular clipboard data: {error}"))?;
+        if record.is_empty() {
+            continue;
+        }
+        if width.is_some_and(|width| width != record.len()) {
+            return Err("clipboard rows must have the same number of columns".into());
+        }
+        width = Some(record.len());
+        cells = cells.saturating_add(record.len());
+        if cells > MAX_CLIPBOARD_CELLS {
+            return Err("clipboard input is limited to 10,000 cells".into());
+        }
+        table.push(record.iter().map(str::to_owned).collect());
+    }
+    if table.is_empty() {
+        return Err("clipboard does not contain a table".into());
+    }
+    Ok(table)
+}
+
+fn apply_clipboard_table(
+    page: &mut Page,
+    overlay: &mut EditOverlay,
+    start: (usize, usize),
+    table: &[Vec<String>],
+) -> Result<usize, String> {
+    if table.is_empty() || table.iter().any(Vec::is_empty) {
+        return Err("clipboard does not contain a rectangular table".into());
+    }
+    let width = table[0].len();
+    if table.iter().any(|row| row.len() != width)
+        || start.0.saturating_add(table.len()) > page.rows.len()
+        || start.1.saturating_add(width) > page.headers.len()
+    {
+        return Err("clipboard table does not fit within the loaded page".into());
+    }
+
+    // Validate every value and build a candidate overlay first. Invalid cells or
+    // resource-limit failures leave both the visible page and project unchanged.
+    let mut changes = Vec::new();
+    for (row_offset, cells) in table.iter().enumerate() {
+        for (column_offset, value) in cells.iter().enumerate() {
+            let row = start.0 + row_offset;
+            let column = start.1 + column_offset;
+            let parsed = decode_clipboard_cell(value, &page.types[column], page.nullable[column])?;
+            changes.push((
+                row,
+                column,
+                CellAddress {
+                    source_row: page.source_row_indices[row],
+                    column: page.headers[column].clone(),
+                },
+                parsed,
+            ));
+        }
+    }
+    let mut candidate = overlay.clone();
+    for (_, _, address, value) in &changes {
+        candidate.set(address.clone(), value.clone())?;
+    }
+    for (row, column, _, value) in &changes {
+        page.rows[*row][*column] = json_from_edit(value);
+    }
+    *overlay = candidate;
+    Ok(changes.len())
+}
+
 fn load_report(source: PathBuf, offset: usize, query: &ViewQuery) -> Result<Page, String> {
     let outcome = data_studio::handle(
         localwright_core::Request {
@@ -1408,6 +1560,8 @@ impl Editor {
             active_query: active_query.clone(),
             draft_query: active_query,
             selected: None,
+            selection_anchor: None,
+            extend_selection: false,
             draft: String::new(),
             status: "Source is read-only; edits are stored in a versioned sidecar project.".into(),
             project_path: sidecar,
@@ -1454,6 +1608,9 @@ impl Editor {
                     .and_then(|values| values.get(column))
                 {
                     self.selected = Some((row, column));
+                    if !self.extend_selection || self.selection_anchor.is_none() {
+                        self.selection_anchor = Some((row, column));
+                    }
                     self.draft = display(value, &self.page.types[column]);
                     let source_name = &self.page.headers[column];
                     self.rename_draft = self
@@ -1462,6 +1619,54 @@ impl Editor {
                         .cloned()
                         .unwrap_or_else(|| source_name.clone());
                 }
+            }
+            Message::ToggleRangeSelection => {
+                self.extend_selection = !self.extend_selection;
+                if let Some(selected) = self.selected {
+                    self.selection_anchor = Some(selected);
+                }
+                self.status = if self.extend_selection {
+                    "Range selection enabled: click another cell to extend the rectangle.".into()
+                } else {
+                    "Range selection disabled.".into()
+                };
+            }
+            Message::CopySelection => {
+                if let (Some(anchor), Some(endpoint)) = (self.selection_anchor, self.selected) {
+                    match encode_selection(&self.page, anchor, endpoint) {
+                        Ok(contents) => {
+                            return iced::clipboard::write(contents)
+                                .map(|_| Message::ClipboardWritten);
+                        }
+                        Err(error) => self.status = format!("Could not copy selection: {error}"),
+                    }
+                } else {
+                    self.status = "Select one cell or a range before copying.".into();
+                }
+            }
+            Message::PasteSelection => return iced::clipboard::read().map(Message::ClipboardRead),
+            Message::ClipboardRead(contents) => {
+                match contents
+                    .ok_or_else(|| "clipboard does not contain text".to_owned())
+                    .and_then(|contents| parse_clipboard_table(&contents))
+                    .and_then(|table| {
+                        let start = self
+                            .selection_anchor
+                            .zip(self.selected)
+                            .map(|(anchor, endpoint)| selection_bounds(anchor, endpoint).0)
+                            .ok_or_else(|| "select a destination cell before pasting".to_owned())?;
+                        apply_clipboard_table(&mut self.page, &mut self.overlay, start, &table)
+                    }) {
+                    Ok(count) => {
+                        self.status = format!(
+                            "Pasted {count} typed cells atomically. Undo reverses cell edits individually."
+                        );
+                    }
+                    Err(error) => self.status = format!("Clipboard paste was rejected: {error}"),
+                }
+            }
+            Message::ClipboardWritten => {
+                self.status = "Selection copied as typed tab-separated text.".into()
             }
             Message::Draft(value) => self.draft = value,
             Message::Destination(value) => self.destination = value,
@@ -1867,6 +2072,8 @@ impl Editor {
                 self.draft_query = query;
                 self.base_rows = self.page.rows.clone();
                 self.selected = None;
+                self.selection_anchor = None;
+                self.extend_selection = false;
                 self.draft.clear();
                 self.apply_overlay_to_page();
                 self.status = project_status.unwrap_or_else(|| {
@@ -1945,6 +2152,14 @@ impl Editor {
             button("Redo").on_press(Message::Redo),
             button("Undo schema").on_press(Message::UndoRename),
             button("Redo schema").on_press(Message::RedoRename),
+            button(if self.extend_selection {
+                "Range selection: on"
+            } else {
+                "Range selection"
+            })
+            .on_press(Message::ToggleRangeSelection),
+            button("Copy cells").on_press(Message::CopySelection),
+            button("Paste cells").on_press(Message::PasteSelection),
             button("Save edit project").on_press(Message::Save),
             button("Previous page").on_press(Message::Previous),
             button("Next page").on_press(Message::Next),
@@ -2021,7 +2236,14 @@ impl Editor {
             .spacing(4);
             for (column, value) in cells.iter().enumerate() {
                 let label = display(value, &self.page.types[column]);
-                let selected = self.selected == Some((row_index, column));
+                let selected =
+                    self.selection_anchor
+                        .zip(self.selected)
+                        .is_some_and(|(anchor, endpoint)| {
+                            let (start, end) = selection_bounds(anchor, endpoint);
+                            (start.0..=end.0).contains(&row_index)
+                                && (start.1..=end.1).contains(&column)
+                        });
                 let label = if selected {
                     format!("› {label}")
                 } else {
@@ -2637,5 +2859,66 @@ mod tests {
         )
         .is_err());
         assert!(!changed_output.exists());
+    }
+
+    #[test]
+    fn typed_clipboard_round_trips_nulls_full_range_integers_and_escaped_text() {
+        let page = Page {
+            offset: 0,
+            total: 2,
+            source_row_indices: vec![4, 9],
+            headers: vec!["wide".into(), "signed".into(), "label".into()],
+            types: vec!["uint64".into(), "int64".into(), "string".into()],
+            nullable: vec![false, true, true],
+            rows: vec![
+                vec![
+                    serde_json::json!(u64::MAX),
+                    serde_json::json!(i64::MIN),
+                    Value::String("\\N".into()),
+                ],
+                vec![
+                    serde_json::json!(0),
+                    Value::Null,
+                    Value::String(String::new()),
+                ],
+            ],
+        };
+        let clipboard = encode_selection(&page, (0, 0), (1, 2)).unwrap();
+        let parsed = parse_clipboard_table(&clipboard).unwrap();
+        let mut target = page.clone();
+        target.rows = vec![
+            vec![Value::Null, Value::Null, Value::Null],
+            vec![Value::Null, Value::Null, Value::Null],
+        ];
+        let mut overlay = EditOverlay::default();
+        assert_eq!(
+            apply_clipboard_table(&mut target, &mut overlay, (0, 0), &parsed).unwrap(),
+            6
+        );
+        assert_eq!(target.rows, page.rows);
+        assert_eq!(target.source_row_indices, page.source_row_indices);
+        assert_eq!(overlay.values.len(), 6);
+        assert!(clipboard.contains("\\\\N"));
+        assert!(clipboard.contains("\\N"));
+    }
+
+    #[test]
+    fn typed_clipboard_paste_rejects_invalid_rectangle_atomically() {
+        let mut page = Page {
+            offset: 0,
+            total: 1,
+            source_row_indices: vec![11],
+            headers: vec!["count".into(), "id".into()],
+            types: vec!["int64".into(), "uint64".into()],
+            nullable: vec![false, false],
+            rows: vec![vec![serde_json::json!(3), serde_json::json!(4)]],
+        };
+        let original_rows = page.rows.clone();
+        let mut overlay = EditOverlay::default();
+        let input = vec![vec!["5".into(), "18446744073709551616".into()]];
+        assert!(apply_clipboard_table(&mut page, &mut overlay, (0, 0), &input).is_err());
+        assert!(overlay.values.is_empty());
+        assert_eq!(page.rows, original_rows);
+        assert!(parse_clipboard_table("a\tb\n1\n").is_err());
     }
 }
