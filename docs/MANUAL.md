@@ -221,7 +221,7 @@ The bundled engine uses an in-memory database and limits statement size, output 
 
 ## Inferential statistics and intervals
 
-Inferential operations (`quantiles`, `standard-error`, `mean-ci`, both bootstrap intervals, `welch-t-test`, `one-way-anova`, `paired-t-test`, `spearman` and `correlation-interval`) read CSV, TSV, the first XLSX worksheet, and supported scalar Parquet through the typed data reader. Values must infer as numeric columns; null values are excluded, and paired tests retain row alignment while excluding incomplete pairs. Integer inputs above the exact IEEE-754 `f64` integer range are rejected instead of being rounded silently. The source is unchanged.
+Inferential operations (`quantiles`, `standard-error`, `mean-ci`, both bootstrap intervals, `welch-t-test`, `one-way-anova`, `paired-t-test`, `spearman`, `correlation-interval`, and the three p-value adjustments) read CSV, TSV, the first XLSX worksheet, and supported scalar Parquet through the typed data reader. Values must infer as numeric columns; null values are excluded, and paired tests retain row alignment while excluding incomplete pairs. Integer inputs above the exact IEEE-754 `f64` integer range are rejected instead of being rounded silently. The source is unchanged.
 
 - `quantiles` reports Q1, median, Q3 and IQR using Hyndman-Fan type 7 linear interpolation.
 - `standard-error` reports sample SD divided by the square root of n. At least two finite observations are required.
@@ -232,8 +232,9 @@ Inferential operations (`quantiles`, `standard-error`, `mean-ci`, both bootstrap
 - `one-way-anova` takes `group-column,value-column`. It reports an ordinary fixed-effects one-way ANOVA for independent groups. Blank group labels and numeric values are omitted. It does not test normality or equal variance assumptions.
 - `spearman` takes `x-column,y-column`, computes average ranks for ties, and reports rho. Its two-sided p-value uses a t approximation, which can be inaccurate for small samples.
 - `correlation-interval` returns a 95% Fisher-z interval for Pearson's r when n > 3 and |r| < 1. It assumes independent bivariate-normal pairs.
+- `adjust-bonferroni`, `adjust-holm`, and `adjust-benjamini-hochberg` take one numeric p-value column, require every observed value to be finite and in 0..=1, and report original and adjusted values in input order. Bonferroni and Holm control family-wise error rate; Benjamini-Hochberg controls false discovery rate under independent or positively dependent tests. Missing p-values are excluded by the numeric-column reader; review the reported hypothesis count. These corrections do not remedy invalid model assumptions or selective reporting. The current statistical reader materializes its accepted input and is not an out-of-core route.
 
-All numeric routes reject nonfinite or malformed observed values, state their method in the JSON report and do not imply causation. P-values are unadjusted for multiple testing. Review assumptions and the input table before drawing conclusions. Reports appear in the preview and can be saved to a new JSON file without overwriting an existing one.
+All numeric routes reject nonfinite or malformed observed values, state their method in the JSON report and do not imply causation. Other test p-values remain unadjusted unless the user explicitly runs a correction route. Review assumptions and the input table before drawing conclusions. Reports appear in the preview and can be saved to a new JSON file without overwriting an existing one.
 
 ## Additional operations
 

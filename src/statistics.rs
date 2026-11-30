@@ -57,6 +57,67 @@ pub(crate) fn quantiles(values: &[f64]) -> Result<Value> {
     }))
 }
 
+/// Adjust a family of valid p-values while preserving their input order.
+///
+/// Holm and Benjamini-Hochberg use a stable ascending sort, then restore the
+/// adjusted results to the corresponding original hypotheses. Empty families,
+/// non-finite values, and values outside the probability interval are rejected.
+pub(crate) fn adjust_p_values(values: &[f64], method: &str) -> Result<Value> {
+    require_minimum(values, 1)?;
+    if values
+        .iter()
+        .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+    {
+        return Err(Error::input("P-values must be finite numbers in 0..=1"));
+    }
+
+    let mut ordered = values.iter().copied().enumerate().collect::<Vec<_>>();
+    ordered.sort_by(|(left_index, left), (right_index, right)| {
+        left.total_cmp(right)
+            .then_with(|| left_index.cmp(right_index))
+    });
+    let count = values.len() as f64;
+    let mut adjusted = vec![0.0; values.len()];
+
+    match method {
+        "bonferroni" => {
+            for (index, value) in values.iter().enumerate() {
+                adjusted[index] = (value * count).min(1.0);
+            }
+        }
+        "holm" => {
+            let mut cumulative_max: f64 = 0.0;
+            for (rank, (original_index, value)) in ordered.iter().enumerate() {
+                let candidate = (value * (values.len() - rank) as f64).min(1.0);
+                cumulative_max = cumulative_max.max(candidate);
+                adjusted[*original_index] = cumulative_max;
+            }
+        }
+        "benjamini-hochberg" => {
+            let mut cumulative_min = 1.0_f64;
+            for (rank_from_end, (original_index, value)) in ordered.iter().rev().enumerate() {
+                let ascending_rank = values.len() - rank_from_end;
+                let candidate = (value * count / ascending_rank as f64).min(1.0);
+                cumulative_min = cumulative_min.min(candidate);
+                adjusted[*original_index] = cumulative_min;
+            }
+        }
+        _ => return Err(Error::input("Unknown p-value adjustment method")),
+    }
+
+    Ok(json!({
+        "n_hypotheses": values.len(),
+        "method": method,
+        "input_p_values": values,
+        "adjusted_p_values": adjusted,
+        "familywise_or_fdr_interpretation": match method {
+            "bonferroni" | "holm" => "family-wise error rate control",
+            _ => "false discovery rate control under independent or positively dependent tests",
+        },
+        "input_order_preserved": true,
+    }))
+}
+
 fn log_gamma(z: f64) -> f64 {
     const COEFFICIENTS: [f64; 8] = [
         676.520_368_121_885_1,
@@ -525,6 +586,33 @@ mod tests {
         assert_eq!(report["median"], 3.0);
         assert_eq!(report["q3"], 4.0);
         assert_eq!(report["iqr"], 2.0);
+    }
+
+    #[test]
+    fn p_value_adjustments_match_independent_hand_calculated_fixture() {
+        let values = [0.01, 0.04, 0.03];
+        let bonferroni = adjust_p_values(&values, "bonferroni").unwrap();
+        assert_eq!(bonferroni["input_p_values"], json!([0.01, 0.04, 0.03]));
+        assert_eq!(bonferroni["adjusted_p_values"], json!([0.03, 0.12, 0.09]));
+
+        let holm = adjust_p_values(&values, "holm").unwrap();
+        assert_eq!(holm["adjusted_p_values"], json!([0.03, 0.06, 0.06]));
+
+        let bh = adjust_p_values(&values, "benjamini-hochberg").unwrap();
+        assert_eq!(bh["adjusted_p_values"], json!([0.03, 0.04, 0.04]));
+    }
+
+    #[test]
+    fn p_value_adjustments_validate_probability_values_and_method() {
+        assert!(adjust_p_values(&[], "holm").is_err());
+        assert!(adjust_p_values(&[f64::NAN], "holm").is_err());
+        assert!(adjust_p_values(&[-0.1], "holm").is_err());
+        assert!(adjust_p_values(&[1.1], "holm").is_err());
+        assert!(adjust_p_values(&[0.1], "unknown").is_err());
+        assert_eq!(
+            adjust_p_values(&[0.0, 0.0, 1.0], "benjamini-hochberg").unwrap()["adjusted_p_values"],
+            json!([0.0, 0.0, 1.0])
+        );
     }
 
     #[test]

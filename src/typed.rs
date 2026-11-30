@@ -872,6 +872,7 @@ struct TypeInference {
     all_i64: bool,
     all_u64: bool,
     any_integer: bool,
+    any_inexact_integer: bool,
     all_float: bool,
     all_datetime: bool,
     all_date: bool,
@@ -886,6 +887,7 @@ impl Default for TypeInference {
             all_i64: true,
             all_u64: true,
             any_integer: false,
+            any_inexact_integer: false,
             all_float: true,
             all_datetime: true,
             all_date: true,
@@ -903,7 +905,20 @@ impl TypeInference {
         self.all_boolean &= is_boolean_word(value);
         self.all_i64 &= value.parse::<i64>().is_ok();
         self.all_u64 &= value.parse::<u64>().is_ok();
-        self.any_integer |= is_integer_token(value);
+        if is_integer_token(value) {
+            self.any_integer = true;
+            let token = value.trim();
+            let exact_integer = token
+                .parse::<i64>()
+                .map(|integer| integer.unsigned_abs() <= MAX_EXACT_FLOAT64_INTEGER)
+                .or_else(|_| {
+                    token
+                        .parse::<u64>()
+                        .map(|integer| integer <= MAX_EXACT_FLOAT64_INTEGER)
+                })
+                .unwrap_or(false);
+            self.any_inexact_integer |= !exact_integer;
+        }
         self.all_float &= value.parse::<f64>().is_ok_and(f64::is_finite);
         self.all_datetime &= parse_datetime(value).is_some();
         self.all_date &= parse_date(value).is_some();
@@ -919,10 +934,12 @@ impl TypeInference {
             ColumnType::Int64
         } else if self.all_u64 {
             ColumnType::UInt64
-        } else if self.any_integer {
+        } else if self.any_inexact_integer {
             ColumnType::String
         } else if self.all_float {
             ColumnType::Float64
+        } else if self.any_integer {
+            ColumnType::String
         } else if self.all_datetime {
             ColumnType::DateTime
         } else if self.all_date {
@@ -11621,6 +11638,20 @@ mod tests {
             TypedTable::infer(&overflow_integer, SchemaRequest::default(), &Job::new()).unwrap();
         assert_eq!(
             overflow_schema.schema_report()["columns"][0]["type"],
+            "string"
+        );
+        let mixed_float = table(vec!["value"], vec![vec!["1"], vec!["2.5"]]);
+        let mixed_schema =
+            TypedTable::infer(&mixed_float, SchemaRequest::default(), &Job::new()).unwrap();
+        assert_eq!(
+            mixed_schema.schema_report()["columns"][0]["type"],
+            "float64"
+        );
+        let inexact_mixed = table(vec!["value"], vec![vec!["9007199254740993"], vec!["2.5"]]);
+        let inexact_schema =
+            TypedTable::infer(&inexact_mixed, SchemaRequest::default(), &Job::new()).unwrap();
+        assert_eq!(
+            inexact_schema.schema_report()["columns"][0]["type"],
             "string"
         );
     }

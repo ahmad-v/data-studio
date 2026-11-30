@@ -212,6 +212,21 @@ pub const OPERATIONS: &[Operation] = &[
         hint: "Enter x-column,y-column. Typed numeric columns; complete pairs only. Reports a two-sided 95% Fisher-z interval.",
     },
     Operation {
+        id: "adjust-bonferroni",
+        label: "Adjust p-values (Bonferroni)",
+        hint: "Parameter: numeric p-value column. Requires finite values in 0..=1; preserves hypothesis order and reports family-wise error-rate adjusted values.",
+    },
+    Operation {
+        id: "adjust-holm",
+        label: "Adjust p-values (Holm)",
+        hint: "Parameter: numeric p-value column. Holm step-down family-wise error-rate adjustment; finite values in 0..=1; preserves input order.",
+    },
+    Operation {
+        id: "adjust-benjamini-hochberg",
+        label: "Adjust p-values (Benjamini–Hochberg)",
+        hint: "Parameter: numeric p-value column. Benjamini–Hochberg false-discovery-rate adjustment (independent or positively dependent tests); finite values in 0..=1; preserves input order.",
+    },
+    Operation {
         id: "recode-values",
         label: "Recode exact values",
         hint: r#"Parameter JSON: {"column":"status","mapping":{"old":"new"}}. Unlisted values remain unchanged."#,
@@ -2133,13 +2148,21 @@ fn statistical_report(
         | "standard-error"
         | "mean-ci"
         | "bootstrap-mean-ci"
-        | "bootstrap-median-ci" => {
+        | "bootstrap-median-ci"
+        | "adjust-bonferroni"
+        | "adjust-holm"
+        | "adjust-benjamini-hochberg" => {
             let values = numeric_values(table, column(table, parameter)?, job)?;
             match operation {
                 "quantiles" => statistics::quantiles(&values),
                 "standard-error" => statistics::standard_error(&values),
                 "mean-ci" => statistics::mean_confidence_interval(&values),
                 "bootstrap-mean-ci" => statistics::bootstrap_mean_interval(&values, job),
+                "adjust-bonferroni" => statistics::adjust_p_values(&values, "bonferroni"),
+                "adjust-holm" => statistics::adjust_p_values(&values, "holm"),
+                "adjust-benjamini-hochberg" => {
+                    statistics::adjust_p_values(&values, "benjamini-hochberg")
+                }
                 _ => statistics::bootstrap_median_interval(&values, job),
             }
         }
@@ -2844,6 +2867,9 @@ fn try_typed_numeric_statistic(
             | "mean-ci"
             | "bootstrap-mean-ci"
             | "bootstrap-median-ci"
+            | "adjust-bonferroni"
+            | "adjust-holm"
+            | "adjust-benjamini-hochberg"
             | "welch-t-test"
             | "one-way-anova"
             | "paired-t-test"
@@ -2876,13 +2902,21 @@ fn try_typed_numeric_statistic(
         | "standard-error"
         | "mean-ci"
         | "bootstrap-mean-ci"
-        | "bootstrap-median-ci" => {
+        | "bootstrap-median-ci"
+        | "adjust-bonferroni"
+        | "adjust-holm"
+        | "adjust-benjamini-hochberg" => {
             let values = table.numeric_values(parameter, job)?;
             match operation {
                 "quantiles" => statistics::quantiles(&values),
                 "standard-error" => statistics::standard_error(&values),
                 "mean-ci" => statistics::mean_confidence_interval(&values),
                 "bootstrap-mean-ci" => statistics::bootstrap_mean_interval(&values, job),
+                "adjust-bonferroni" => statistics::adjust_p_values(&values, "bonferroni"),
+                "adjust-holm" => statistics::adjust_p_values(&values, "holm"),
+                "adjust-benjamini-hochberg" => {
+                    statistics::adjust_p_values(&values, "benjamini-hochberg")
+                }
                 _ => statistics::bootstrap_median_interval(&values, job),
             }
         }
@@ -3161,6 +3195,9 @@ pub fn handle(r: Request, j: Job) -> Result<Outcome> {
         | "mean-ci"
         | "bootstrap-mean-ci"
         | "bootstrap-median-ci"
+        | "adjust-bonferroni"
+        | "adjust-holm"
+        | "adjust-benjamini-hochberg"
         | "welch-t-test"
         | "paired-t-test"
         | "one-way-anova"
@@ -4330,12 +4367,12 @@ mod tests {
     }
 
     #[test]
-    fn ten_statistical_routes_return_reports_and_preserve_no_overwrite() {
+    fn thirteen_statistical_routes_return_reports_and_preserve_no_overwrite() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("measurements.csv");
         std::fs::write(
             &input,
-            "group,x,y\nA,1,10\nA,2,9\nA,3,8\nB,5,5\nB,6,6\nB,7,3\n,8,4\n",
+            "group,x,y,p\nA,1,10,0.01\nA,2,9,0.04\nA,3,8,0.03\nB,5,5,0.1\nB,6,6,0.5\nB,7,3,0.8\n,8,4,1\n",
         )
         .unwrap();
         let operations = [
@@ -4349,6 +4386,9 @@ mod tests {
             ("one-way-anova", "group,x"),
             ("spearman", "x,y"),
             ("correlation-interval", "x,y"),
+            ("adjust-bonferroni", "p"),
+            ("adjust-holm", "p"),
+            ("adjust-benjamini-hochberg", "p"),
         ];
         for (operation, parameter) in operations {
             let outcome = handle(

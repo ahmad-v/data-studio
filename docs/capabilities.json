@@ -395,6 +395,33 @@
       "fixture_status": "Interval reference and typed pair-input fixtures passed locally on Linux x86_64; hosted verification pending."
     },
     {
+      "operation": "adjust-bonferroni",
+      "description": "Bonferroni family-wise error-rate adjustment for a numeric p-value column",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Hand-calculated three-hypothesis reference and invalid probability fixtures added; hosted verification pending."
+    },
+    {
+      "operation": "adjust-holm",
+      "description": "Holm step-down family-wise error-rate adjustment for a numeric p-value column",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Hand-calculated three-hypothesis reference and invalid probability fixtures added; hosted verification pending."
+    },
+    {
+      "operation": "adjust-benjamini-hochberg",
+      "description": "Benjamini-Hochberg false-discovery-rate adjustment for independent or positively dependent tests",
+      "status": "implemented-unverified",
+      "targets": [
+        "x86_64-unknown-linux-gnu"
+      ],
+      "fixture_status": "Hand-calculated three-hypothesis reference and invalid probability fixtures added; hosted verification pending."
+    },
+    {
       "operation": "recode-values",
       "description": "Exact column value mapping with unchanged fallback values",
       "status": "implemented-unverified",
