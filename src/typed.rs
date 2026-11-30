@@ -2493,6 +2493,13 @@ struct StreamTypedJoinRequest {
     output_row_limit: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamTypedJoinPipelineRequest {
+    join: serde_json::Value,
+    query: serde_json::Value,
+}
+
 fn default_stream_join_output_rows() -> u64 {
     MAX_STREAM_JOIN_OUTPUT_ROWS
 }
@@ -5613,6 +5620,82 @@ impl TypedTable {
             } else {
                 "one projected Parquet record batch (8,192 rows); 512 MiB projected decoded-column budget"
             }
+        }))
+    }
+
+    /// Compose a disk-backed join with the bounded typed batch query without
+    /// materializing either source in memory. The join result is a private
+    /// Parquet stage, then the streaming query applies projection, filters,
+    /// expressions, or grouped aggregation into the final output. The private
+    /// intermediate is removed on success, cancellation, and failure.
+    pub(crate) fn stream_typed_join_pipeline_to_output(
+        input: &Path,
+        output: &Path,
+        output_delimiter: u8,
+        parameter: &str,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        const MAX_PARAMETER_BYTES: usize = 64 * 1024;
+        if parameter.len() > MAX_PARAMETER_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Typed join pipeline settings exceed 64 KiB",
+            ));
+        }
+        if output.exists() {
+            return Err(Error::input(format!(
+                "Output already exists and will not be overwritten: {}",
+                output.display()
+            )));
+        }
+        if !matches!(output_delimiter, b',' | b'\t')
+            || !matches!(
+                output
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("parquet" | "csv" | "tsv")
+            )
+        {
+            return Err(Error::input(
+                "Typed join pipeline output must be Parquet, CSV or TSV",
+            ));
+        }
+        let request: StreamTypedJoinPipelineRequest = serde_json::from_str(parameter)?;
+        if !request.join.is_object() || !request.query.is_object() {
+            return Err(Error::input(
+                "Typed join pipeline requires join and query JSON objects",
+            ));
+        }
+        let join_parameter = serde_json::to_string(&request.join)?;
+        let query_parameter = serde_json::to_string(&request.query)?;
+        let temporary = tempfile::tempdir().map_err(|error| {
+            Error::input(format!(
+                "Could not create private pipeline workspace: {error}"
+            ))
+        })?;
+        let joined_path = temporary.path().join("joined.parquet");
+        let join_report =
+            Self::stream_typed_join_to_output(input, &joined_path, &join_parameter, job)?;
+        job.check()?;
+        let joined_bytes = std::fs::metadata(&joined_path)
+            .map_err(|error| Error::input(format!("Could not inspect join stage: {error}")))?
+            .len();
+        let query_report = Self::stream_typed_query_to_output(
+            &joined_path,
+            output,
+            output_delimiter,
+            &query_parameter,
+            job,
+        )?;
+        Ok(serde_json::json!({
+            "operation":"stream-typed-join-pipeline",
+            "join":join_report,
+            "query":query_report,
+            "intermediate_bytes":joined_bytes,
+            "pipeline":"disk-backed join to private typed Parquet stage, followed by bounded streaming query output",
+            "scratch_note":"The join stage is removed automatically. Join and query retain their own configured temporary-storage and output limits; total scratch usage is their sum plus the intermediate Parquet file. These application limits are not OS-enforced quotas."
         }))
     }
 
@@ -10843,6 +10926,66 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Limit);
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn disk_typed_join_pipeline_filters_and_projects_before_streaming_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left.csv");
+        let right = directory.path().join("right.csv");
+        let output = directory.path().join("result.csv");
+        std::fs::write(&left, "k,amount\na,10\nb,20\nc,30\n").unwrap();
+        std::fs::write(&right, "lookup,label\na,alpha\nb,beta\nd,delta\n").unwrap();
+        let left_before = std::fs::read(&left).unwrap();
+        let right_before = std::fs::read(&right).unwrap();
+        let parameter = serde_json::to_string(&json!({
+            "join": {
+                "right_path":"right.csv",
+                "left_keys":["k"],
+                "right_keys":["lookup"],
+                "kind":"inner",
+                "memory_budget_bytes":8 * 1024 * 1024,
+                "temporary_storage_budget_bytes":16 * 1024 * 1024,
+                "output_row_limit":100
+            },
+            "query": {
+                "columns":["k","amount","right.label"],
+                "filters":[{"column":"amount","comparison":"gte","value":"20"}],
+                "expressions":[{"name":"adjusted","op":"add","left":"amount","right":1.5}]
+            }
+        }))
+        .unwrap();
+
+        let report = TypedTable::stream_typed_join_pipeline_to_output(
+            &left,
+            &output,
+            b',',
+            &parameter,
+            &Job::new(),
+        )
+        .unwrap();
+        assert_eq!(report["operation"], "stream-typed-join-pipeline");
+        assert_eq!(report["join"]["output_rows"], 2);
+        assert_eq!(report["query"]["input_rows"], 2);
+        assert_eq!(report["query"]["output_rows"], 1);
+        assert!(report["intermediate_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "k,amount,right.label,adjusted\nb,20,beta,21.5\n"
+        );
+        assert_eq!(std::fs::read(&left).unwrap(), left_before);
+        assert_eq!(std::fs::read(&right).unwrap(), right_before);
+
+        let output_before = std::fs::read(&output).unwrap();
+        assert!(TypedTable::stream_typed_join_pipeline_to_output(
+            &left,
+            &output,
+            b',',
+            &parameter,
+            &Job::new()
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), output_before);
     }
 
     #[test]
