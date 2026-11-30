@@ -1509,14 +1509,12 @@ impl Editor {
         }
         let mut table = column![header].spacing(3);
         for (row_index, cells) in self.page.rows.iter().enumerate() {
-            let mut line = row![
-                text(
-                    self.page.source_row_indices[row_index]
-                        .saturating_add(1)
-                        .to_string()
-                )
-                .width(Length::Fixed(90.0))
-            ]
+            let mut line = row![text(
+                self.page.source_row_indices[row_index]
+                    .saturating_add(1)
+                    .to_string()
+            )
+            .width(Length::Fixed(90.0))]
             .spacing(4);
             for (column, value) in cells.iter().enumerate() {
                 let label = display(value, &self.page.types[column]);

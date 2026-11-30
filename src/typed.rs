@@ -10213,7 +10213,11 @@ impl TypedTable {
         job: &Job,
     ) -> Result<serde_json::Value> {
         let mut identity_name = "__data_studio_source_row_identity".to_owned();
-        while self.columns.iter().any(|column| column.name == identity_name) {
+        while self
+            .columns
+            .iter()
+            .any(|column| column.name == identity_name)
+        {
             identity_name.push('_');
         }
         let identities = (0..self.rows)
