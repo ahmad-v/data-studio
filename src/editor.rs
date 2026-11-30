@@ -1816,7 +1816,7 @@ impl Editor {
                     match encode_selection(&self.page, anchor, endpoint) {
                         Ok(contents) => {
                             return iced::clipboard::write(contents)
-                                .map(|_| Message::ClipboardWritten);
+                                .map(|_: ()| Message::ClipboardWritten);
                         }
                         Err(error) => self.status = format!("Could not copy selection: {error}"),
                     }
