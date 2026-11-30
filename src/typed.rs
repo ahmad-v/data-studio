@@ -34,6 +34,7 @@ const MAX_WORKSPACE_SORT_SCALAR_BYTES: usize = MAX_WORKSPACE_RECORD_BYTES;
 const MAX_WORKSPACE_SORT_ROWS: usize = 2_000_000;
 const MAX_WORKSPACE_CATEGORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKSPACE_CATEGORY_VALUES: usize = 100_000;
+const INSERTED_EDITOR_ROW_ID: u64 = 1 << 63;
 const MAX_GROUP_SUMMARY_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STREAM_EXPORT_ROWS: u64 = 2_000_000;
 const MAX_STREAM_EXPORT_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
@@ -422,6 +423,103 @@ pub(crate) struct WorkspaceSort {
     pub(crate) descending: bool,
 }
 
+/// Bounded, persisted editor changes supplied to a filtered or sorted editor
+/// page. This route currently uses the existing materialized editor-query
+/// limit; it preserves row identity but is not an out-of-core editor query.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceEditorQueryRequest {
+    pub(crate) query: WorkspaceQuery,
+    pub(crate) overlay: WorkspaceEditorOverlay,
+}
+
+impl WorkspaceEditorQueryRequest {
+    pub(crate) fn from_json(json: &str) -> Result<Self> {
+        const MAX_EDITOR_QUERY_BYTES: usize = 16 * 1024 * 1024;
+        if json.len() > MAX_EDITOR_QUERY_BYTES {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Native editor query is limited to 16 MiB",
+            ));
+        }
+        let request: Self = serde_json::from_str(json)?;
+        if request.overlay.edits.len() > 50_000
+            || request.overlay.inserted_rows.len() > 50_000
+            || request.overlay.removed_rows.len() > 50_000
+            || request.overlay.added_columns.len() > MAX_COLS
+        {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Native editor query exceeds its structural overlay limits",
+            ));
+        }
+        if request.query.filters.len() > MAX_WORKSPACE_QUERY_FILTERS
+            || request.query.sort_keys.len() > 8
+            || request.query.limit == Some(0)
+            || request
+                .query
+                .limit
+                .is_some_and(|limit| limit > MAX_WORKSPACE_PAGE_ROWS)
+            || (request.query.sort.is_some() && !request.query.sort_keys.is_empty())
+        {
+            return Err(Error::input("Native editor query has invalid query bounds"));
+        }
+        Ok(request)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WorkspaceEditorOverlay {
+    pub(crate) edits: Vec<WorkspaceEditorEdit>,
+    pub(crate) inserted_rows: Vec<WorkspaceEditorInsertedRow>,
+    pub(crate) removed_rows: Vec<u64>,
+    pub(crate) added_columns: Vec<WorkspaceEditorAddedColumn>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceEditorEdit {
+    pub(crate) source_row: u64,
+    pub(crate) column: String,
+    pub(crate) value: WorkspaceEditorValue,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceEditorInsertedRow {
+    pub(crate) id: u64,
+    pub(crate) values: Vec<WorkspaceEditorValue>,
+    pub(crate) after_row: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceEditorAddedColumn {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) kind: ColumnType,
+    pub(crate) nullable: bool,
+    pub(crate) default_value: WorkspaceEditorValue,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum WorkspaceEditorValue {
+    Null,
+    Boolean(bool),
+    Int64(i64),
+    UInt64(u64),
+    Float64(String),
+    Text(String),
+    Temporal(String),
+}
+
 impl WorkspaceQuery {
     pub(crate) fn from_json(json: &str) -> Result<Self> {
         if json.len() > MAX_WORKSPACE_QUERY_BYTES {
@@ -533,6 +631,50 @@ fn workspace_sort_plan(query: &WorkspaceQuery, columns: &[Column]) -> Result<Vec
             Ok((index, sort.descending))
         })
         .collect()
+}
+
+fn workspace_editor_scalar(
+    value: &WorkspaceEditorValue,
+    kind: ColumnType,
+    categories: &mut Vec<String>,
+) -> Result<Scalar> {
+    let invalid = || Error::input(format!("Editor value does not match {kind:?}"));
+    Ok(match (value, kind) {
+        (WorkspaceEditorValue::Null, _) => Scalar::Null,
+        (WorkspaceEditorValue::Boolean(value), ColumnType::Boolean) => Scalar::Boolean(*value),
+        (WorkspaceEditorValue::Int64(value), ColumnType::Int64) => Scalar::Int64(*value),
+        (WorkspaceEditorValue::UInt64(value), ColumnType::UInt64) => Scalar::UInt64(*value),
+        (WorkspaceEditorValue::Float64(value), ColumnType::Float64) => {
+            let parsed = value.parse::<f64>().map_err(|_| invalid())?;
+            if !parsed.is_finite() {
+                return Err(invalid());
+            }
+            Scalar::Float64(parsed)
+        }
+        (WorkspaceEditorValue::Text(value), ColumnType::String) => Scalar::String(value.clone()),
+        (WorkspaceEditorValue::Text(value), ColumnType::Categorical) => {
+            let index = if let Some(index) = categories.iter().position(|label| label == value) {
+                index
+            } else {
+                categories.push(value.clone());
+                categories.len() - 1
+            };
+            Scalar::Categorical(
+                u32::try_from(index)
+                    .map_err(|_| Error::new(ErrorKind::Limit, "Too many categories"))?,
+            )
+        }
+        (WorkspaceEditorValue::Temporal(value), ColumnType::Date) => {
+            Scalar::Date(parse_date(value).ok_or_else(invalid)?)
+        }
+        (WorkspaceEditorValue::Temporal(value), ColumnType::Time) => {
+            Scalar::Time(parse_time(value).ok_or_else(invalid)?)
+        }
+        (WorkspaceEditorValue::Temporal(value), ColumnType::DateTime) => {
+            Scalar::DateTime(parse_datetime(value).ok_or_else(invalid)?)
+        }
+        _ => return Err(invalid()),
+    })
 }
 
 /// Bounded, declarative arithmetic expression used by typed project pipelines.
@@ -10229,6 +10371,498 @@ impl TypedTable {
         query: WorkspaceQuery,
         job: &Job,
     ) -> Result<serde_json::Value> {
+        let identities = (0..self.rows)
+            .map(|row| {
+                u64::try_from(row)
+                    .map_err(|_| Error::new(ErrorKind::Limit, "Source row identity overflow"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.workspace_query_report_with_identities(query, identities, job)
+    }
+
+    /// Apply a pending native-editor overlay before filtering, sorting and
+    /// pagination. The editor currently uses the existing bounded materialized
+    /// table path; this method does not claim general out-of-core editing.
+    pub(crate) fn workspace_editor_query_report(
+        &mut self,
+        query: WorkspaceEditorQueryRequest,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        let source_rows = self.rows;
+        let base_columns = self.columns.len();
+        if source_rows.saturating_mul(base_columns) > MAX_CELLS {
+            return Err(Error::new(
+                ErrorKind::Limit,
+                "Filtered editor views exceed the typed materialization limit",
+            ));
+        }
+
+        let mut identities = (0..source_rows)
+            .map(|row| {
+                u64::try_from(row)
+                    .map_err(|_| Error::new(ErrorKind::Limit, "Source row identity overflow"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut seen_edits = std::collections::HashSet::new();
+        let added_ids = query
+            .overlay
+            .added_columns
+            .iter()
+            .map(|column| column.id)
+            .collect::<std::collections::HashSet<_>>();
+        if added_ids.len() != query.overlay.added_columns.len() {
+            return Err(Error::input(
+                "Editor overlay repeats an added-column identity",
+            ));
+        }
+
+        for edit in &query.overlay.edits {
+            job.check()?;
+            if !seen_edits.insert((edit.source_row, edit.column.as_str())) {
+                return Err(Error::input("Editor overlay repeats a cell identity"));
+            }
+            if edit.source_row >= INSERTED_EDITOR_ROW_ID
+                && !query
+                    .overlay
+                    .inserted_rows
+                    .iter()
+                    .any(|row| row.id == edit.source_row)
+            {
+                return Err(Error::input(
+                    "Editor overlay references an unknown inserted-row identity",
+                ));
+            }
+            if edit.source_row < INSERTED_EDITOR_ROW_ID && edit.source_row >= source_rows as u64 {
+                return Err(Error::input(
+                    "Editor overlay references an unknown source-row identity",
+                ));
+            }
+            if edit.source_row < source_rows as u64 {
+                if let Some(column_id) = edit
+                    .column
+                    .strip_prefix("\u{001f}localwright-added-column:")
+                {
+                    let id = column_id.parse::<u64>().map_err(|_| {
+                        Error::input("Editor overlay has an invalid added-column identity")
+                    })?;
+                    if !added_ids.contains(&id) {
+                        return Err(Error::input(
+                            "Editor overlay references an inactive added column",
+                        ));
+                    }
+                } else {
+                    let column_index = self.column_index(&edit.column)?;
+                    let column = &mut self.columns[column_index];
+                    column.values[edit.source_row as usize] =
+                        workspace_editor_scalar(&edit.value, column.kind, &mut column.categories)?;
+                    column.raw_text[edit.source_row as usize] = None;
+                }
+            }
+        }
+
+        let removed = query
+            .overlay
+            .removed_rows
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        if removed.len() != query.overlay.removed_rows.len() {
+            return Err(Error::input(
+                "Editor overlay repeats a removed-row identity",
+            ));
+        }
+        let mut inserted = std::collections::HashMap::new();
+        let mut children = std::collections::HashMap::<Option<u64>, Vec<u64>>::new();
+        for row in &query.overlay.inserted_rows {
+            if row.id < INSERTED_EDITOR_ROW_ID
+                || row.values.len() != base_columns
+                || inserted.insert(row.id, row).is_some()
+            {
+                return Err(Error::input(
+                    "Editor overlay contains an invalid inserted row",
+                ));
+            }
+            children.entry(row.after_row).or_default().push(row.id);
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_unstable();
+        }
+        for row in &query.overlay.inserted_rows {
+            if row.after_row.is_some_and(|parent| {
+                parent < INSERTED_EDITOR_ROW_ID && parent >= source_rows as u64
+                    || parent >= INSERTED_EDITOR_ROW_ID && !inserted.contains_key(&parent)
+            }) {
+                return Err(Error::input(
+                    "Editor insertion anchor is outside the source project",
+                ));
+            }
+        }
+
+        // Added columns are temporarily present while the query runs so their
+        // values can participate in typed filters and sorting. They are
+        // removed from the returned report; the native editor renders them
+        // from its same validated overlay after loading the page.
+        for added in &query.overlay.added_columns {
+            validate_column_name(&added.name)?;
+            if self.columns.iter().any(|column| column.name == added.name) {
+                return Err(Error::input(
+                    "Added-column name conflicts with the source schema",
+                ));
+            }
+            let mut categories = Vec::new();
+            let default =
+                workspace_editor_scalar(&added.default_value, added.kind, &mut categories)?;
+            if !added.nullable && matches!(default, Scalar::Null) {
+                return Err(Error::input(
+                    "A non-nullable added column requires a default value",
+                ));
+            }
+            self.columns.push(Column {
+                name: added.name.clone(),
+                kind: added.kind,
+                values: vec![default; source_rows],
+                raw_text: vec![None; source_rows],
+                categories,
+                metadata: ColumnMetadata::default(),
+            });
+        }
+
+        let mut edit_added_columns =
+            std::collections::HashMap::<(u64, u64), &WorkspaceEditorValue>::new();
+        for edit in &query.overlay.edits {
+            let Some(suffix) = edit
+                .column
+                .strip_prefix("\u{001f}localwright-added-column:")
+            else {
+                continue;
+            };
+            let column_id = suffix
+                .parse::<u64>()
+                .map_err(|_| Error::input("Editor overlay has an invalid added-column identity"))?;
+            if !added_ids.contains(&column_id)
+                || edit_added_columns
+                    .insert((edit.source_row, column_id), &edit.value)
+                    .is_some()
+            {
+                return Err(Error::input(
+                    "Editor overlay has a duplicate or inactive added-column edit",
+                ));
+            }
+        }
+        for added in &query.overlay.added_columns {
+            let index = self.column_index(&added.name)?;
+            for row in 0..source_rows {
+                if let Some(value) = edit_added_columns.get(&(row as u64, added.id)) {
+                    let column = &mut self.columns[index];
+                    column.values[row] =
+                        workspace_editor_scalar(value, column.kind, &mut column.categories)?;
+                }
+            }
+        }
+
+        let mut insertion_values = std::collections::HashMap::<u64, Vec<Scalar>>::new();
+        for row in &query.overlay.inserted_rows {
+            let mut values = row
+                .values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    workspace_editor_scalar(
+                        value,
+                        self.columns[index].kind,
+                        &mut self.columns[index].categories,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for added in &query.overlay.added_columns {
+                let column_index = self
+                    .columns
+                    .iter()
+                    .position(|column| column.name == added.name)
+                    .ok_or_else(|| Error::input("Added-column query schema is incomplete"))?;
+                let column = &mut self.columns[column_index];
+                values.push(workspace_editor_scalar(
+                    &added.default_value,
+                    column.kind,
+                    &mut column.categories,
+                )?);
+            }
+            insertion_values.insert(row.id, values);
+        }
+        for edit in &query.overlay.edits {
+            if edit.source_row < INSERTED_EDITOR_ROW_ID {
+                continue;
+            }
+            let inserted_values = insertion_values
+                .get_mut(&edit.source_row)
+                .ok_or_else(|| Error::input("Editor overlay references an unknown inserted row"))?;
+            let index = if let Some(suffix) = edit
+                .column
+                .strip_prefix("\u{001f}localwright-added-column:")
+            {
+                let id = suffix
+                    .parse::<u64>()
+                    .map_err(|_| Error::input("Invalid added-column identity"))?;
+                base_columns
+                    + query
+                        .overlay
+                        .added_columns
+                        .iter()
+                        .position(|column| column.id == id)
+                        .ok_or_else(|| {
+                            Error::input("Editor overlay references an inactive added column")
+                        })?
+            } else {
+                self.column_index(&edit.column)?
+            };
+            let kind = self
+                .columns
+                .get(index)
+                .map(|column| column.kind)
+                .ok_or_else(|| Error::input("Editor overlay column is outside the schema"))?;
+            inserted_values[index] =
+                workspace_editor_scalar(&edit.value, kind, &mut self.columns[index].categories)?;
+        }
+
+        let mut order = Vec::<(usize, u64)>::with_capacity(source_rows + inserted.len());
+        let mut visited = std::collections::HashSet::new();
+        fn emit_inserted(
+            id: u64,
+            inserted: &std::collections::HashMap<u64, &WorkspaceEditorInsertedRow>,
+            children: &std::collections::HashMap<Option<u64>, Vec<u64>>,
+            removed: &std::collections::HashSet<u64>,
+            visited: &mut std::collections::HashSet<u64>,
+            order: &mut Vec<(usize, u64)>,
+            source_rows: usize,
+        ) -> Result<()> {
+            if !visited.insert(id) {
+                return Err(Error::input(
+                    "Editor insertion anchors contain a cycle or duplicate identity",
+                ));
+            }
+            if !removed.contains(&id) {
+                let index =
+                    source_rows + inserted.keys().filter(|candidate| **candidate < id).count();
+                order.push((index, id));
+            }
+            if let Some(descendants) = children.get(&Some(id)) {
+                for child in descendants {
+                    emit_inserted(
+                        *child,
+                        inserted,
+                        children,
+                        removed,
+                        visited,
+                        order,
+                        source_rows,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        for source_id in 0..source_rows as u64 {
+            if !removed.contains(&source_id) {
+                order.push((source_id as usize, source_id));
+            }
+            if let Some(descendants) = children.get(&Some(source_id)) {
+                for child in descendants {
+                    emit_inserted(
+                        *child,
+                        &inserted,
+                        &children,
+                        &removed,
+                        &mut visited,
+                        &mut order,
+                        source_rows,
+                    )?;
+                }
+            }
+        }
+        if let Some(roots) = children.get(&None) {
+            for root in roots {
+                emit_inserted(
+                    *root,
+                    &inserted,
+                    &children,
+                    &removed,
+                    &mut visited,
+                    &mut order,
+                    source_rows,
+                )?;
+            }
+        }
+        if visited.len() != inserted.len() {
+            return Err(Error::input(
+                "Editor insertion anchors reference a missing parent or cycle",
+            ));
+        }
+
+        let mut appended = Vec::<Vec<Scalar>>::with_capacity(inserted.len());
+        let mut appended_ids = Vec::<u64>::with_capacity(inserted.len());
+        // Append inserted values in identity order; `order` indexes this
+        // stable append section for inserted rows.
+        let mut insertion_ids = inserted.keys().copied().collect::<Vec<_>>();
+        insertion_ids.sort_unstable();
+        for id in insertion_ids {
+            appended.push(
+                insertion_values
+                    .remove(&id)
+                    .ok_or_else(|| Error::input("Editor insertion values are missing"))?,
+            );
+            appended_ids.push(id);
+        }
+        for column_index in 0..self.columns.len() {
+            for values in &appended {
+                self.columns[column_index]
+                    .values
+                    .push(values[column_index].clone());
+                self.columns[column_index].raw_text.push(None);
+            }
+        }
+        identities.extend(appended_ids);
+        self.rows = identities.len();
+        let mut physical_order = Vec::with_capacity(order.len());
+        let mut ordered_identities = Vec::with_capacity(order.len());
+        for (physical, identity) in order {
+            physical_order.push(physical);
+            ordered_identities.push(identity);
+        }
+        self.reorder_rows(&physical_order, job)?;
+        identities = ordered_identities;
+
+        if !removed.is_empty() {
+            if removed
+                .iter()
+                .any(|id| *id < INSERTED_EDITOR_ROW_ID && *id >= source_rows as u64)
+                || removed
+                    .iter()
+                    .any(|id| *id >= INSERTED_EDITOR_ROW_ID && !inserted.contains_key(id))
+            {
+                return Err(Error::input(
+                    "Editor overlay removes an unknown row identity",
+                ));
+            }
+            let keep = identities
+                .iter()
+                .map(|id| !removed.contains(id))
+                .collect::<Vec<_>>();
+            // Removed inserted rows were omitted above, while their children
+            // remain in their anchor position. Source removals are applied here.
+            if keep.iter().any(|retain| !retain) {
+                self.retain_rows(&keep, job)?;
+                identities = identities
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(id, retain)| retain.then_some(id))
+                    .collect();
+            }
+        }
+
+        if identities.len() != self.rows {
+            return Err(Error::input(
+                "Editor row identities do not match the query table",
+            ));
+        }
+        let identity_name = "__data_studio_editor_row_identity";
+        if self
+            .columns
+            .iter()
+            .any(|column| column.name == identity_name)
+        {
+            return Err(Error::input(
+                "Source uses a reserved editor identity column name",
+            ));
+        }
+        self.columns.push(Column {
+            name: identity_name.to_owned(),
+            kind: ColumnType::UInt64,
+            values: identities.iter().copied().map(Scalar::UInt64).collect(),
+            raw_text: vec![None; identities.len()],
+            categories: Vec::new(),
+            metadata: ColumnMetadata::default(),
+        });
+        let mut report = self.workspace_query_report(query.query, job)?;
+        let object = report
+            .as_object_mut()
+            .ok_or_else(|| Error::input("Unable to construct editor query report"))?;
+        let headers = object
+            .get("headers")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| Error::input("Editor query report has no headers"))?;
+        let identity_index = headers
+            .iter()
+            .position(|header| header.as_str() == Some(identity_name))
+            .ok_or_else(|| Error::input("Editor query lost stable row identities"))?;
+        let mut source_row_indices = Vec::new();
+        let rows = object
+            .get_mut("rows")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| Error::input("Editor query report has no rows"))?;
+        for row in rows {
+            let row = row
+                .as_array_mut()
+                .ok_or_else(|| Error::input("Editor query contains an invalid row"))?;
+            source_row_indices.push(
+                row.get(identity_index)
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| Error::input("Editor query contains an invalid row identity"))?,
+            );
+            row.remove(identity_index);
+        }
+        object
+            .get_mut("headers")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| Error::input("Editor query report has no headers"))?
+            .remove(identity_index);
+        object
+            .get_mut("schema")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| Error::input("Editor query report has no schema"))?
+            .remove(identity_index);
+        for index in (0..base_columns + query.overlay.added_columns.len()).rev() {
+            if index >= base_columns {
+                for row in object
+                    .get_mut("rows")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .ok_or_else(|| Error::input("Editor query report has no rows"))?
+                {
+                    row.as_array_mut()
+                        .ok_or_else(|| Error::input("Editor query contains an invalid row"))?
+                        .remove(index);
+                }
+                object
+                    .get_mut("headers")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .ok_or_else(|| Error::input("Editor query report has no headers"))?
+                    .remove(index);
+                object
+                    .get_mut("schema")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .ok_or_else(|| Error::input("Editor query report has no schema"))?
+                    .remove(index);
+            }
+        }
+        object.insert(
+            "source_row_indices".into(),
+            serde_json::json!(source_row_indices),
+        );
+        object.insert("source_rows".into(), serde_json::json!(source_rows));
+        object.insert(
+            "editor_overlay_applied".into(),
+            serde_json::Value::Bool(true),
+        );
+        Ok(report)
+    }
+
+    fn workspace_query_report_with_identities(
+        &mut self,
+        query: WorkspaceQuery,
+        identities: Vec<u64>,
+        job: &Job,
+    ) -> Result<serde_json::Value> {
+        if identities.len() != self.rows {
+            return Err(Error::input("Source row identities do not match the table"));
+        }
         let mut identity_name = "__data_studio_source_row_identity".to_owned();
         while self
             .columns
@@ -10237,17 +10871,10 @@ impl TypedTable {
         {
             identity_name.push('_');
         }
-        let identities = (0..self.rows)
-            .map(|row| {
-                u64::try_from(row)
-                    .map(Scalar::UInt64)
-                    .map_err(|_| Error::new(ErrorKind::Limit, "Source row identity overflow"))
-            })
-            .collect::<Result<Vec<_>>>()?;
         self.columns.push(Column {
             name: identity_name.clone(),
             kind: ColumnType::UInt64,
-            values: identities,
+            values: identities.into_iter().map(Scalar::UInt64).collect(),
             raw_text: vec![None; self.rows],
             categories: Vec::new(),
             metadata: ColumnMetadata::default(),
@@ -11240,6 +11867,121 @@ mod tests {
         assert_eq!(page["schema"][1]["label"], "Amount");
         assert_eq!(page["schema"][1]["unit"], "kg");
         assert_eq!(page["schema"][1]["missing_scope"], "current_page");
+    }
+
+    #[test]
+    fn editor_query_filters_and_sorts_pending_edits_inserts_and_added_columns() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.csv");
+        let parquet = directory.path().join("source.parquet");
+        std::fs::write(
+            &source,
+            "id,score,label\n18446744073709551615,10,alpha\n2,20,beta\n3,30,gamma\n",
+        )
+        .unwrap();
+        TypedTable::stream_import_delimited_to_parquet(
+            &source,
+            b',',
+            &parquet,
+            r#"{"overrides":{"id":"uint64","score":"int64","label":"categorical"}}"#,
+            &Job::new(),
+        )
+        .unwrap();
+        let source_bytes = std::fs::read(&parquet).unwrap();
+        let mut table =
+            TypedTable::from_path(&parquet, None, SchemaRequest::default(), &Job::new()).unwrap();
+        let inserted = INSERTED_EDITOR_ROW_ID + 1;
+        let nested = INSERTED_EDITOR_ROW_ID + 2;
+        let added_key = "\u{001f}localwright-added-column:7";
+        let request: WorkspaceEditorQueryRequest = serde_json::from_value(json!({
+            "query": {
+                "offset": 0,
+                "limit": 100,
+                "filters": [{"column":"tag","comparison":"eq","value":"yes"}],
+                "sort": {"column":"score","descending":true}
+            },
+            "overlay": {
+                "edits": [
+                    {"source_row":0,"column":"score","value":{"type":"int64","value":40}},
+                    {"source_row":0,"column":added_key,"value":{"type":"text","value":"yes"}},
+                    {"source_row":inserted,"column":added_key,"value":{"type":"text","value":"yes"}},
+                    {"source_row":nested,"column":added_key,"value":{"type":"text","value":"yes"}}
+                ],
+                "inserted_rows": [
+                    {"id":inserted,"after_row":1,"values":[
+                        {"type":"u_int64","value":4},
+                        {"type":"int64","value":35},
+                        {"type":"text","value":"delta"}
+                    ]},
+                    {"id":nested,"after_row":inserted,"values":[
+                        {"type":"u_int64","value":5},
+                        {"type":"int64","value":37},
+                        {"type":"text","value":"nested"}
+                    ]}
+                ],
+                "removed_rows": [1],
+                "added_columns": [{
+                    "id":7,"name":"tag","kind":"string","nullable":false,
+                    "default_value":{"type":"text","value":"no"}
+                }]
+            }
+        }))
+        .unwrap();
+        let report = table
+            .workspace_editor_query_report(request, &Job::new())
+            .unwrap();
+        assert_eq!(report["headers"], json!(["id", "score", "label"]));
+        assert_eq!(report["source_rows"], 3);
+        assert_eq!(report["total_rows"], 3);
+        assert_eq!(report["source_row_indices"], json!([0, nested, inserted]));
+        assert_eq!(report["rows"][0][0], json!(u64::MAX));
+        assert_eq!(report["rows"][0][1], json!(40));
+        assert_eq!(report["rows"][1][1], json!(37));
+        assert_eq!(report["rows"][2][1], json!(35));
+        assert_eq!(report["editor_overlay_applied"], true);
+        assert_eq!(std::fs::read(&parquet).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn editor_query_rejects_duplicate_identities_and_insertion_cycles() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.csv");
+        let parquet = directory.path().join("source.parquet");
+        std::fs::write(&source, "id\n1\n").unwrap();
+        TypedTable::stream_import_delimited_to_parquet(&source, b',', &parquet, "", &Job::new())
+            .unwrap();
+        let request: WorkspaceEditorQueryRequest = serde_json::from_value(json!({
+            "query": {},
+            "overlay": {
+                "inserted_rows": [
+                    {"id":INSERTED_EDITOR_ROW_ID + 1,"after_row":INSERTED_EDITOR_ROW_ID + 2,"values":[{"type":"int64","value":2}]},
+                    {"id":INSERTED_EDITOR_ROW_ID + 2,"after_row":INSERTED_EDITOR_ROW_ID + 1,"values":[{"type":"int64","value":3}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut table =
+            TypedTable::from_path(&parquet, None, SchemaRequest::default(), &Job::new()).unwrap();
+        assert!(table
+            .workspace_editor_query_report(request, &Job::new())
+            .is_err());
+
+        let duplicate_id = INSERTED_EDITOR_ROW_ID + 9;
+        let duplicate: WorkspaceEditorQueryRequest = serde_json::from_value(json!({
+            "query": {},
+            "overlay": {
+                "inserted_rows": [
+                    {"id":duplicate_id,"after_row":null,"values":[{"type":"int64","value":2}]},
+                    {"id":duplicate_id,"after_row":null,"values":[{"type":"int64","value":3}]}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut table =
+            TypedTable::from_path(&parquet, None, SchemaRequest::default(), &Job::new()).unwrap();
+        assert!(table
+            .workspace_editor_query_report(duplicate, &Job::new())
+            .is_err());
     }
 
     #[test]
