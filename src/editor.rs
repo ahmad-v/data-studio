@@ -1396,7 +1396,8 @@ impl Editor {
             },
             Message::Export => {
                 if self.overlay.values.is_empty() && self.column_renames.is_empty() {
-                    self.status = "Apply a validated edit or rename a column before exporting.".into();
+                    self.status =
+                        "Apply a validated edit or rename a column before exporting.".into();
                     return Task::none();
                 }
                 if self.export_job.is_some() {
@@ -1679,12 +1680,17 @@ impl Editor {
                     .on_submit(Message::RenameColumn)
                     .width(Length::Fixed(260.0)),
                 button("Rename column").on_press(Message::RenameColumn),
-                text("Rename applies to exported copies; source and cell identities are unchanged.").size(12),
+                text(
+                    "Rename applies to exported copies; source and cell identities are unchanged."
+                )
+                .size(12),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
         } else {
-            row![text("Select a cell to rename its column in the exported copy.")]
+            row![text(
+                "Select a cell to rename its column in the exported copy."
+            )]
         };
         let export = row![
             text_input("New Parquet output path", &self.destination)
@@ -1988,7 +1994,10 @@ mod tests {
         let _ = editor.update(Message::Select(0, 2));
         let _ = editor.update(Message::RenameDraft("category_label".into()));
         let _ = editor.update(Message::RenameColumn);
-        assert_eq!(editor.column_renames.get("label").map(String::as_str), Some("category_label"));
+        assert_eq!(
+            editor.column_renames.get("label").map(String::as_str),
+            Some("category_label")
+        );
         editor.save_project().unwrap();
         let mut restored = Editor::new(source.clone()).unwrap();
         let restored_query = restored.active_query.clone();
@@ -2044,8 +2053,14 @@ mod tests {
         assert_eq!(output_schema.field(0), source_schema.field(0));
         assert_eq!(output_schema.field(1), source_schema.field(1));
         assert_eq!(output_schema.field(2).name(), "category_label");
-        assert_eq!(output_schema.field(2).data_type(), source_schema.field(2).data_type());
-        assert_eq!(output_schema.field(2).metadata(), source_schema.field(2).metadata());
+        assert_eq!(
+            output_schema.field(2).data_type(),
+            source_schema.field(2).data_type()
+        );
+        assert_eq!(
+            output_schema.field(2).metadata(),
+            source_schema.field(2).metadata()
+        );
         assert_eq!(output_schema.field(3), source_schema.field(3));
         assert_eq!(output_schema.field(4), source_schema.field(4));
         assert_eq!(output_schema.field(5), source_schema.field(5));
