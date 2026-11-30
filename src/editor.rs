@@ -4542,7 +4542,7 @@ mod tests {
             .unwrap();
         assert_eq!(tags.value(0), "baseline");
         assert_eq!(tags.value(1), "");
-        assert_eq!(exported.schema().field(3).is_nullable(), true);
+        assert!(exported.schema().field(3).is_nullable());
         assert_eq!(exported.num_rows(), 3);
         assert_eq!(
             exported
