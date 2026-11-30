@@ -18,7 +18,7 @@ use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -68,6 +68,10 @@ struct SchemaDelta {
     source_column: String,
     before: Option<String>,
     after: Option<String>,
+    #[serde(default)]
+    before_removed: bool,
+    #[serde(default)]
+    after_removed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -234,6 +238,8 @@ struct EditorProject {
     column_rename_undo: Vec<SchemaDelta>,
     #[serde(default)]
     column_rename_redo: Vec<SchemaDelta>,
+    #[serde(default)]
+    removed_columns: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -399,6 +405,7 @@ enum Message {
     Destination(String),
     RenameDraft(String),
     RenameColumn,
+    ToggleColumnRemoved,
     UndoRename,
     RedoRename,
     FilterColumn(String),
@@ -439,6 +446,7 @@ struct Editor {
     column_renames: BTreeMap<String, String>,
     column_rename_undo: Vec<SchemaDelta>,
     column_rename_redo: Vec<SchemaDelta>,
+    removed_columns: BTreeSet<String>,
     saved_source_size: u64,
     saved_source_modified_nanos: Option<u128>,
     export_job: Option<localwright_core::Job>,
@@ -982,9 +990,28 @@ fn validate_column_renames(
     Ok(output)
 }
 
+fn validate_column_schema(
+    headers: &[String],
+    renames: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let names = validate_column_renames(headers, renames)?;
+    if removed.iter().any(|name| !headers.contains(name))
+        || headers
+            .iter()
+            .filter(|name| !removed.contains(*name))
+            .count()
+            == 0
+    {
+        return Err("schema must retain at least one source column".into());
+    }
+    Ok(names)
+}
+
 fn validate_column_rename_history(
     headers: &[String],
     current: &BTreeMap<String, String>,
+    current_removed: &BTreeSet<String>,
     undo: &[SchemaDelta],
     redo: &[SchemaDelta],
 ) -> Result<(), String> {
@@ -993,7 +1020,7 @@ fn validate_column_rename_history(
     }
     for delta in undo.iter().chain(redo) {
         if !headers.contains(&delta.source_column)
-            || delta.before == delta.after
+            || (delta.before == delta.after && delta.before_removed == delta.after_removed)
             || [&delta.before, &delta.after]
                 .into_iter()
                 .flatten()
@@ -1005,24 +1032,53 @@ fn validate_column_rename_history(
         }
     }
     let mut undo_state = current.clone();
+    let mut undo_removed = current_removed.clone();
     for delta in undo.iter().rev() {
-        apply_column_rename(
+        apply_schema_delta(
             &mut undo_state,
+            &mut undo_removed,
             delta,
             delta.after.as_deref(),
             delta.before.as_deref(),
+            delta.after_removed,
+            delta.before_removed,
         )?;
-        validate_column_renames(headers, &undo_state)?;
+        validate_column_schema(headers, &undo_state, &undo_removed)?;
     }
     let mut redo_state = current.clone();
+    let mut redo_removed = current_removed.clone();
     for delta in redo.iter().rev() {
-        apply_column_rename(
+        apply_schema_delta(
             &mut redo_state,
+            &mut redo_removed,
             delta,
             delta.before.as_deref(),
             delta.after.as_deref(),
+            delta.before_removed,
+            delta.after_removed,
         )?;
-        validate_column_renames(headers, &redo_state)?;
+        validate_column_schema(headers, &redo_state, &redo_removed)?;
+    }
+    Ok(())
+}
+
+fn apply_schema_delta(
+    renames: &mut BTreeMap<String, String>,
+    removed: &mut BTreeSet<String>,
+    delta: &SchemaDelta,
+    expected_name: Option<&str>,
+    name: Option<&str>,
+    expected_removed: bool,
+    is_removed: bool,
+) -> Result<(), String> {
+    if removed.contains(&delta.source_column) != expected_removed {
+        return Err("schema history does not match the current project".into());
+    }
+    apply_column_rename(renames, delta, expected_name, name)?;
+    if is_removed {
+        removed.insert(delta.source_column.clone());
+    } else {
+        removed.remove(&delta.source_column);
     }
     Ok(())
 }
@@ -1053,6 +1109,28 @@ fn export_edited_copy_with_names(
     fingerprint: SourceFingerprint,
     overlay: &EditOverlay,
     column_renames: &BTreeMap<String, String>,
+    job: &localwright_core::Job,
+    progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    export_edited_copy_with_schema(
+        source,
+        output,
+        fingerprint,
+        overlay,
+        column_renames,
+        &BTreeSet::new(),
+        job,
+        progress,
+    )
+}
+
+fn export_edited_copy_with_schema(
+    source: &Path,
+    output: &Path,
+    fingerprint: SourceFingerprint,
+    overlay: &EditOverlay,
+    column_renames: &BTreeMap<String, String>,
+    removed_columns: &BTreeSet<String>,
     job: &localwright_core::Job,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
@@ -1088,21 +1166,23 @@ fn export_edited_copy_with_names(
         .iter()
         .map(|field| field.name().clone())
         .collect::<Vec<_>>();
-    let output_names = validate_column_renames(&headers, column_renames)?;
+    let output_names = validate_column_schema(&headers, column_renames, removed_columns)?;
+    let output_indices = (0..headers.len())
+        .filter(|index| !removed_columns.contains(&headers[*index]))
+        .collect::<Vec<_>>();
     if overlay.values.keys().any(|address| {
         address.source_row >= total_rows as u64 || !headers.contains(&address.column)
     }) {
         return Err("edit overlay contains a row or column outside this source".into());
     }
-    let output_fields = input_schema
-        .fields()
+    let output_fields = output_indices
         .iter()
-        .zip(&types)
-        .enumerate()
-        .map(|(index, (field, kind))| {
+        .map(|index| {
+            let field = input_schema.field(*index);
+            let kind = &types[*index];
             let target = arrow_editor_type(kind, field.data_type())?;
             Ok::<Field, String>(
-                Field::new(&output_names[index], target, field.is_nullable())
+                Field::new(&output_names[*index], target, field.is_nullable())
                     .with_metadata(field.metadata().clone()),
             )
         })
@@ -1129,15 +1209,15 @@ fn export_edited_copy_with_names(
     for batch in reader {
         job.check().map_err(|error| error.to_string())?;
         let batch = batch.map_err(|error| error.to_string())?;
-        let mut arrays = Vec::with_capacity(headers.len());
-        for index in 0..headers.len() {
+        let mut arrays = Vec::with_capacity(output_indices.len());
+        for index in &output_indices {
             arrays.push(write_edited_column(
-                &batch.column(index).clone(),
-                types[index],
-                &headers[index],
+                &batch.column(*index).clone(),
+                types[*index],
+                &headers[*index],
                 source_offset as u64,
                 overlay,
-                input_schema.field(index).is_nullable(),
+                input_schema.field(*index).is_nullable(),
             )?);
         }
         let transformed = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
@@ -1299,6 +1379,10 @@ impl Editor {
             .as_ref()
             .map(|project| project.column_rename_redo.clone())
             .unwrap_or_default();
+        let removed_columns = pending_project
+            .as_ref()
+            .map(|project| project.removed_columns.clone())
+            .unwrap_or_default();
         Ok(Self {
             source,
             page,
@@ -1316,6 +1400,7 @@ impl Editor {
             column_renames,
             column_rename_undo,
             column_rename_redo,
+            removed_columns,
             saved_source_size: metadata.len(),
             saved_source_modified_nanos: modified,
             export_job: None,
@@ -1390,20 +1475,32 @@ impl Editor {
                                 source_column: source_name.clone(),
                                 before,
                                 after: after.clone(),
+                                before_removed: self.removed_columns.contains(&source_name),
+                                after_removed: self.removed_columns.contains(&source_name),
                             };
                             let mut candidate = self.column_renames.clone();
-                            let result = apply_column_rename(
+                            let mut candidate_removed = self.removed_columns.clone();
+                            let result = apply_schema_delta(
                                 &mut candidate,
+                                &mut candidate_removed,
                                 &delta,
                                 delta.before.as_deref(),
                                 delta.after.as_deref(),
+                                delta.before_removed,
+                                delta.after_removed,
                             )
                             .and_then(|()| {
-                                validate_column_renames(&self.page.headers, &candidate).map(|_| ())
+                                validate_column_schema(
+                                    &self.page.headers,
+                                    &candidate,
+                                    &candidate_removed,
+                                )
+                                .map(|_| ())
                             });
                             match result {
                                 Ok(()) => {
                                     self.column_renames = candidate;
+                                    self.removed_columns = candidate_removed;
                                     self.column_rename_undo.push(delta);
                                     if self.column_rename_undo.len() > MAX_UNDO {
                                         self.column_rename_undo.remove(0);
@@ -1422,23 +1519,74 @@ impl Editor {
                     }
                 }
             }
-            Message::UndoRename => {
-                if let Some(delta) = self.column_rename_undo.pop() {
+            Message::ToggleColumnRemoved => {
+                if let Some((_, column)) = self.selected {
+                    let source_name = self.page.headers[column].clone();
+                    let before_removed = self.removed_columns.contains(&source_name);
+                    let delta = SchemaDelta {
+                        source_column: source_name.clone(),
+                        before: self.column_renames.get(&source_name).cloned(),
+                        after: self.column_renames.get(&source_name).cloned(),
+                        before_removed,
+                        after_removed: !before_removed,
+                    };
                     let mut candidate = self.column_renames.clone();
-                    let result = apply_column_rename(
+                    let mut candidate_removed = self.removed_columns.clone();
+                    let result = apply_schema_delta(
                         &mut candidate,
+                        &mut candidate_removed,
                         &delta,
-                        delta.after.as_deref(),
                         delta.before.as_deref(),
+                        delta.after.as_deref(),
+                        delta.before_removed,
+                        delta.after_removed,
                     )
                     .and_then(|()| {
-                        validate_column_renames(&self.page.headers, &candidate).map(|_| ())
+                        validate_column_schema(&self.page.headers, &candidate, &candidate_removed)
+                            .map(|_| ())
                     });
                     match result {
                         Ok(()) => {
                             self.column_renames = candidate;
+                            self.removed_columns = candidate_removed;
+                            self.column_rename_undo.push(delta);
+                            if self.column_rename_undo.len() > MAX_UNDO {
+                                self.column_rename_undo.remove(0);
+                            }
+                            self.column_rename_redo.clear();
+                            self.status = if self.removed_columns.contains(&source_name) {
+                                format!("Column {source_name:?} is excluded from new exports; the source is unchanged.")
+                            } else {
+                                format!("Column {source_name:?} is included in new exports again.")
+                            };
+                        }
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::UndoRename => {
+                if let Some(delta) = self.column_rename_undo.pop() {
+                    let mut candidate = self.column_renames.clone();
+                    let mut candidate_removed = self.removed_columns.clone();
+                    let result = apply_schema_delta(
+                        &mut candidate,
+                        &mut candidate_removed,
+                        &delta,
+                        delta.after.as_deref(),
+                        delta.before.as_deref(),
+                        delta.after_removed,
+                        delta.before_removed,
+                    )
+                    .and_then(|()| {
+                        validate_column_schema(&self.page.headers, &candidate, &candidate_removed)
+                            .map(|_| ())
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.column_renames = candidate;
+                            self.removed_columns = candidate_removed;
                             self.column_rename_redo.push(delta);
-                            self.status = "Last schema rename undone.".into();
+                            self.status = "Last schema change undone.".into();
                         }
                         Err(error) => {
                             self.column_rename_undo.push(delta);
@@ -1450,18 +1598,24 @@ impl Editor {
             Message::RedoRename => {
                 if let Some(delta) = self.column_rename_redo.pop() {
                     let mut candidate = self.column_renames.clone();
-                    let result = apply_column_rename(
+                    let mut candidate_removed = self.removed_columns.clone();
+                    let result = apply_schema_delta(
                         &mut candidate,
+                        &mut candidate_removed,
                         &delta,
                         delta.before.as_deref(),
                         delta.after.as_deref(),
+                        delta.before_removed,
+                        delta.after_removed,
                     )
                     .and_then(|()| {
-                        validate_column_renames(&self.page.headers, &candidate).map(|_| ())
+                        validate_column_schema(&self.page.headers, &candidate, &candidate_removed)
+                            .map(|_| ())
                     });
                     match result {
                         Ok(()) => {
                             self.column_renames = candidate;
+                            self.removed_columns = candidate_removed;
                             self.column_rename_undo.push(delta);
                             self.status = "Schema rename restored.".into();
                         }
@@ -1567,7 +1721,10 @@ impl Editor {
                 Err(error) => self.status = format!("Could not save edit project: {error}"),
             },
             Message::Export => {
-                if self.overlay.values.is_empty() && self.column_renames.is_empty() {
+                if self.overlay.values.is_empty()
+                    && self.column_renames.is_empty()
+                    && self.removed_columns.is_empty()
+                {
                     self.status =
                         "Apply a validated edit or rename a column before exporting.".into();
                     return Task::none();
@@ -1583,6 +1740,7 @@ impl Editor {
                 };
                 let overlay = self.overlay.clone();
                 let column_renames = self.column_renames.clone();
+                let removed_columns = self.removed_columns.clone();
                 let job = localwright_core::Job::new();
                 self.export_job = Some(job.clone());
                 let worker_job = job.clone();
@@ -1590,12 +1748,13 @@ impl Editor {
                 let spawned = std::thread::Builder::new()
                     .name("data-studio-edit-export".into())
                     .spawn(move || {
-                        let result = export_edited_copy_with_names(
+                        let result = export_edited_copy_with_schema(
                             &source,
                             &output,
                             fingerprint,
                             &overlay,
                             &column_renames,
+                            &removed_columns,
                             &worker_job,
                             |done, total| {
                                 let _ = sender.unbounded_send(Message::ExportProgress(done, total));
@@ -1642,16 +1801,22 @@ impl Editor {
                         project_status =
                             Some("Saved edit project schema does not match the source.".into());
                     } else {
-                        match validate_column_renames(&page.headers, &project.column_renames) {
+                        match validate_column_schema(
+                            &page.headers,
+                            &project.column_renames,
+                            &project.removed_columns,
+                        ) {
                             Ok(_) => {
                                 match validate_column_rename_history(
                                     &page.headers,
                                     &project.column_renames,
+                                    &project.removed_columns,
                                     &project.column_rename_undo,
                                     &project.column_rename_redo,
                                 ) {
                                     Ok(()) => {
                                         self.column_renames = project.column_renames;
+                                        self.removed_columns = project.removed_columns;
                                         self.column_rename_undo = project.column_rename_undo;
                                         self.column_rename_redo = project.column_rename_redo;
                                     }
@@ -1664,6 +1829,7 @@ impl Editor {
                             }
                             Err(error) => {
                                 self.column_renames.clear();
+                                self.removed_columns.clear();
                                 self.column_rename_undo.clear();
                                 self.column_rename_redo.clear();
                                 project_status = Some(error);
@@ -1727,6 +1893,7 @@ impl Editor {
             column_renames: self.column_renames.clone(),
             column_rename_undo: self.column_rename_undo.clone(),
             column_rename_redo: self.column_rename_redo.clone(),
+            removed_columns: self.removed_columns.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
@@ -1815,6 +1982,11 @@ impl Editor {
                 .column_renames
                 .get(name)
                 .map_or(name.as_str(), String::as_str);
+            let display_name = if self.removed_columns.contains(name) {
+                format!("{display_name} (excluded)")
+            } else {
+                display_name.to_owned()
+            };
             header = header.push(
                 container(column![text(display_name).size(14), text(kind).size(11)])
                     .width(Length::Fixed(180.0)),
@@ -1869,26 +2041,33 @@ impl Editor {
         } else {
             row![text("Select a cell to edit. Empty text remains distinct from null; use Set null for a nullable cell.")]
         };
-        let schema_editor = if let Some((_, column)) = self.selected {
-            row![
+        let schema_editor =
+            if let Some((_, column)) = self.selected {
+                row![
                 text(format!("Source column: {}", self.page.headers[column])),
                 text_input("Output column name", &self.rename_draft)
                     .on_input(Message::RenameDraft)
                     .on_submit(Message::RenameColumn)
                     .width(Length::Fixed(260.0)),
                 button("Rename column").on_press(Message::RenameColumn),
+                button(if self.removed_columns.contains(&self.page.headers[column]) {
+                    "Restore column"
+                } else {
+                    "Exclude column"
+                })
+                .on_press(Message::ToggleColumnRemoved),
                 text(
                     "Rename applies to exported copies; source and cell identities are unchanged."
                 )
                 .size(12),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-        } else {
-            row![text(
-                "Select a cell to rename its column in the exported copy."
-            )]
-        };
+                .spacing(8)
+                .align_y(Alignment::Center)
+            } else {
+                row![text(
+                    "Select a cell to rename its column in the exported copy."
+                )]
+            };
         let export = row![
             text_input("New Parquet output path", &self.destination)
                 .on_input(Message::Destination)
@@ -2015,16 +2194,21 @@ mod tests {
             source_column: "measure".into(),
             before: None,
             after: Some("response".into()),
+            before_removed: false,
+            after_removed: false,
         };
         let second = SchemaDelta {
             source_column: "measure".into(),
             before: Some("response".into()),
             after: Some("outcome".into()),
+            before_removed: false,
+            after_removed: false,
         };
         let current = BTreeMap::from([("measure".into(), "outcome".into())]);
         assert!(validate_column_rename_history(
             &headers,
             &current,
+            &BTreeSet::new(),
             &[first.clone(), second.clone()],
             &[]
         )
@@ -2033,13 +2217,19 @@ mod tests {
         assert!(validate_column_rename_history(
             &headers,
             &undone,
+            &BTreeSet::new(),
             std::slice::from_ref(&first),
             std::slice::from_ref(&second)
         )
         .is_ok());
-        assert!(
-            validate_column_rename_history(&headers, &BTreeMap::new(), &[second], &[]).is_err()
-        );
+        assert!(validate_column_rename_history(
+            &headers,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &[second],
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
@@ -2239,6 +2429,13 @@ mod tests {
             editor.column_renames.get("label").map(String::as_str),
             Some("category_label")
         );
+        let _ = editor.update(Message::Select(0, 3));
+        let _ = editor.update(Message::ToggleColumnRemoved);
+        assert!(editor.removed_columns.contains("void"));
+        let _ = editor.update(Message::UndoRename);
+        assert!(!editor.removed_columns.contains("void"));
+        let _ = editor.update(Message::RedoRename);
+        assert!(editor.removed_columns.contains("void"));
         editor.save_project().unwrap();
         let mut restored = Editor::new(source.clone()).unwrap();
         let restored_query = restored.active_query.clone();
@@ -2253,7 +2450,8 @@ mod tests {
             restored.column_renames.get("label").map(String::as_str),
             Some("category_label")
         );
-        assert_eq!(restored.column_rename_undo.len(), 1);
+        assert!(restored.removed_columns.contains("void"));
+        assert_eq!(restored.column_rename_undo.len(), 2);
         let _ = restored.update(Message::UndoRename);
         assert!(!restored.column_renames.contains_key("label"));
         let _ = restored.update(Message::RedoRename);
@@ -2263,7 +2461,7 @@ mod tests {
         );
         assert!(restored.page.rows[1][2].is_null());
 
-        export_edited_copy_with_names(
+        export_edited_copy_with_schema(
             &source,
             &output,
             SourceFingerprint {
@@ -2272,6 +2470,7 @@ mod tests {
             },
             &editor.overlay,
             &editor.column_renames,
+            &editor.removed_columns,
             &localwright_core::Job::new(),
             |_, _| {},
         )
@@ -2282,13 +2481,12 @@ mod tests {
         assert_eq!(exported.rows[0][0].as_u64(), Some(1));
         assert_eq!(exported.rows[0][2].as_str(), Some(""));
         assert_eq!(exported.rows[1][2], Value::Null);
-        assert!(exported.rows.iter().all(|row| row[3].is_null()));
+        assert!(!exported.headers.contains(&"void".to_owned()));
         assert_eq!(exported.types[2], "categorical");
-        assert_eq!(exported.types[3], "null");
-        assert_eq!(exported.rows[0][4].as_str(), Some("2024-02-29"));
-        assert_eq!(exported.rows[0][5].as_str(), Some("12:34:56.123456789"));
+        assert_eq!(exported.rows[0][3].as_str(), Some("2024-02-29"));
+        assert_eq!(exported.rows[0][4].as_str(), Some("12:34:56.123456789"));
         assert_eq!(
-            exported.rows[0][6].as_str(),
+            exported.rows[0][5].as_str(),
             Some("2024-02-29T12:34:56.123456789")
         );
         let source_schema =
@@ -2312,18 +2510,17 @@ mod tests {
             output_schema.field(2).metadata(),
             source_schema.field(2).metadata()
         );
-        assert_eq!(output_schema.field(3), source_schema.field(3));
-        assert_eq!(output_schema.field(4), source_schema.field(4));
-        assert_eq!(output_schema.field(5), source_schema.field(5));
-        assert_eq!(output_schema.field(6), source_schema.field(6));
+        assert_eq!(output_schema.field(3), source_schema.field(4));
+        assert_eq!(output_schema.field(4), source_schema.field(5));
+        assert_eq!(output_schema.field(5), source_schema.field(6));
         assert_eq!(output_schema.metadata(), source_schema.metadata());
-        assert_eq!(output_schema.field(4).data_type(), &DataType::Date32);
+        assert_eq!(output_schema.field(3).data_type(), &DataType::Date32);
         assert_eq!(
-            output_schema.field(5).data_type(),
+            output_schema.field(4).data_type(),
             &DataType::Time64(TimeUnit::Nanosecond)
         );
         assert_eq!(
-            output_schema.field(6).data_type(),
+            output_schema.field(5).data_type(),
             &DataType::Timestamp(TimeUnit::Nanosecond, None)
         );
         let mut invalid_null_overlay = EditOverlay::default();
