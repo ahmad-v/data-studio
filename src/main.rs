@@ -3,6 +3,8 @@
 #[cfg(feature = "gui")]
 mod editor;
 #[cfg(feature = "gui")]
+mod figure_config;
+#[cfg(feature = "gui")]
 mod pipeline_editor;
 
 #[cfg(feature = "gui")]
@@ -815,6 +817,18 @@ fn main() {
         }
         let path = (args.len() == 2).then(|| std::path::PathBuf::from(args.remove(1)));
         if let Err(error) = pipeline_editor::run(path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(feature = "gui")]
+    if args.first().map(String::as_str) == Some("--configure-figure") {
+        if args.len() != 1 {
+            eprintln!("Usage: data-studio --configure-figure");
+            std::process::exit(2);
+        }
+        if let Err(error) = figure_config::run() {
             eprintln!("{error}");
             std::process::exit(1);
         }

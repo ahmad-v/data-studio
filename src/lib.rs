@@ -1725,8 +1725,9 @@ fn export_colored_scatter_figure(
     let y_index = column(table, &request.y)?;
     let value_index = column(table, &request.value)?;
     let mut points = Vec::new();
-    for row in &table.rows {
+    for (row_index, row) in table.rows.iter().enumerate() {
         job.check()?;
+        job.progress((row_index + 1) as u64, table.rows.len() as u64);
         let (Some(x), Some(y), Some(value)) = (
             numeric_value(&row[x_index])?,
             numeric_value(&row[y_index])?,

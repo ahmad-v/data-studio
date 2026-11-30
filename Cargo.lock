@@ -907,6 +907,7 @@ dependencies = [
  "localwright-ui",
  "parquet",
  "quick-xml 0.42.0",
+ "rfd",
  "rusqlite",
  "serde",
  "serde_json",

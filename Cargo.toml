@@ -26,10 +26,11 @@ rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled
 tempfile = "=3.19.1"
 iced = { version = "=0.13.1", default-features = false, features = ["tiny-skia", "fira-sans"], optional = true }
 futures = { version = "=0.3.31", optional = true }
+rfd = { version = "=0.15.4", default-features = false, features = ["async-std", "xdg-portal"], optional = true }
 
 
 [features]
 default = ["gui"]
-gui = ["dep:localwright-ui", "dep:iced", "dep:futures"]
+gui = ["dep:localwright-ui", "dep:iced", "dep:futures", "dep:rfd"]
 
 [dev-dependencies]
