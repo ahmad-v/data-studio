@@ -1,0 +1,1746 @@
+//! Bounded, source-preserving native editor for typed Parquet tables.
+//!
+//! Cell changes live in a versioned sidecar project keyed by source row ordinal
+//! and column name. This lets the editor work on one 100-row page at a time
+//! without loading the source dataset just to change a cell.
+
+use arrow_array::{
+    types::Int32Type, Array, ArrayRef, BooleanArray, Date32Array, DictionaryArray, Float64Array,
+    Int32Array, Int64Array, StringArray, Time64NanosecondArray, TimestampNanosecondArray,
+    UInt64Array,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use iced::{
+    widget::{button, column, container, row, scrollable, text, text_input},
+    Alignment, Element, Length, Task,
+};
+use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowWriter};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::UNIX_EPOCH,
+};
+
+const PAGE_ROWS: usize = 30;
+const MAX_UNDO: usize = 100;
+const MAX_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EDIT_CELLS: usize = 50_000;
+const MAX_EDIT_OVERLAY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CELL_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct CellAddress {
+    source_row: u64,
+    column: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+enum EditedValue {
+    Null,
+    Boolean(bool),
+    Int64(i64),
+    UInt64(u64),
+    Float64(String),
+    Text(String),
+    Temporal(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct EditEntry {
+    address: CellAddress,
+    value: EditedValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct EditDelta {
+    address: CellAddress,
+    before: Option<EditedValue>,
+    after: Option<EditedValue>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct EditOverlay {
+    values: BTreeMap<CellAddress, EditedValue>,
+    undo: Vec<EditDelta>,
+    redo: Vec<EditDelta>,
+    estimated_bytes: usize,
+}
+
+impl EditOverlay {
+    fn get(&self, address: &CellAddress) -> Option<&EditedValue> {
+        self.values.get(address)
+    }
+
+    fn set(&mut self, address: CellAddress, value: EditedValue) -> Result<(), String> {
+        let before = self.values.get(&address).cloned();
+        if before.as_ref() == Some(&value) {
+            return Ok(());
+        }
+        let prior_bytes = before
+            .as_ref()
+            .map_or(0, |value| estimate_entry(&address, value));
+        let new_bytes = estimate_entry(&address, &value);
+        if new_bytes
+            > MAX_CELL_BYTES
+                .saturating_add(address.column.len())
+                .saturating_add(32)
+        {
+            return Err("edited cell exceeds the 64 KiB limit".into());
+        }
+        let projected = self
+            .estimated_bytes
+            .saturating_sub(prior_bytes)
+            .saturating_add(new_bytes);
+        if projected > MAX_EDIT_OVERLAY_BYTES
+            || (before.is_none() && self.values.len() >= MAX_EDIT_CELLS)
+        {
+            return Err("edit overlay is limited to 50,000 cells and 8 MiB".into());
+        }
+        self.values.insert(address.clone(), value.clone());
+        self.estimated_bytes = projected;
+        self.undo.push(EditDelta {
+            address,
+            before,
+            after: Some(value),
+        });
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        Ok(())
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(delta) = self.undo.pop() else {
+            return false;
+        };
+        self.put(delta.address.clone(), delta.before.clone());
+        self.redo.push(delta);
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(delta) = self.redo.pop() else {
+            return false;
+        };
+        self.put(delta.address.clone(), delta.after.clone());
+        self.undo.push(delta);
+        true
+    }
+
+    fn entries(&self) -> Vec<EditEntry> {
+        self.values
+            .iter()
+            .map(|(address, value)| EditEntry {
+                address: address.clone(),
+                value: value.clone(),
+            })
+            .collect()
+    }
+
+    fn put(&mut self, address: CellAddress, value: Option<EditedValue>) {
+        if let Some(old) = self.values.remove(&address) {
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_sub(estimate_entry(&address, &old));
+        }
+        if let Some(value) = value {
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_add(estimate_entry(&address, &value));
+            self.values.insert(address, value);
+        }
+    }
+
+    fn restore(
+        entries: Vec<EditEntry>,
+        undo: Vec<EditDelta>,
+        redo: Vec<EditDelta>,
+    ) -> Result<Self, String> {
+        if entries.len() > MAX_EDIT_CELLS || undo.len() > MAX_UNDO || redo.len() > MAX_UNDO {
+            return Err("saved edit project exceeds bounded cell or history limits".into());
+        }
+        let mut overlay = Self::default();
+        for entry in entries {
+            if overlay.values.contains_key(&entry.address) {
+                return Err("saved edit project contains duplicate cell identities".into());
+            }
+            overlay.set(entry.address, entry.value)?;
+        }
+        overlay.undo = undo;
+        overlay.redo = redo;
+        let history_bytes = overlay
+            .undo
+            .iter()
+            .chain(&overlay.redo)
+            .map(estimate_delta)
+            .sum::<usize>();
+        if history_bytes > MAX_EDIT_OVERLAY_BYTES {
+            return Err("saved undo history exceeds the 8 MiB limit".into());
+        }
+        Ok(overlay)
+    }
+}
+
+fn estimate_entry(address: &CellAddress, value: &EditedValue) -> usize {
+    address
+        .column
+        .len()
+        .saturating_add(32)
+        .saturating_add(serde_json::to_vec(value).map_or(MAX_CELL_BYTES, |bytes| bytes.len()))
+}
+
+fn estimate_delta(delta: &EditDelta) -> usize {
+    estimate_entry(
+        &delta.address,
+        &delta.before.clone().unwrap_or(EditedValue::Null),
+    )
+    .saturating_add(estimate_entry(
+        &delta.address,
+        &delta.after.clone().unwrap_or(EditedValue::Null),
+    ))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EditorProject {
+    version: u8,
+    source_path: String,
+    source_size: u64,
+    source_modified_nanos: Option<u128>,
+    headers: Vec<String>,
+    types: Vec<String>,
+    edits: Vec<EditEntry>,
+    undo: Vec<EditDelta>,
+    redo: Vec<EditDelta>,
+}
+
+#[derive(Clone, Debug)]
+struct Page {
+    offset: usize,
+    total: usize,
+    headers: Vec<String>,
+    types: Vec<String>,
+    nullable: Vec<bool>,
+    rows: Vec<Vec<Value>>,
+}
+
+impl Page {
+    fn from_report(payload: &str) -> Result<Self, String> {
+        if payload.len() > 4 * 1024 * 1024 {
+            return Err("page response exceeds 4 MiB".into());
+        }
+        let report: Value = serde_json::from_str(payload).map_err(|error| error.to_string())?;
+        if report["workspace_version"].as_u64() != Some(1) {
+            return Err("unsupported typed table page version".into());
+        }
+        let headers = report["headers"]
+            .as_array()
+            .ok_or("page has no column headers")?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("invalid column header")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let schema = report["schema"].as_array().ok_or("page has no schema")?;
+        if headers.is_empty() || headers.len() != schema.len() {
+            return Err("page schema does not match its headers".into());
+        }
+        let mut types = Vec::with_capacity(schema.len());
+        let mut nullable = Vec::with_capacity(schema.len());
+        for (index, field) in schema.iter().enumerate() {
+            if field["name"].as_str() != Some(headers[index].as_str()) {
+                return Err("schema column order does not match headers".into());
+            }
+            types.push(
+                field["type"]
+                    .as_str()
+                    .ok_or("schema type is missing")?
+                    .to_owned(),
+            );
+            nullable.push(
+                field["nullable"]
+                    .as_bool()
+                    .ok_or("schema nullability is missing")?,
+            );
+        }
+        let rows = report["rows"]
+            .as_array()
+            .ok_or("page has no rows")?
+            .iter()
+            .map(|row| {
+                let values = row.as_array().ok_or("invalid table row")?;
+                if values.len() != headers.len() {
+                    return Err("table row width does not match schema".into());
+                }
+                Ok(values.clone())
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let offset = usize::try_from(
+            report["row_offset"]
+                .as_u64()
+                .ok_or("page offset is missing")?,
+        )
+        .map_err(|_| "page offset exceeds platform limits")?;
+        let total = usize::try_from(
+            report["total_rows"]
+                .as_u64()
+                .ok_or("row count is missing")?,
+        )
+        .map_err(|_| "row count exceeds platform limits")?;
+        if offset.saturating_add(rows.len()) > total {
+            return Err("page rows exceed the dataset bounds".into());
+        }
+        Ok(Self {
+            offset,
+            total,
+            headers,
+            types,
+            nullable,
+            rows,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Select(usize, usize),
+    Draft(String),
+    Destination(String),
+    Apply,
+    SetNull,
+    Undo,
+    Redo,
+    Previous,
+    Next,
+    Save,
+    Export,
+    CancelExport,
+    ExportProgress(u64, u64),
+    Exported(Result<PathBuf, String>),
+    PageLoaded(Result<Page, String>),
+}
+
+struct Editor {
+    source: PathBuf,
+    page: Page,
+    base_rows: Vec<Vec<Value>>,
+    overlay: EditOverlay,
+    pending_project: Option<EditorProject>,
+    selected: Option<(usize, usize)>,
+    draft: String,
+    status: String,
+    project_path: PathBuf,
+    destination: String,
+    saved_source_size: u64,
+    saved_source_modified_nanos: Option<u128>,
+    export_job: Option<localwright_core::Job>,
+    export_progress: Option<(u64, u64)>,
+}
+
+fn modified_nanos(path: &Path) -> Result<Option<u128>, String> {
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    Ok(metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos()))
+}
+
+fn project_path(source: &Path) -> PathBuf {
+    let mut name = source.as_os_str().to_os_string();
+    name.push(".dse.json");
+    PathBuf::from(name)
+}
+
+fn typed_value_from_input(input: &str, kind: &str, nullable: bool) -> Result<EditedValue, String> {
+    if input.len() > MAX_CELL_BYTES {
+        return Err("cell input is limited to 64 KiB".into());
+    }
+    if input.chars().any(char::is_control) && !input.contains('\n') && !input.contains('\t') {
+        return Err("cell contains unsupported control characters".into());
+    }
+    match kind {
+        "boolean" => match input.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(EditedValue::Boolean(true)),
+            "false" => Ok(EditedValue::Boolean(false)),
+            _ => Err("Boolean cells accept only true or false".into()),
+        },
+        "int64" => input
+            .trim()
+            .parse::<i64>()
+            .map(EditedValue::Int64)
+            .map_err(|_| "value is outside the signed 64-bit integer range".into()),
+        "uint64" => input
+            .trim()
+            .parse::<u64>()
+            .map(EditedValue::UInt64)
+            .map_err(|_| "value is outside the unsigned 64-bit integer range".into()),
+        "float64" => {
+            let value = input
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| "enter a valid number")?;
+            if !value.is_finite() {
+                return Err("NaN and infinity are not accepted".into());
+            }
+            Ok(EditedValue::Float64(value.to_string()))
+        }
+        "date" if valid_date(input) => Ok(EditedValue::Temporal(input.into())),
+        "time" if valid_time(input) => Ok(EditedValue::Temporal(input.into())),
+        "datetime" if valid_datetime(input) => Ok(EditedValue::Temporal(input.into())),
+        "date" | "time" | "datetime" => Err("enter a valid ISO date or time value".into()),
+        "categorical" | "string" => Ok(EditedValue::Text(input.into())),
+        "null" => Err("null-only columns must be converted before editing".into()),
+        _ => Err(format!("editing is not supported for type {kind:?}")),
+    }
+    .and_then(|value| {
+        if matches!(value, EditedValue::Null) && !nullable {
+            Err("this column does not allow null values".into())
+        } else {
+            Ok(value)
+        }
+    })
+}
+
+fn valid_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(year) = value[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u32>() else {
+        return false;
+    };
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
+}
+
+fn valid_time(value: &str) -> bool {
+    let (clock, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if !fraction.is_empty()
+        && (fraction.len() > 9 || !fraction.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    let mut parts = clock.split(':');
+    let (Some(hour), Some(minute), Some(second), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let parse = |part: &str| part.parse::<u32>().ok();
+    matches!((parse(hour), parse(minute), parse(second)), (Some(h), Some(m), Some(s)) if h < 24 && m < 60 && s < 60)
+}
+
+fn valid_datetime(value: &str) -> bool {
+    let Some(separator) = value.find(|character| matches!(character, 'T' | ' ')) else {
+        return false;
+    };
+    let date = &value[..separator];
+    let mut time = &value[separator + 1..];
+    if let Some(clock) = time.strip_suffix('Z') {
+        time = clock;
+    } else if let Some(sign_index) = time
+        .char_indices()
+        .filter(|(index, character)| *index > 0 && matches!(*character, '+' | '-'))
+        .map(|(index, _)| index)
+        .next_back()
+    {
+        let clock = &time[..sign_index];
+        let zone = &time[sign_index + 1..];
+        // Offset separators occur after the time's first character.
+        if clock.len() >= 8
+            && zone.len() == 5
+            && zone.as_bytes()[2] == b':'
+            && zone.as_bytes()[..2].iter().all(u8::is_ascii_digit)
+            && zone.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+            && zone[..2].parse::<u8>().is_ok_and(|hour| hour <= 14)
+            && zone[3..].parse::<u8>().is_ok_and(|minute| minute < 60)
+            && !(zone[..2].parse::<u8>().ok() == Some(14)
+                && zone[3..].parse::<u8>().ok() != Some(0))
+        {
+            time = clock;
+        } else {
+            return false;
+        }
+    }
+    valid_date(date) && valid_time(time)
+}
+
+fn date_days(value: &str) -> Result<i32, String> {
+    if !valid_date(value) {
+        return Err("invalid ISO date".into());
+    }
+    let year = value[0..4].parse::<i32>().map_err(|_| "invalid ISO date")?;
+    let month = value[5..7].parse::<i32>().map_err(|_| "invalid ISO date")?;
+    let day = value[8..10]
+        .parse::<i32>()
+        .map_err(|_| "invalid ISO date")?;
+    let year = year - i32::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    i32::try_from(days).map_err(|_| "date is out of range".into())
+}
+
+fn time_nanos(value: &str) -> Result<i64, String> {
+    if !valid_time(value) {
+        return Err("invalid ISO time".into());
+    }
+    let (clock, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let mut parts = clock.split(':');
+    let hour = parts
+        .next()
+        .ok_or("invalid time")?
+        .parse::<i64>()
+        .map_err(|_| "invalid time")?;
+    let minute = parts
+        .next()
+        .ok_or("invalid time")?
+        .parse::<i64>()
+        .map_err(|_| "invalid time")?;
+    let second = parts
+        .next()
+        .ok_or("invalid time")?
+        .parse::<i64>()
+        .map_err(|_| "invalid time")?;
+    let fraction = if fraction.is_empty() {
+        0
+    } else {
+        fraction
+            .parse::<i64>()
+            .map_err(|_| "invalid time fraction")?
+            * 10_i64.pow((9 - fraction.len()) as u32)
+    };
+    Ok(((hour * 60 + minute) * 60 + second) * 1_000_000_000 + fraction)
+}
+
+fn datetime_nanos(value: &str, timezone_aware: bool) -> Result<i64, String> {
+    if !valid_datetime(value) {
+        return Err("invalid ISO datetime".into());
+    }
+    let separator = value
+        .find(|character| matches!(character, 'T' | ' '))
+        .ok_or("invalid datetime")?;
+    let date = date_days(&value[..separator])?;
+    let mut clock = &value[separator + 1..];
+    let mut offset = 0i64;
+    let mut has_timezone = false;
+    if let Some(stripped) = clock.strip_suffix('Z') {
+        has_timezone = true;
+        clock = stripped;
+    } else if let Some(sign_index) = clock
+        .char_indices()
+        .filter(|(index, character)| *index > 0 && matches!(*character, '+' | '-'))
+        .map(|(index, _)| index)
+        .next_back()
+    {
+        has_timezone = true;
+        let sign = if clock.as_bytes()[sign_index] == b'-' {
+            -1i64
+        } else {
+            1
+        };
+        let zone = &clock[sign_index + 1..];
+        let hours = zone[..2]
+            .parse::<i64>()
+            .map_err(|_| "invalid datetime offset")?;
+        let minutes = zone[3..]
+            .parse::<i64>()
+            .map_err(|_| "invalid datetime offset")?;
+        offset = sign * (hours * 60 + minutes) * 60 * 1_000_000_000;
+        clock = &clock[..sign_index];
+    }
+    if timezone_aware != has_timezone {
+        return Err(if timezone_aware {
+            "timezone-aware columns require Z or an explicit UTC offset".into()
+        } else {
+            "timezone-naive columns do not accept a timezone offset".into()
+        });
+    }
+    let nanos_of_day = time_nanos(clock)?;
+    let seconds = i64::from(date) * 86_400 + nanos_of_day / 1_000_000_000;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanos_of_day % 1_000_000_000))
+        .and_then(|value| value.checked_sub(offset))
+        .ok_or_else(|| "datetime is out of range".into())
+}
+
+fn arrow_editor_type(kind: &str, source: &DataType) -> Result<DataType, String> {
+    Ok(match kind {
+        "null" | "string" => DataType::Utf8,
+        "categorical" => match source {
+            DataType::Dictionary(key, value)
+                if key.as_ref() == &DataType::Int32 && value.as_ref() == &DataType::Utf8 =>
+            {
+                source.clone()
+            }
+            _ => return Err("categorical columns require an Int32-to-UTF8 dictionary".into()),
+        },
+        "boolean" => DataType::Boolean,
+        "int64" => DataType::Int64,
+        "uint64" => DataType::UInt64,
+        "float64" => DataType::Float64,
+        "date" if source == &DataType::Date32 => DataType::Date32,
+        "time" if source == &DataType::Time64(TimeUnit::Nanosecond) => {
+            DataType::Time64(TimeUnit::Nanosecond)
+        }
+        "datetime" => DataType::Timestamp(
+            TimeUnit::Nanosecond,
+            match source {
+                DataType::Timestamp(TimeUnit::Nanosecond, timezone) => timezone.clone(),
+                _ => return Err("datetime editing requires nanosecond Timestamp values".into()),
+            },
+        ),
+        _ => return Err(format!("unsupported editor type {kind:?}")),
+    })
+}
+
+fn replacement<'a>(
+    overlay: &'a EditOverlay,
+    source_row: u64,
+    column: &str,
+) -> Option<&'a EditedValue> {
+    overlay.get(&CellAddress {
+        source_row,
+        column: column.to_owned(),
+    })
+}
+
+fn write_edited_column(
+    source: &ArrayRef,
+    kind: &str,
+    name: &str,
+    source_offset: u64,
+    overlay: &EditOverlay,
+    nullable: bool,
+) -> Result<ArrayRef, String> {
+    let target = arrow_editor_type(kind, source.data_type())?;
+    let read_type = if kind == "categorical" {
+        DataType::Utf8
+    } else {
+        target.clone()
+    };
+    let values =
+        arrow_cast::cast(source.as_ref(), &read_type).map_err(|error| error.to_string())?;
+    let rows = values.len();
+    let null_allowed = nullable || kind == "null";
+    macro_rules! get_value {
+        ($row:expr, $original:expr, $variant:ident, $convert:expr) => {{
+            match replacement(overlay, source_offset.saturating_add($row as u64), name) {
+                Some(EditedValue::Null) if null_allowed => Ok(None),
+                Some(EditedValue::$variant(value)) => ($convert)(value).map(Some),
+                Some(_) => return Err(format!("edit overlay does not match column type {kind:?}")),
+                None if values.is_null($row) => Ok(None),
+                None => Ok(Some($original)),
+            }
+        }};
+    }
+    let output: ArrayRef = match kind {
+        "null" => {
+            for row in 0..rows {
+                if !values.is_null(row)
+                    || replacement(overlay, source_offset + row as u64, name)
+                        .is_some_and(|value| !matches!(value, EditedValue::Null))
+                {
+                    return Err("null-only column contains a non-null value".into());
+                }
+            }
+            Arc::new(StringArray::from(vec![None::<String>; rows]))
+        }
+        "boolean" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or("invalid Boolean values")?;
+            let data = (0..rows)
+                .map(|row| get_value!(row, array.value(row), Boolean, |value: &bool| Ok(*value)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(BooleanArray::from(data))
+        }
+        "int64" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("invalid Int64 values")?;
+            let data = (0..rows)
+                .map(|row| get_value!(row, array.value(row), Int64, |value: &i64| Ok(*value)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(Int64Array::from(data))
+        }
+        "uint64" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or("invalid UInt64 values")?;
+            let data = (0..rows)
+                .map(|row| get_value!(row, array.value(row), UInt64, |value: &u64| Ok(*value)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(UInt64Array::from(data))
+        }
+        "float64" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or("invalid Float64 values")?;
+            let data = (0..rows)
+                .map(|row| {
+                    get_value!(row, array.value(row), Float64, |value: &String| {
+                        let parsed = value.parse::<f64>().map_err(|_| "invalid Float64 edit")?;
+                        if !parsed.is_finite() {
+                            return Err("non-finite Float64 edit".into());
+                        }
+                        Ok(parsed)
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(Float64Array::from(data))
+        }
+        "date" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or("invalid Date32 values")?;
+            let data = (0..rows)
+                .map(|row| {
+                    get_value!(row, array.value(row), Temporal, |value: &String| date_days(
+                        value
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(Date32Array::from(data))
+        }
+        "time" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .ok_or("invalid Time64 values")?;
+            let data = (0..rows)
+                .map(|row| {
+                    get_value!(
+                        row,
+                        array.value(row),
+                        Temporal,
+                        |value: &String| time_nanos(value)
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Arc::new(Time64NanosecondArray::from(data))
+        }
+        "datetime" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .ok_or("invalid Timestamp values")?;
+            let aware = matches!(source.data_type(), DataType::Timestamp(_, Some(_)));
+            let data = (0..rows)
+                .map(|row| {
+                    get_value!(row, array.value(row), Temporal, |value: &String| {
+                        datetime_nanos(value, aware)
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let array = TimestampNanosecondArray::from(data);
+            let array = match source.data_type() {
+                DataType::Timestamp(_, Some(timezone)) => array.with_timezone(timezone.as_ref()),
+                _ => array,
+            };
+            Arc::new(array)
+        }
+        "string" | "categorical" => {
+            let array = values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or("invalid UTF-8 values")?;
+            let data = (0..rows)
+                .map(|row| {
+                    Ok(
+                        match replacement(overlay, source_offset.saturating_add(row as u64), name) {
+                            Some(EditedValue::Null) if null_allowed => None,
+                            Some(EditedValue::Text(value)) => Some(value.clone()),
+                            Some(_) => {
+                                return Err(format!(
+                                    "edit overlay does not match column type {kind:?}"
+                                ))
+                            }
+                            None if array.is_null(row) => None,
+                            None => Some(array.value(row).to_owned()),
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            if kind == "categorical" {
+                let mut ids = std::collections::HashMap::<String, i32>::new();
+                let mut categories = Vec::<String>::new();
+                let keys = data
+                    .into_iter()
+                    .map(|value| {
+                        value.map(|value| {
+                            if let Some(key) = ids.get(&value) {
+                                *key
+                            } else {
+                                let key = i32::try_from(categories.len())
+                                    .expect("one record batch cannot exceed Int32 categories");
+                                categories.push(value.clone());
+                                ids.insert(value, key);
+                                key
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let dictionary = DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(keys),
+                    Arc::new(StringArray::from(categories)),
+                )
+                .map_err(|error| error.to_string())?;
+                Arc::new(dictionary)
+            } else {
+                Arc::new(StringArray::from(data))
+            }
+        }
+        _ => return Err(format!("unsupported editor type {kind:?}")),
+    };
+    Ok(output)
+}
+
+fn export_edited_copy(
+    source: &Path,
+    output: &Path,
+    expected_size: u64,
+    expected_modified: Option<u128>,
+    overlay: &EditOverlay,
+    job: &localwright_core::Job,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    if output.as_os_str().is_empty() || output.exists() {
+        return Err("choose a new output path that does not already exist".into());
+    }
+    job.check().map_err(|error| error.to_string())?;
+    let source_meta = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
+    if !source_meta.is_file()
+        || source_meta.file_type().is_symlink()
+        || source_meta.len() != expected_size
+        || modified_nanos(source)? != expected_modified
+    {
+        return Err("source changed or is not a regular file; reload before exporting".into());
+    }
+    let input = fs::File::open(source).map_err(|error| error.to_string())?;
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(input).map_err(|error| error.to_string())?;
+    if builder.metadata().num_row_groups() > 8_192 {
+        return Err("source exceeds the native editor's 8,192 row-group limit".into());
+    }
+    let input_schema = builder.schema().clone();
+    let total_rows = usize::try_from(builder.metadata().file_metadata().num_rows())
+        .map_err(|_| "row count exceeds platform limits")?;
+    let types = input_schema
+        .fields()
+        .iter()
+        .map(|field| data_studio::native_editor_parquet_type(field.as_ref()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let headers = input_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    if overlay.values.keys().any(|address| {
+        address.source_row >= total_rows as u64 || !headers.contains(&address.column)
+    }) {
+        return Err("edit overlay contains a row or column outside this source".into());
+    }
+    let output_fields = input_schema
+        .fields()
+        .iter()
+        .zip(&types)
+        .map(|(field, kind)| {
+            let target = arrow_editor_type(kind, field.data_type())?;
+            Ok::<Field, String>(
+                Field::new(field.name(), target, field.is_nullable())
+                    .with_metadata(field.metadata().clone()),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let output_schema = Arc::new(Schema::new_with_metadata(
+        output_fields,
+        input_schema.metadata().clone(),
+    ));
+    let parent = output
+        .parent()
+        .ok_or("output path must include a parent directory")?;
+    if !parent.is_dir() {
+        return Err("output directory does not exist".into());
+    }
+    let temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let writer_file = temporary.reopen().map_err(|error| error.to_string())?;
+    let mut writer = ArrowWriter::try_new(writer_file, output_schema.clone(), None)
+        .map_err(|error| error.to_string())?;
+    let mut reader = builder
+        .with_batch_size(256)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut source_offset = 0usize;
+    while let Some(batch) = reader.next() {
+        job.check().map_err(|error| error.to_string())?;
+        let batch = batch.map_err(|error| error.to_string())?;
+        let mut arrays = Vec::with_capacity(headers.len());
+        for index in 0..headers.len() {
+            arrays.push(write_edited_column(
+                &batch.column(index).clone(),
+                types[index],
+                &headers[index],
+                source_offset as u64,
+                overlay,
+                input_schema.field(index).is_nullable(),
+            )?);
+        }
+        let transformed = arrow_array::RecordBatch::try_new(output_schema.clone(), arrays)
+            .map_err(|error| error.to_string())?;
+        writer
+            .write(&transformed)
+            .map_err(|error| error.to_string())?;
+        source_offset = source_offset.saturating_add(batch.num_rows());
+        job.progress(source_offset as u64, total_rows as u64);
+        progress(source_offset as u64, total_rows as u64);
+        if temporary
+            .as_file()
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .len()
+            > 2 * 1024 * 1024 * 1024
+        {
+            return Err("edited Parquet output exceeds the 2 GiB native editor limit".into());
+        }
+    }
+    if source_offset != total_rows {
+        return Err("source row count changed during export".into());
+    }
+    writer.close().map_err(|error| error.to_string())?;
+    job.check().map_err(|error| error.to_string())?;
+    if fs::metadata(source)
+        .map_err(|error| error.to_string())?
+        .len()
+        != expected_size
+        || modified_nanos(source)? != expected_modified
+    {
+        return Err("source changed while exporting; output was not published".into());
+    }
+    temporary
+        .persist_noclobber(output)
+        .map_err(|error| error.error.to_string())?;
+    Ok(output.to_path_buf())
+}
+
+fn json_from_edit(value: &EditedValue) -> Value {
+    match value {
+        EditedValue::Null => Value::Null,
+        EditedValue::Boolean(value) => Value::Bool(*value),
+        EditedValue::Int64(value) => serde_json::json!(value),
+        EditedValue::UInt64(value) => serde_json::json!(value),
+        EditedValue::Float64(value) => Value::String(value.clone()),
+        EditedValue::Text(value) | EditedValue::Temporal(value) => Value::String(value.clone()),
+    }
+}
+
+fn display(value: &Value, kind: &str) -> String {
+    if value.is_null() {
+        return "(null)".into();
+    }
+    if kind == "float64" && value.is_string() {
+        return value.as_str().unwrap_or_default().into();
+    }
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn load_report(source: PathBuf, offset: usize) -> Result<Page, String> {
+    let outcome = data_studio::handle(
+        localwright_core::Request {
+            operation: "inspect-table".into(),
+            input: source,
+            parameter: serde_json::json!({"offset": offset, "limit": PAGE_ROWS}).to_string(),
+            ..localwright_core::Request::default()
+        },
+        localwright_core::Job::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    Page::from_report(&outcome.preview)
+}
+
+fn page_load_task(source: PathBuf, offset: usize) -> Task<Message> {
+    let (sender, receiver) = futures::channel::mpsc::unbounded();
+    let error_sender = sender.clone();
+    let spawn = std::thread::Builder::new()
+        .name("data-studio-editor-page".into())
+        .spawn(move || {
+            let _ = sender.unbounded_send(Message::PageLoaded(load_report(source, offset)));
+        });
+    if let Err(error) = spawn {
+        let _ = error_sender.unbounded_send(Message::PageLoaded(Err(format!(
+            "could not start page reader: {error}"
+        ))));
+    }
+    Task::run(receiver, std::convert::identity)
+}
+
+impl Editor {
+    fn new(source: PathBuf) -> Result<Self, String> {
+        if source.to_str().is_none() {
+            return Err("native editor sidecar projects require a UTF-8 source path".into());
+        }
+        if !source.is_file()
+            || !source
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("parquet"))
+        {
+            return Err("the native typed editor currently opens a Parquet source file".into());
+        }
+        let metadata = fs::symlink_metadata(&source).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err("source must be a regular, non-symlink Parquet file".into());
+        }
+        let modified = modified_nanos(&source)?;
+        let page = Page {
+            offset: 0,
+            total: 0,
+            headers: Vec::new(),
+            types: Vec::new(),
+            nullable: Vec::new(),
+            rows: Vec::new(),
+        };
+        let sidecar = project_path(&source);
+        let destination = source
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dataset".into());
+        let destination = source.with_file_name(format!("{destination}-edited.parquet"));
+        let pending_project = if sidecar.exists() {
+            let metadata = fs::metadata(&sidecar).map_err(|error| error.to_string())?;
+            if metadata.len() > MAX_PROJECT_BYTES {
+                return Err("edit project exceeds 16 MiB".into());
+            }
+            let bytes = fs::read(&sidecar).map_err(|error| error.to_string())?;
+            let project: EditorProject = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("edit project is invalid: {error}"))?;
+            if project.version != 1
+                || Some(project.source_path.as_str()) != source.to_str()
+                || project.source_size != metadata_source_size(&source)?
+                || project.source_modified_nanos != modified
+            {
+                return Err("saved edits do not match this source file".into());
+            }
+            Some(project)
+        } else {
+            None
+        };
+        Ok(Self {
+            source,
+            page,
+            base_rows: Vec::new(),
+            overlay: EditOverlay::default(),
+            pending_project,
+            selected: None,
+            draft: String::new(),
+            status: "Source is read-only; edits are stored in a versioned sidecar project.".into(),
+            project_path: sidecar,
+            destination: destination.to_string_lossy().into_owned(),
+            saved_source_size: metadata.len(),
+            saved_source_modified_nanos: modified,
+            export_job: None,
+            export_progress: None,
+        })
+    }
+
+    fn apply_overlay_to_page(&mut self) {
+        self.page.rows.clone_from(&self.base_rows);
+        for (row_index, row) in self.page.rows.iter_mut().enumerate() {
+            let source_row = self.page.offset.saturating_add(row_index) as u64;
+            for (column_index, column) in self.page.headers.iter().enumerate() {
+                let address = CellAddress {
+                    source_row,
+                    column: column.clone(),
+                };
+                if let Some(value) = self.overlay.get(&address) {
+                    if let Some(cell) = row.get_mut(column_index) {
+                        *cell = json_from_edit(value);
+                    }
+                }
+            }
+        }
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Select(row, column) => {
+                if let Some(value) = self
+                    .page
+                    .rows
+                    .get(row)
+                    .and_then(|values| values.get(column))
+                {
+                    self.selected = Some((row, column));
+                    self.draft = display(value, &self.page.types[column]);
+                }
+            }
+            Message::Draft(value) => self.draft = value,
+            Message::Destination(value) => self.destination = value,
+            Message::Apply => {
+                if let Some((row, column)) = self.selected {
+                    let kind = self.page.types[column].as_str();
+                    match typed_value_from_input(&self.draft, kind, self.page.nullable[column]) {
+                        Ok(value) => {
+                            let address = CellAddress {
+                                source_row: self.page.offset.saturating_add(row) as u64,
+                                column: self.page.headers[column].clone(),
+                            };
+                            match self.overlay.set(address, value.clone()) {
+                                Ok(()) => {
+                                    self.page.rows[row][column] = json_from_edit(&value);
+                                    self.status =
+                                        "Validated edit applied to the sidecar overlay.".into();
+                                }
+                                Err(error) => self.status = error,
+                            }
+                        }
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::SetNull => {
+                if let Some((row, column)) = self.selected {
+                    if !self.page.nullable[column] {
+                        self.status = "This column is not nullable.".into();
+                    } else {
+                        let address = CellAddress {
+                            source_row: self.page.offset.saturating_add(row) as u64,
+                            column: self.page.headers[column].clone(),
+                        };
+                        match self.overlay.set(address, EditedValue::Null) {
+                            Ok(()) => {
+                                self.page.rows[row][column] = Value::Null;
+                                self.draft = "(null)".into();
+                                self.status = "Null edit applied to the sidecar overlay.".into();
+                            }
+                            Err(error) => self.status = error,
+                        }
+                    }
+                }
+            }
+            Message::Undo => {
+                if self.overlay.undo() {
+                    self.refresh_current_page_overlay();
+                    self.status = "Last edit undone.".into();
+                }
+            }
+            Message::Redo => {
+                if self.overlay.redo() {
+                    self.refresh_current_page_overlay();
+                    self.status = "Edit restored.".into();
+                }
+            }
+            Message::Previous => {
+                let offset = self.page.offset.saturating_sub(PAGE_ROWS);
+                let source = self.source.clone();
+                return page_load_task(source, offset);
+            }
+            Message::Next => {
+                if self.page.offset.saturating_add(self.page.rows.len()) < self.page.total {
+                    let offset = self.page.offset.saturating_add(PAGE_ROWS);
+                    let source = self.source.clone();
+                    return page_load_task(source, offset);
+                }
+            }
+            Message::Save => match self.save_project() {
+                Ok(()) => {
+                    self.status = format!(
+                        "Saved {} typed edits to {}",
+                        self.overlay.values.len(),
+                        self.project_path.display()
+                    )
+                }
+                Err(error) => self.status = format!("Could not save edit project: {error}"),
+            },
+            Message::Export => {
+                if self.overlay.values.is_empty() {
+                    self.status = "Apply at least one validated edit before exporting.".into();
+                    return Task::none();
+                }
+                if self.export_job.is_some() {
+                    return Task::none();
+                }
+                let output = PathBuf::from(self.destination.trim());
+                let source = self.source.clone();
+                let expected_size = self.saved_source_size;
+                let expected_modified = self.saved_source_modified_nanos;
+                let overlay = self.overlay.clone();
+                let job = localwright_core::Job::new();
+                self.export_job = Some(job.clone());
+                let worker_job = job.clone();
+                let (sender, receiver) = futures::channel::mpsc::unbounded();
+                let spawned = std::thread::Builder::new()
+                    .name("data-studio-edit-export".into())
+                    .spawn(move || {
+                        let result = export_edited_copy(
+                            &source,
+                            &output,
+                            expected_size,
+                            expected_modified,
+                            &overlay,
+                            &worker_job,
+                            |done, total| {
+                                let _ = sender.unbounded_send(Message::ExportProgress(done, total));
+                            },
+                        );
+                        let _ = sender.unbounded_send(Message::Exported(result));
+                    });
+                if let Err(error) = spawned {
+                    self.export_job = None;
+                    self.status = format!("Could not start export: {error}");
+                    return Task::none();
+                }
+                self.status = "Exporting edited copy; original remains untouched.".into();
+                self.export_progress = Some((0, self.page.total as u64));
+                return Task::run(receiver, std::convert::identity);
+            }
+            Message::CancelExport => {
+                if let Some(job) = &self.export_job {
+                    job.cancel();
+                    self.status =
+                        "Cancellation requested; current bounded batch will finish first.".into();
+                }
+            }
+            Message::ExportProgress(done, total) => {
+                self.export_progress = Some((done, total));
+                self.status = if total == 0 {
+                    "Writing edited Parquet output…".into()
+                } else {
+                    format!("Exported {done} of {total} source rows…")
+                };
+            }
+            Message::Exported(result) => {
+                self.export_job = None;
+                self.export_progress = None;
+                self.status = match result {
+                    Ok(path) => format!("Exported edited Parquet copy to {}", path.display()),
+                    Err(error) => format!("Export did not publish an output: {error}"),
+                };
+            }
+            Message::PageLoaded(Ok(page)) => {
+                let mut project_status = None;
+                if let Some(project) = self.pending_project.take() {
+                    if project.headers != page.headers || project.types != page.types {
+                        project_status =
+                            Some("Saved edit project schema does not match the source.".into());
+                    } else {
+                        match EditOverlay::restore(project.edits, project.undo, project.redo) {
+                            Ok(overlay) => self.overlay = overlay,
+                            Err(error) => {
+                                project_status =
+                                    Some(format!("Saved edit project is invalid: {error}"))
+                            }
+                        }
+                    }
+                }
+                self.page = page;
+                self.base_rows = self.page.rows.clone();
+                self.selected = None;
+                self.draft.clear();
+                self.apply_overlay_to_page();
+                self.status = project_status.unwrap_or_else(|| {
+                    "Loaded bounded source page; logical row IDs remain source-relative.".into()
+                });
+            }
+            Message::PageLoaded(Err(error)) => self.status = format!("Page load failed: {error}"),
+        }
+        Task::none()
+    }
+
+    fn refresh_current_page_overlay(&mut self) {
+        self.apply_overlay_to_page();
+        if let Some((row, column)) = self.selected {
+            if let Some(value) = self.page.rows.get(row).and_then(|cells| cells.get(column)) {
+                self.draft = display(value, &self.page.types[column]);
+            }
+        }
+    }
+
+    fn save_project(&self) -> Result<(), String> {
+        let source_path = self
+            .source
+            .to_str()
+            .ok_or("native editor sidecar projects require a UTF-8 source path")?;
+        if metadata_source_size(&self.source)? != self.saved_source_size
+            || modified_nanos(&self.source)? != self.saved_source_modified_nanos
+        {
+            return Err("source changed while editing; reload before saving".into());
+        }
+        let project = EditorProject {
+            version: 1,
+            source_path: source_path.to_owned(),
+            source_size: self.saved_source_size,
+            source_modified_nanos: self.saved_source_modified_nanos,
+            headers: self.page.headers.clone(),
+            types: self.page.types.clone(),
+            edits: self.overlay.entries(),
+            undo: self.overlay.undo.clone(),
+            redo: self.overlay.redo.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_PROJECT_BYTES {
+            return Err("edit project exceeds 16 MiB".into());
+        }
+        let parent = self
+            .project_path
+            .parent()
+            .ok_or("edit project has no parent directory")?;
+        let file_name = self
+            .project_path
+            .file_name()
+            .ok_or("edit project has no filename")?
+            .to_string_lossy();
+        let _ = file_name;
+        use std::io::Write as _;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temporary
+            .write_all(&bytes)
+            .map_err(|error| error.to_string())?;
+        temporary
+            .persist(&self.project_path)
+            .map(|_| ())
+            .map_err(|error| error.error.to_string())
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let mut controls = row![
+            button("Undo").on_press(Message::Undo),
+            button("Redo").on_press(Message::Redo),
+            button("Save edit project").on_press(Message::Save),
+            button("Previous page").on_press(Message::Previous),
+            button("Next page").on_press(Message::Next),
+        ]
+        .spacing(8);
+        if self.page.offset == 0 {
+            controls = controls.push(text("First page"));
+        }
+        let range = if self.page.rows.is_empty() {
+            "no rows".into()
+        } else {
+            format!(
+                "rows {}–{} of {}",
+                self.page.offset + 1,
+                self.page.offset + self.page.rows.len(),
+                self.page.total
+            )
+        };
+        let mut header = row![text("Row").width(Length::Fixed(90.0))].spacing(4);
+        for (name, kind) in self.page.headers.iter().zip(&self.page.types) {
+            header = header.push(
+                container(column![text(name).size(14), text(kind).size(11)])
+                    .width(Length::Fixed(180.0)),
+            );
+        }
+        let mut table = column![header].spacing(3);
+        for (row_index, cells) in self.page.rows.iter().enumerate() {
+            let mut line = row![
+                text((self.page.offset + row_index + 1).to_string()).width(Length::Fixed(90.0))
+            ]
+            .spacing(4);
+            for (column, value) in cells.iter().enumerate() {
+                let label = display(value, &self.page.types[column]);
+                let selected = self.selected == Some((row_index, column));
+                let label = if selected {
+                    format!("› {label}")
+                } else {
+                    label
+                };
+                line = line.push(
+                    button(text(label).size(13))
+                        .width(Length::Fixed(180.0))
+                        .on_press(Message::Select(row_index, column)),
+                );
+            }
+            table = table.push(line);
+        }
+        let editor = if let Some((row, column)) = self.selected {
+            let type_label = &self.page.types[column];
+            let nullable = self.page.nullable[column];
+            row![
+                text(format!(
+                    "Edit source row {}, {} ({type_label})",
+                    self.page.offset + row + 1,
+                    self.page.headers[column]
+                )),
+                text_input("Typed value", &self.draft)
+                    .on_input(Message::Draft)
+                    .on_submit(Message::Apply)
+                    .width(Length::Fixed(260.0)),
+                button("Apply").on_press(Message::Apply),
+                button("Set null")
+                    .on_press(Message::SetNull)
+                    .width(Length::Shrink),
+                text(if nullable { "nullable" } else { "required" }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        } else {
+            row![text("Select a cell to edit. Empty text remains distinct from null; use Set null for a nullable cell.")]
+        };
+        let export = row![
+            text_input("New Parquet output path", &self.destination)
+                .on_input(Message::Destination)
+                .width(Length::Fill),
+            button("Export edited copy")
+                .on_press_maybe(self.export_job.is_none().then_some(Message::Export)),
+            button("Cancel export")
+                .on_press_maybe(self.export_job.as_ref().map(|_| Message::CancelExport)),
+            text(
+                self.export_job
+                    .as_ref()
+                    .and_then(|_| self.export_progress)
+                    .map_or_else(
+                        || "".into(),
+                        |(done, total)| {
+                            if total == 0 {
+                                "writing…".into()
+                            } else {
+                                format!("{}%", done.saturating_mul(100) / total)
+                            }
+                        }
+                    )
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        container(
+            column![
+                text("Data Studio — typed Parquet edit workspace").size(24),
+                text(format!(
+                    "{} · {} · edits are a bounded sidecar overlay; original file is read-only",
+                    self.source.display(),
+                    range
+                )),
+                controls,
+                scrollable(table).height(Length::Fill),
+                editor,
+                export,
+                text(&self.status).wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(10)
+            .padding(12),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn metadata_source_size(path: &Path) -> Result<u64, String> {
+    fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .map_err(|error| error.to_string())
+}
+
+pub fn run(source: PathBuf, destination: Option<PathBuf>) -> Result<(), String> {
+    let mut editor = Editor::new(source)?;
+    if let Some(destination) = destination {
+        editor.destination = destination.to_string_lossy().into_owned();
+    }
+    let page_task = page_load_task(editor.source.clone(), 0);
+    iced::application("Data Studio — Typed Editor", Editor::update, Editor::view)
+        .run_with(move || (editor, page_task))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_validates_exact_integer_ranges_nulls_and_temporal_values() {
+        assert_eq!(
+            typed_value_from_input("18446744073709551615", "uint64", false),
+            Ok(EditedValue::UInt64(u64::MAX))
+        );
+        assert!(typed_value_from_input("18446744073709551616", "uint64", false).is_err());
+        assert!(typed_value_from_input("9223372036854775808", "int64", false).is_err());
+        assert!(typed_value_from_input("NaN", "float64", true).is_err());
+        assert!(typed_value_from_input("true ", "boolean", false).is_ok());
+        assert!(typed_value_from_input("29", "date", false).is_err());
+        assert!(typed_value_from_input("2024-02-29", "date", false).is_ok());
+        assert!(typed_value_from_input("2023-02-29", "date", false).is_err());
+        assert!(typed_value_from_input("23:59:59.123456789", "time", false).is_ok());
+        assert!(typed_value_from_input("24:00:00", "time", false).is_err());
+        assert!(typed_value_from_input("2024-02-29T12:00:00+14:00", "datetime", false).is_ok());
+        assert!(typed_value_from_input("2024-02-29T12:00:00+14:01", "datetime", false).is_err());
+        assert!(typed_value_from_input("2024-02-29T12:00:00-14:00", "datetime", false).is_ok());
+        assert!(typed_value_from_input("2024-02-29T12:00:00-14:01", "datetime", false).is_err());
+        assert!(typed_value_from_input("2024-02-29T12:00:00+15:00", "datetime", false).is_err());
+        assert!(datetime_nanos("2024-02-29T12:00:00Z", true).is_ok());
+        assert!(datetime_nanos("2024-02-29T12:00:00Z", false).is_err());
+        assert!(typed_value_from_input("", "string", false).is_ok());
+    }
+
+    #[test]
+    fn edit_overlay_uses_stable_row_and_column_identity_with_undo_redo() {
+        let mut overlay = EditOverlay::default();
+        let address = CellAddress {
+            source_row: 42,
+            column: "measure".into(),
+        };
+        overlay.set(address.clone(), EditedValue::Int64(7)).unwrap();
+        overlay.set(address.clone(), EditedValue::Int64(8)).unwrap();
+        assert_eq!(overlay.get(&address), Some(&EditedValue::Int64(8)));
+        assert!(overlay.undo());
+        assert_eq!(overlay.get(&address), Some(&EditedValue::Int64(7)));
+        assert!(overlay.redo());
+        assert_eq!(overlay.get(&address), Some(&EditedValue::Int64(8)));
+        let restored = EditOverlay::restore(
+            overlay.entries(),
+            overlay.undo.clone(),
+            overlay.redo.clone(),
+        );
+        assert_eq!(
+            restored.unwrap().get(&address),
+            Some(&EditedValue::Int64(8))
+        );
+    }
+
+    #[test]
+    fn native_page_parser_keeps_u64_exact_and_uses_source_ordinal() {
+        let report = serde_json::json!({
+            "workspace_version": 1, "total_rows": 1000, "row_offset": 300,
+            "headers": ["id", "label"],
+            "schema": [
+                {"name":"id", "type":"uint64", "nullable":false},
+                {"name":"label", "type":"string", "nullable":true}
+            ],
+            "rows": [[18446744073709551615u64, ""]]
+        })
+        .to_string();
+        let page = Page::from_report(&report).unwrap();
+        assert_eq!(page.offset + 0, 300);
+        assert_eq!(page.rows[0][0].as_u64(), Some(u64::MAX));
+        assert_eq!(page.rows[0][1].as_str(), Some(""));
+        let address = CellAddress {
+            source_row: (page.offset) as u64,
+            column: "id".into(),
+        };
+        assert_eq!(address.source_row, 300);
+    }
+
+    #[test]
+    fn native_edit_apply_undo_redo_persist_and_export_preserve_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("input.csv");
+        let source = directory.path().join("input.parquet");
+        let output = directory.path().join("edited.parquet");
+        fs::write(
+            &csv,
+            "id,rate,label,void,date,time,stamp\n18446744073709551615,1.25,alpha,,2024-02-29,12:34:56.123456789,2024-02-29T12:34:56.123456789\n2,2.5,beta,,2024-03-01,00:00:00,2024-03-01T00:00:00\n3,3.75,gamma,,2024-03-02,23:59:59.999999999,2024-03-02T23:59:59.999999999\n",
+        )
+        .unwrap();
+        data_studio::handle(
+            localwright_core::Request {
+                operation: "stream-import-parquet".into(),
+                input: csv,
+                output: source.clone(),
+                parameter: r#"{"overrides":{"id":"uint64","rate":"float64","label":"categorical","void":"null","date":"date","time":"time","stamp":"datetime"}}"#.into(),
+                ..localwright_core::Request::default()
+            },
+            localwright_core::Job::new(),
+        ).unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut editor = Editor::new(source.clone()).unwrap();
+        let _ = editor.update(Message::PageLoaded(Ok(
+            load_report(source.clone(), 0).unwrap()
+        )));
+
+        // Use the same messages as the native widgets: select, edit, validate, apply.
+        let _ = editor.update(Message::Select(0, 0));
+        let _ = editor.update(Message::Draft("1".into()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(editor.page.rows[0][0].as_u64(), Some(1));
+        assert_eq!(
+            editor.overlay.get(&CellAddress {
+                source_row: 0,
+                column: "id".into()
+            }),
+            Some(&EditedValue::UInt64(1))
+        );
+
+        let _ = editor.update(Message::Select(0, 1));
+        let _ = editor.update(Message::Draft("NaN".into()));
+        let _ = editor.update(Message::Apply);
+        assert!(editor.status.contains("NaN and infinity"));
+        assert_eq!(editor.page.rows[0][1].as_f64(), Some(1.25));
+
+        let _ = editor.update(Message::Undo);
+        assert_eq!(editor.page.rows[0][0].as_u64(), Some(u64::MAX));
+        let _ = editor.update(Message::Redo);
+        assert_eq!(editor.page.rows[0][0].as_u64(), Some(1));
+
+        let _ = editor.update(Message::Select(0, 2));
+        let _ = editor.update(Message::Draft(String::new()));
+        let _ = editor.update(Message::Apply);
+        assert_eq!(editor.page.rows[0][2].as_str(), Some(""));
+
+        let _ = editor.update(Message::Select(1, 2));
+        let _ = editor.update(Message::SetNull);
+        assert!(editor.page.rows[1][2].is_null());
+        editor.save_project().unwrap();
+        let mut restored = Editor::new(source.clone()).unwrap();
+        let _ = restored.update(Message::PageLoaded(Ok(
+            load_report(source.clone(), 0).unwrap()
+        )));
+        assert_eq!(restored.page.rows[0][0].as_u64(), Some(1));
+        assert_eq!(restored.page.rows[0][2].as_str(), Some(""));
+        assert!(restored.page.rows[1][2].is_null());
+
+        export_edited_copy(
+            &source,
+            &output,
+            editor.saved_source_size,
+            editor.saved_source_modified_nanos,
+            &editor.overlay,
+            &localwright_core::Job::new(),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&source).unwrap(), original);
+        let exported = load_report(output.clone(), 0).unwrap();
+        assert_eq!(exported.rows[0][0].as_u64(), Some(1));
+        assert_eq!(exported.rows[0][2].as_str(), Some(""));
+        assert_eq!(exported.rows[1][2], Value::Null);
+        assert!(exported.rows.iter().all(|row| row[3].is_null()));
+        assert_eq!(exported.types[2], "categorical");
+        assert_eq!(exported.types[3], "null");
+        assert_eq!(exported.rows[0][4].as_str(), Some("2024-02-29"));
+        assert_eq!(exported.rows[0][5].as_str(), Some("12:34:56.123456789"));
+        assert_eq!(
+            exported.rows[0][6].as_str(),
+            Some("2024-02-29T12:34:56.123456789")
+        );
+        let source_schema =
+            ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&source).unwrap())
+                .unwrap()
+                .schema()
+                .clone();
+        let output_schema =
+            ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&output).unwrap())
+                .unwrap()
+                .schema()
+                .clone();
+        assert_eq!(
+            output_schema, source_schema,
+            "export must preserve source schema and temporal units"
+        );
+        assert_eq!(output_schema.field(4).data_type(), &DataType::Date32);
+        assert_eq!(
+            output_schema.field(5).data_type(),
+            &DataType::Time64(TimeUnit::Nanosecond)
+        );
+        assert_eq!(
+            output_schema.field(6).data_type(),
+            &DataType::Timestamp(TimeUnit::Nanosecond, None)
+        );
+        let mut invalid_null_overlay = EditOverlay::default();
+        invalid_null_overlay
+            .set(
+                CellAddress {
+                    source_row: 0,
+                    column: "void".into(),
+                },
+                EditedValue::Text("not null".into()),
+            )
+            .unwrap();
+        let invalid_null_output = directory.path().join("invalid-null.parquet");
+        assert!(export_edited_copy(
+            &source,
+            &invalid_null_output,
+            editor.saved_source_size,
+            editor.saved_source_modified_nanos,
+            &invalid_null_overlay,
+            &localwright_core::Job::new(),
+            |_, _| {},
+        )
+        .is_err());
+        assert!(!invalid_null_output.exists());
+        assert!(export_edited_copy(
+            &source,
+            &output,
+            editor.saved_source_size,
+            editor.saved_source_modified_nanos,
+            &editor.overlay,
+            &localwright_core::Job::new(),
+            |_, _| {},
+        )
+        .is_err());
+
+        let cancelled_output = directory.path().join("cancelled.parquet");
+        let cancelled = localwright_core::Job::new();
+        cancelled.cancel();
+        assert!(export_edited_copy(
+            &source,
+            &cancelled_output,
+            editor.saved_source_size,
+            editor.saved_source_modified_nanos,
+            &editor.overlay,
+            &cancelled,
+            |_, _| {},
+        )
+        .is_err());
+        assert!(!cancelled_output.exists());
+
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        let changed_output = directory.path().join("changed.parquet");
+        assert!(export_edited_copy(
+            &source,
+            &changed_output,
+            editor.saved_source_size,
+            editor.saved_source_modified_nanos,
+            &editor.overlay,
+            &localwright_core::Job::new(),
+            |_, _| {},
+        )
+        .is_err());
+        assert!(!changed_output.exists());
+    }
+}

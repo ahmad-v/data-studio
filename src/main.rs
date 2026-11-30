@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "gui")]
+mod editor;
+
+#[cfg(feature = "gui")]
 fn table_workspace_from_result(
     payload: &str,
 ) -> std::result::Result<Option<localwright_ui::QueryTableWorkspace>, String> {
@@ -802,6 +805,20 @@ mod tests {
 
 fn main() {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "gui")]
+    if args.first().map(String::as_str) == Some("--edit-typed") {
+        if !(2..=3).contains(&args.len()) {
+            eprintln!("Usage: data-studio --edit-typed <source.parquet> [output.parquet]");
+            std::process::exit(2);
+        }
+        let source = std::path::PathBuf::from(args.remove(1));
+        let output = (args.len() == 2).then(|| std::path::PathBuf::from(args.remove(1)));
+        if let Err(error) = editor::run(source, output) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--cli") {
         args.remove(0);
         if let Err(e) = localwright_core::cli(args, data_studio::OPERATIONS, data_studio::handle) {
