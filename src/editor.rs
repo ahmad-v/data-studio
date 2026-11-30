@@ -378,7 +378,7 @@ fn validate_row_project(
             || added_keys
                 .insert(column.key(), column.kind.clone())
                 .is_some()
-            || !added_column_arrow_type(&column.kind).is_ok()
+            || added_column_arrow_type(&column.kind).is_err()
             || column.name.trim().is_empty()
             || column.name.len() > 256
             || column.name.chars().any(char::is_control)
